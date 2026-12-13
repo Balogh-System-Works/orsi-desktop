@@ -166,6 +166,39 @@ def test_social_and_unproductive_exchanges_leave_the_placeholder_alone(windows, 
     assert _follow_up(CODE_REPLY, False, "Hey, write a function")
 
 
+def test_explanation_offers_editable_topic_follow_up_after_worker_finishes(windows, monkeypatch):
+    window = windows()
+    editor = window.input
+    original = editor.placeholderText()
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: (
+        "Compound interest means you earn interest on both your initial savings and previous interest. "
+        "Would you like an example?"))
+    editor.setPlainText("Can you explain compound interest?")
+    window.submit()
+    wait_for(lambda: window.thread is None)
+    QTest.qWait(100)
+    suggestion = editor.placeholderText()
+    assert suggestion != original and "compound interest" in suggestion
+    assert not editor.toPlainText()
+    QTest.keyClick(editor, Qt.Key.Key_Tab)
+    assert editor.toPlainText() == suggestion and window.thread is None
+
+
+def test_follow_ups_use_prose_and_steps_without_picking_up_empty_offers():
+    assert "recommend" in _follow_up(
+        "SQLite runs in your app, whereas PostgreSQL runs as a separate server.",
+        False, "SQLite vs PostgreSQL?")
+    assert "step" in _follow_up(
+        "1. Open Settings.\n2. Select your profile.\n3. Enable backups.",
+        False, "How do I enable automatic backups?")
+    assert "photosynthesis" in _follow_up(
+        "Photosynthesis uses sunlight to turn water and carbon dioxide into sugars.",
+        False, "How does photosynthesis work?")
+    assert _follow_up("What kind of setup do you have in mind?", False, "Help with setup") is None
+    assert _follow_up("Paris is the capital of France.", False, "What is the capital of France?") is None
+    assert _follow_up("Of course! Would you like an example?", False, "Can you explain interest?") is None
+
+
 def test_follow_up_after_reply_is_placeholder_until_tab(windows, monkeypatch):
     window = windows()
     editor = window.input

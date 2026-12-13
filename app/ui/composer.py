@@ -164,6 +164,12 @@ class MessageInput(QTextEdit):
 
 
 _BULLET = re.compile(r"[ \t]*- ")
+_EXPLANATION = re.compile(
+    r"\b(?:explain(?: how)?|what (?:is|are)|how (?:does|do)|tell me about|overview of|"
+    r"teach me about|help me understand)\s+"
+    r"(?P<topic>[\w-]+(?: +[\w-]+){0,5}?)(?: work(?:s)?| to me| in simple terms)?[.?! ]*$",
+    re.I,
+)
 
 
 def _follow_up(reply, has_images, request=""):
@@ -175,7 +181,13 @@ def _follow_up(reply, has_images, request=""):
         return None
     if has_images:
         return ui_extra("How could we refine the composition?")
-    if reply.rstrip().endswith("?") or is_social_turn(reply):
+    # A closing offer can follow a complete answer. Evaluate the answer on
+    # its own, without treating a standalone clarification as an answer.
+    reply = reply.strip()
+    if reply.endswith(("?", "？")):
+        boundary = max(reply.rfind(mark) for mark in (". ", "! ", "\n"))
+        reply = reply[:boundary + 1].strip()
+    if not reply or is_social_turn(reply):
         return None
     context = request + "\n" + reply
     fence = re.search(r"(?m)^[ \t]*```([^\n]*)\n[ \t]*([^\n]+)", reply)
@@ -184,12 +196,14 @@ def _follow_up(reply, has_images, request=""):
             or re.search(r"\b(function|implementation|code|script)\b", request, re.I)):
         return ui_extra("What edge cases should I test?")
     items = re.findall(r"(?m)^[ \t]*(?:[-*]|\d+[.)])[ \t]+\S", reply)
-    if len(reply.split()) < 8 and len(items) < 2:
+    if len(reply.split()) < 6 and len(items) < 2:
         return None
     if re.search(r"\b(fixed|resolved|patched)\b", reply, re.I) and re.search(
             r"\b(error|exception|failure|crash|bug)\b", context, re.I):
         return ui_extra("How can I verify the fix?")
-    if len(items) >= 2 and re.search(r"\b(compare|options|trade-offs|alternatives)\b", context, re.I):
+    contrast = re.search(r"\b(while|whereas|unlike|but|instead|compared to)\b", reply, re.I)
+    if (len(items) >= 2 or contrast or reply.count(". ") >= 1) and re.search(
+            r"\b(compare|comparison|difference between|versus|vs|options|trade-offs|alternatives)\b", context, re.I):
         return ui_extra("Which option would you recommend and why?")
     if len(items) >= 2 and re.search(r"\bingredients\b", reply, re.I):
         return ui_extra("What substitutions would work well?")
@@ -198,6 +212,27 @@ def _follow_up(reply, has_images, request=""):
         return ui_extra("What should I budget for this trip?")
     if len(re.findall(r"\b\d+(?:\.\d+)?", reply)) >= 2 and re.search(r"\b(estimated|average|total)\b", reply, re.I):
         return ui_extra("How did you arrive at those numbers?")
+    if len(items) >= 2:
+        if re.search(r"\b(ideas|suggestions|recommendations|strategies)\b", context, re.I):
+            return ui_extra("Which of these should I try first and why?")
+        if re.search(r"\b(steps?|how (?:do|can|to)|instructions|setup|install|configure)\b", context, re.I):
+            return ui_extra("How can I check that each step worked?")
+        if re.search(r"\b(plan|roadmap|schedule)\b", context, re.I):
+            return ui_extra("Which part of the plan should I start with?")
+    if re.search(r"\b(error|crash|bug|fails?|failing|broken)\b", request, re.I) and re.search(
+            r"\b(cause|caused|because|likely|try|check|change|replace)\b", reply, re.I):
+        return ui_extra("How can I confirm the cause before changing anything?")
+
+    # Only reuse a short subject from the user's own question, corroborated
+    # by the answer. Never paste assistant-provided instructions into a draft.
+    explanation = _EXPLANATION.search(request.strip())
+    if explanation and len(reply.split()) >= 10:
+        topic = explanation["topic"]
+        if (3 <= len(topic) <= 40 and topic.casefold() in reply.casefold()
+                and topic.casefold() not in {"this", "that", "you", "the", "yourself"}):
+            if re.search(r"\b(for example|for instance|example)\b", reply, re.I):
+                return ui_extra("What do people often misunderstand about {topic}?", topic=topic)
+            return ui_extra("Show me a practical example of {topic}.", topic=topic)
     return None
 
 
