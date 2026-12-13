@@ -220,7 +220,7 @@ authors and should not be interpreted as representing official policies, either 
 or implied, of the copyright holder.
 ```
 
-## Attachment document parsers
+## Document libraries
 
 The portable runtime installs pypdf 6.19.0 (BSD-3-Clause) and defusedxml 0.7.1
 (Python Software Foundation License). Their source projects are
@@ -231,6 +231,12 @@ The installed distributions retain their complete licenses at
 `defusedxml-0.7.1.dist-info/LICENSE` inside the portable site-packages directory.
 Portable redistribution must preserve those distribution/license directories.
 No source from these libraries was copied into the application.
+
+The portable runtime also installs openpyxl 3.1.5, et-xmlfile 2.0.0,
+python-docx 1.2.0 and python-pptx 1.0.2 (MIT), XlsxWriter 3.3.5
+(BSD-2-Clause) and ReportLab 5.1.0 (BSD). Preserve the license files in
+each distribution's `.dist-info` directory, including `LICENCE.python` for
+et-xmlfile, and the font notices under `reportlab/fonts/`.
 
 ## Browser preview inspection
 

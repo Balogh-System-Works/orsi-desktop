@@ -76,16 +76,19 @@ _SUBMITTED_ONLY = re.compile(
     r"(?:^|[.!?]\s+|\n)\s*(?:use|process|review|analyze|analyse|consider|read|summari[sz]e)\s+only\s+"
     r"(?:the\s+)?(?:new|current|submitted|attached)\s+(?:customer\s+)?"
     r"(file|files|attachment|attachments|document|documents)\s*[.!?]?\s*$", re.I)
+# "Document-generation services" names a tool. Keep looking for actual
+# source restrictions elsewhere in the same clause.
+_SOURCE_DOCUMENT = r"document(?![- \t]generation[ \t]+services?\b)"
 _SOURCE_RESTRICTION = re.compile(
     r"\b(?:use|process|review|analy[sz]e|read|consult|consider|reference|summari[sz]e|translate)\s+only\b"
-    r"[^.!?\n]{0,80}\b(?:file|attachment|document|source)s?\b"
+    rf"[^.!?\n]{{0,80}}\b(?:file|attachment|{_SOURCE_DOCUMENT}|source)s?\b"
     # A standalone restriction on changing files governs writes. Compound clauses
     # can also exclude input sources and still require explicit source selection.
     r"|\b(?:exclude|ignore|omit|do not use|don['’]t use|leave out|without\b"
     r"(?![ \t]+(?:altering|changing|deleting|editing|modifying|overwriting|removing|replacing|touching|updating)"
     r"(?:[ \t]+(?:the|any|existing|original|other|project|source|unrelated))*"
     r"[ \t]+(?:files?|documents?)[ \t]*(?=[.!?\n]|$)))\b[^.!?\n]{0,120}"
-    r"\b(?:file|attachment|document|source|customer|client|history|context|conversation|message|earlier|previous)s?\b"
+    rf"\b(?:file|attachment|{_SOURCE_DOCUMENT}|source|customer|client|history|context|conversation|message|earlier|previous)s?\b"
     r"|\b(?:switch|change)\s+(?:to\s+)?[^.!?\n]{0,60}\b(?:customer|client)\b", re.I)
 
 

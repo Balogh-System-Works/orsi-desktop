@@ -2,6 +2,7 @@
 
 import argparse
 from hashlib import file_digest
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -103,6 +104,12 @@ def verify_git(runtime):
         raise RuntimeError("Portable Git did not resolve its application-local helper directory.")
 
 
+def verify_documents(runtime):
+    for name in ("openpyxl", "docx", "pptx", "pypdf", "reportlab.pdfgen.canvas"):
+        if not Path(import_module(name).__file__).resolve().is_relative_to(runtime):
+            raise RuntimeError(f"Document module {name} is outside the portable runtime.")
+
+
 def verify(root, runtime, wheel, backend):
     if sys.version_info[:3] != (3, 12, 16) or Path(sys.prefix).resolve() != runtime:
         raise RuntimeError("The installed Python identity differs from the public runtime pin.")
@@ -119,6 +126,7 @@ def verify(root, runtime, wheel, backend):
     verify_sdk(root)
     verify_web_runtime(root)
     verify_git(runtime)
+    verify_documents(runtime)
 
     from PySide6.QtCore import QLibraryInfo
     from PySide6.QtWidgets import QApplication
@@ -140,7 +148,7 @@ def verify(root, runtime, wheel, backend):
         from llama_cpp import llama_cpp
 
         print(f"Local inference GPU offload: {llama_cpp.llama_supports_gpu_offload()}")
-    print("Verified local Qt, Vosk, MCP, cloud SDK, encrypted storage, web dependencies and portable Git.")
+    print("Verified local Qt, Vosk, MCP, cloud SDK, encrypted storage, document and web dependencies and portable Git.")
 
 
 def main():

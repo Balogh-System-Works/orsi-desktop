@@ -16,6 +16,17 @@ The source bootstrap targets Windows 11 x64 with built-in Windows PowerShell 5.1
 - Choose a model, personality, theme, or interface language. Install and explicitly select compatible skills.
 - Use push-to-talk transcription or opt-in OpenAI Live voice where your account and device support them.
 
+## Office and PDF files
+
+With shell execution enabled, O.R.S.I. can read, create and modify files in the approved workspace using bundled Python. Microsoft Office and a system Python installation are unnecessary. After a dependency update, launch `ORSI.cmd` online once so setup can rebuild and verify the runtime.
+
+The `shell.run` description directs the agent to use `& $env:ORSI_APP_PYTHON -I -B` in PowerShell, even when a separate project Python is installed. Review the command and destination before approving. The agent should save a new copy unless you explicitly request an overwrite, then reopen the output and check its contents before reporting success. These are instructions for the agent. The shell runs with your account's permissions.
+
+- **Excel, Word and PowerPoint** use openpyxl for `.xlsx`, python-docx for `.docx` and python-pptx for `.pptx`. Legacy `.xls`, `.doc` and `.ppt` files are unsupported. Saving can discard features the library does not understand. openpyxl preserves formula expressions but cannot recalculate them. Cached results may be stale or missing.
+- **PDF** generation uses ReportLab. Embed a font covering the required Unicode characters. pypdf extracts text, merges, splits and reorders pages, and works with compatible forms. Image-only scans require OCR, which is not included. Editing page structure does not provide general text replacement or layout reflow.
+
+Reopening checks file structure and selected content. Visual checks for clipping, font appearance and pagination require separate inspection.
+
 ## Providers and models
 
 The shipped OpenAI Responses configuration lists gpt-6-luna and gpt-6.1-sol. Settings can discover models available to the connected account subject to the application's model contracts. Voice settings offer compatible OpenAI Live and transcription models, and a separately installed local Vosk pack. Local CPU and CUDA builds require a supported GGUF model and an appropriate runtime. The [shipped profile definitions](config/cloud.json) and [local model configuration](config/model.json) list the packaged defaults.

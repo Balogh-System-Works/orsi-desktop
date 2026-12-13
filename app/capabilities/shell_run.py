@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.capabilities.contracts import (Capability, CapabilityErrorCode as Code,
     CapabilityExecutionError as Error, ExecutionIsolation, PermissionClass)
-from app.capabilities.project_verification import _file_identity, run_worker, worker_environment
+from app.capabilities.project_verification import _bundled_python, _file_identity, run_worker, worker_environment
 from app.runtime.shell_sessions import ShellSessionManager
 from app.security.path_policy import resolve_read_path
 
@@ -114,6 +114,16 @@ class ShellRunCapability(Capability):
 
     def __init__(self):
         self.sessions = ShellSessionManager()
+        # Plain python may select the separate project interpreter on portable nodes.
+        self.document_python = _bundled_python(desktop=True)
+        if self.document_python is not None:
+            self.description += (
+                " For documents use PowerShell & $env:ORSI_APP_PYTHON -I -B with openpyxl (.xlsx), "
+                "docx (.docx), pptx (.pptx), reportlab (create PDFs, embed fonts covering the text) "
+                "or pypdf (extract text, edit pages/forms). Stay in scope. Save a new file unless "
+                "overwrite is explicit. Claim success only if reopening and content checks pass. "
+                "Report visual checks only if performed."
+            )
 
     def shutdown(self):
         self.sessions.close()
@@ -178,18 +188,19 @@ class ShellRunCapability(Capability):
         started = monotonic()
         workspace = getattr(self, "workspace", None)
         local = workspace is not None and workspace.contains(directory)
-        environment = workspace.environment() if local else None
+        environment = workspace.environment() if local else {}
+        if self.document_python is not None:
+            environment["ORSI_APP_PYTHON"] = str(self.document_python)
         if arguments.background:
             env = worker_environment()
-            if environment is not None:
-                env.update(environment)
+            env.update(environment)
             return self.sessions.start(command, workdir=directory, shell=arguments.shell,
                 lifetime=arguments.session_timeout_seconds, env=env, cancellation=context.cancellation,
                 yield_time_ms=arguments.yield_time_ms, windows_command_line=raw,
                 **({"storage_check": workspace.monitor()} if local else {}))
         result = run_worker(command, cwd=directory, timeout=arguments.timeout_seconds,
             cancellation=context.cancellation, limit=64 * 1024, windows_command_line=raw,
-            **({"environment": environment} if environment is not None else {}))
+            environment=environment)
         output = {"workdir": str(directory), "shell": arguments.shell,
             "shell_executable": str(executable), "elapsed_ms": int((monotonic() - started) * 1000),
             "command_completed": result["stop_reason"] is None,

@@ -108,12 +108,35 @@ def test_scoped_context_pressure_does_not_fall_back_to_history(tmp_path, native_
     finally:
         service.shutdown()
 
+
+def test_document_generation_service_restriction_keeps_approved_shell_available(tmp_path, native_sdk):
+    engine, _, requests, _ = native_sdk()
+    cfg = AgentFeatureConfig(filesystem_stat_enabled=True, shell_run_enabled=True)
+    runtime = build_agent_runtime(engine, config=cfg, portable_root=tmp_path, state_directory=tmp_path / "state")
+    service = ConversationService(engine, ConversationStore(tmp_path / "chat.json"),
+                                  agent_runtime=runtime, portable_root=tmp_path)
+    try:
+        request = ("Create an Excel workbook and a PDF with Python.\n"
+                   "Do not install additional packages. Do not use Microsoft Office, LibreOffice "
+                   "or external document-generation services.")
+        assert service.run(request) == "Done"
+        assert any("shell_run" in tool["name"] for tool in requests[-1]["tools"])
+        assert json.dumps(request) in json.dumps(requests[-1]["input"])
+        assert service.run("/sources " + request) == "Done"
+        assert "tools" not in requests[-1]
+    finally:
+        service.shutdown()
+
+
 @pytest.mark.parametrize("instruction", [
     "Use only the new customer file.",
     "Ignore the previous customer's context.",
     "Switch to customer B.",
     "Build the fixture without changing any existing files or reading any prior documents.",
     "Build the fixture without changing any existing files. Ignore the previous conversation.",
+    "Do not use external document-generation services or the attached documents.",
+    "Use only document generation services and the submitted files.",
+    "Do not use the external document.",
 ])
 def test_ambiguous_source_selection_makes_no_requests(tmp_path, native_sdk, instruction):
     engine, counts, requests, _ = native_sdk()
