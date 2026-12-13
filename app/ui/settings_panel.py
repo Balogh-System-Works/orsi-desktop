@@ -311,6 +311,14 @@ class SettingsPanel(QFrame):
                 window.interactive_response_toggle.blockSignals(False)
                 self.interactive_feedback.setText(ui_text('Interactive responses could not be changed. Finish the current request and try again.'))
         window.interactive_response_toggle.toggled.connect(select_interactive)
+        window.follow_up_toggle = NotificationSwitch(self)
+        window.follow_up_toggle.setAccessibleName(ui_extra("Follow up suggestions"))
+        window.follow_up_toggle.setAccessibleDescription(ui_extra(
+            "Suggest a follow-up after replies. Press Tab to edit it or Escape to dismiss it."))
+        window.follow_up_toggle.use_description_as_tooltip()
+        window.follow_up_toggle.setChecked(window._load_follow_up_suggestions())
+        window.follow_up_toggle.toggled.connect(window._set_follow_up_suggestions)
+        self._row(general, ui_extra("Follow up suggestions"), "", window.follow_up_toggle, control_size=(44, 24))
         window.workspace_switch_toggle = NotificationSwitch(self)
         window.workspace_switch_toggle.setAccessibleName(
             ui_text("Keep chat when changing folders")

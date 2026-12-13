@@ -1,10 +1,12 @@
 """Shared chat composer paint, controls and typography."""
-from app.ui.localization import ui_text, QFrame, QLabel, QPushButton, QTextEdit, QWidget
+from app.ui.localization import ui_extra, ui_text, QFrame, QLabel, QPushButton, QTextEdit, QWidget
 
+import re
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPolygonF
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath,
+                           QPalette, QPen, QPolygonF, QTextCursor)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QSizePolicy, QStyle, QStyledItemDelegate
 from app.ui.inputs import ScrollSafeComboBox
 from app.ui.motion import OpeningFade
@@ -15,6 +17,7 @@ ASSETS = Path(__file__).with_name("assets")
 COMPOSER_WIDTH = 799
 COMPOSER_HEIGHT = 54
 MESSAGE_COMPOSER_HEIGHT = 110
+INPUT_HEIGHT = 41
 COMPOSER_CONTROL_SIZE = 34
 
 REASONING_LABELS = {"none": "None", "minimal": "Minimal", "low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra High", "max": "Max"}
@@ -157,6 +160,177 @@ class MessageInput(QTextEdit):
         if event.key() == self.cancelled_ptt_key and not event.isAutoRepeat():
             self.cancelled_ptt_key = None
         super().keyReleaseEvent(event)
+
+
+_BULLET = re.compile(r"[ \t]*- ")
+
+
+def _follow_up(reply, has_images):
+    """Choose a local prompt without turning model-provided text into instructions."""
+    if has_images:
+        return ui_extra("How could we refine the composition?")
+    if re.search(r"\b(error|exception|failed|traceback|bug)\b", reply, re.I):
+        return ui_extra("How can I verify the fix?")
+    if "```" in reply or re.search(r"\b(function|implementation|code)\b", reply, re.I):
+        return ui_extra("What edge cases should I test?")
+    if re.search(r"\b(versus|vs|compared|options|trade-offs|alternatives)\b", reply, re.I):
+        return ui_extra("Which option would you recommend and why?")
+    if re.search(r"\b(recipe|ingredients|bake|cook)\b", reply, re.I):
+        return ui_extra("What substitutions would work well?")
+    if re.search(r"\b(itinerary|trip|travel|sightseeing)\b", reply, re.I):
+        return ui_extra("What should I budget for this trip?")
+    if re.search(r"(?m)^[ \t]*(?:[-*]|\d+[.)]) ", reply):
+        return ui_extra("Can you expand on the first point?")
+    if re.search(r"\d(?:%|\.\d)|\b(data|estimated|average|total)\b", reply, re.I):
+        return ui_extra("How did you arrive at those numbers?")
+    return ui_extra("Can you give me a concrete example?")
+
+
+class ChatInput(MessageInput):
+    """Keep Markdown as the editable document, including the list markers."""
+
+    def __init__(self):
+        super().__init__()
+        self.document().contentsChange.connect(self._indent_bullets)
+        self._suggestion_timer = QTimer(self)
+        self._suggestion_timer.setSingleShot(True)
+        self._suggestion_timer.timeout.connect(self._show_suggestion)
+        self._pending_reply = None
+        self._suggestion = None
+        self.textChanged.connect(self.dismiss_suggestion)
+
+    def suggest_follow_up(self, reply, has_images):
+        self.dismiss_suggestion()
+        if self.document().isEmpty() and not self.isReadOnly():
+            self._pending_reply = (reply[:2048], has_images)
+            self._suggestion_timer.start(0)
+
+    def _show_suggestion(self):
+        pending, self._pending_reply = self._pending_reply, None
+        if pending and self.document().isEmpty() and not self.isReadOnly():
+            try:
+                self._suggestion = _follow_up(*pending)
+                self.setPlaceholderText(self._suggestion)
+            except Exception:
+                # Optional hints must never prevent editing or submitting.
+                self._suggestion = None
+
+    def dismiss_suggestion(self):
+        self._suggestion_timer.stop()
+        self._pending_reply = None
+        if self._suggestion is not None:
+            self._suggestion = None
+            self.setPlaceholderText(ui_text("Ask O.R.S.I."))
+
+    def _indent_bullets(self, position, removed, added):
+        # Restrict work to the blocks touched by this edit, including pasted
+        # paragraphs. Join layout changes to the text edit for undo/redo.
+        document = self.document()
+        # Undo restores saved block formats. Never replace the redo stack.
+        if self.isReadOnly() or document.isRedoAvailable():
+            return
+        block = document.findBlock(position)
+        metrics = QFontMetricsF(self.font())
+        edit = None
+        while block.isValid() and block.position() <= position + added:
+            match = _BULLET.match(block.text())
+            fmt = block.blockFormat()
+            indent = metrics.horizontalAdvance(match[0]) if match else 0
+            if fmt.leftMargin() != indent:
+                if edit is None:
+                    edit = QTextCursor(block)
+                    edit.joinPreviousEditBlock()
+                fmt.setLeftMargin(indent)
+                fmt.setTextIndent(-indent)
+                QTextCursor(block).setBlockFormat(fmt)
+            block = block.next()
+        if edit is not None:
+            edit.endEditBlock()
+
+    def paintEvent(self, event):  # noqa: N802
+        super().paintEvent(event)
+        if self.isReadOnly():
+            return
+        # Cover the original dash with a round marker. The underlying text,
+        # cursor offsets, selection and clipboard remain ordinary Markdown.
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self.palette().text())
+        block = self.cursorForPosition(event.rect().topLeft()).block()
+        while block.isValid():
+            cursor = QTextCursor(block)
+            if self.cursorRect(cursor).top() > event.rect().bottom():
+                break
+            match = _BULLET.match(block.text())
+            if match:
+                cursor.setPosition(block.position() + match.end() - 2)
+                rect = self.cursorRect(cursor)
+                width = self.fontMetrics().horizontalAdvance("-")
+                radius = max(2.5, width / 2)
+                painter.drawEllipse(QPointF(rect.x() + width / 2, rect.center().y() + 1), radius, radius)
+            block = block.next()
+        painter.end()
+
+    def insertPlainText(self, text):  # noqa: N802
+        cursor = self.textCursor()
+        cursor.beginEditBlock()
+        super().insertPlainText(text)
+        cursor.endEditBlock()
+
+    def keyPressEvent(self, event):  # noqa: N802
+        if self.isReadOnly() or event.key() == self.cancelled_ptt_key:
+            return super().keyPressEvent(event)
+        key, modifiers = event.key(), event.modifiers()
+        plain = modifiers in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier)
+        if plain and key == Qt.Key.Key_Escape and (self._suggestion or self._pending_reply):
+            self.dismiss_suggestion()
+            return
+        if plain and key == Qt.Key.Key_Tab and self._suggestion and self.document().isEmpty():
+            prompt = self.placeholderText()
+            self.dismiss_suggestion()
+            self.insertPlainText(prompt)
+            return
+
+        cursor = self.textCursor()
+        line = cursor.block().text()
+        marker = _BULLET.match(line)
+        enter = key in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+        if plain and marker and (enter or key == Qt.Key.Key_Backspace):
+            empty = not line[marker.end():].strip()
+            remove = key == Qt.Key.Key_Backspace and cursor.positionInBlock() == marker.end()
+            if not cursor.hasSelection() and (enter and empty or remove):
+                cursor.beginEditBlock()
+                cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
+                cursor.setPosition(cursor.position() + (len(line) if empty else marker.end()),
+                                   QTextCursor.MoveMode.KeepAnchor)
+                cursor.removeSelectedText()
+                cursor.endEditBlock()
+                self.setTextCursor(cursor)
+                return
+            if enter:
+                if not cursor.hasSelection() and cursor.positionInBlock() < marker.end():
+                    cursor.setPosition(cursor.block().position() + marker.end())
+                    self.setTextCursor(cursor)
+                self.insertPlainText("\n" + marker[0])
+                return
+        if enter and modifiers == Qt.KeyboardModifier.ShiftModifier:
+            # Use a paragraph boundary so the next line can start its own list.
+            self.insertPlainText("\n")
+            return
+        # Qt normally coalesces typing. Isolate edits to the marker itself so
+        # a single undo restores both the prefix and its hanging indent.
+        offset = cursor.positionInBlock()
+        prefix = line.lstrip(" \t")
+        whitespace = len(line) - len(prefix)
+        near_dash = offset <= whitespace + 2 and "-" in prefix[:2]
+        inserting_dash = event.text() == "-" and offset < whitespace
+        if plain and not enter and (inserting_dash or near_dash and (not marker or offset < marker.end())):
+            cursor.beginEditBlock()
+            super().keyPressEvent(event)
+            cursor.endEditBlock()
+            return
+        super().keyPressEvent(event)
 
 
 class ComposerFrame(QFrame):
@@ -373,7 +547,7 @@ def configure_input(input):
     input.setObjectName("messageInput")
     input.setPlaceholderText(ui_text('Ask O.R.S.I.'))
     input.setAcceptRichText(False)
-    input.setFixedHeight(41)
+    input.setFixedHeight(INPUT_HEIGHT)
     input.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     input.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     palette = input.palette()

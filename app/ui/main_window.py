@@ -70,7 +70,7 @@ from app.ui.motion_runtime import (MotionController, MotionParallelAnimationGrou
                                    MotionPropertyAnimation as QPropertyAnimation,
                                    MotionVariantAnimation as QVariantAnimation)
 from app.ui.composer import (
-    ComposerDirectory, ComposerFrame, MessageInput, COMPOSER_STYLE, COMPOSER_CONTROL_SIZE, composer_tools, configure_input, configure_send,
+    ComposerDirectory, ComposerFrame, ChatInput, INPUT_HEIGHT, COMPOSER_STYLE, COMPOSER_CONTROL_SIZE, composer_tools, configure_input, configure_send,
     VoiceExitButton, VoiceModelButton, VoiceModelPanel, composer_microphone, composer_selector,
     COMPOSER_WIDTH as _COMPOSER_WIDTH, MESSAGE_COMPOSER_HEIGHT as _COMPOSER_HEIGHT,
 )
@@ -801,7 +801,7 @@ class MainWindow(QMainWindow):
 
         self.composer_tools, self.add_placeholder, self.folder_placeholder = composer_tools(self._message_composer)
 
-        self.input = MessageInput()
+        self.input = ChatInput()
         configure_input(self.input)
 
         self.action_slot = QWidget()
@@ -944,7 +944,9 @@ class MainWindow(QMainWindow):
         self._context_draft_timer.timeout.connect(self._refresh_context_draft)
         self.input.textChanged.connect(self._schedule_context_draft)
         self.input.textChanged.connect(self._clear_source_selection_notice)
+        self.input.document().documentLayout().documentSizeChanged.connect(self._fit_draft)
         self.attachment_tray.changed.connect(self._schedule_context_draft)
+        self.attachment_tray.changed.connect(self.input.dismiss_suggestion)
         self.add_placeholder.clicked.connect(self._pick_attachments)
         self.folder_placeholder.setToolTip(ui_text('Choose working folder'))
         self.folder_placeholder.setAccessibleName(ui_text('Choose working folder'))
@@ -1016,6 +1018,9 @@ class MainWindow(QMainWindow):
         self._voice_exit_fade.stop()
         self._set_voice_exit_opacity(None)
         self._voice_draft = self.input.toPlainText()
+        self.input.dismiss_suggestion()
+        self.input.setFixedHeight(INPUT_HEIGHT)
+        self.input.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._voice_placeholder = self.input.placeholderText()
         self.input.setPlaceholderText("")
         self._voice_text_option = self.input.document().defaultTextOption()
@@ -1558,6 +1563,7 @@ class MainWindow(QMainWindow):
             raise RuntimeError("Close the personal profile on the interface thread.")
         self._closing = True
         self._profile_view_stopped = True
+        self.input.dismiss_suggestion()
         self._context_draft_timer.stop()
         self._context_base = None
         self.context_window.clear()
@@ -1808,6 +1814,23 @@ class MainWindow(QMainWindow):
             self.chat.add_message("Agent", ui_text('Could not change response language. Your previous choice is still active.'), True)
         self._sync_response_language_selector()
         self._update_context_window()
+
+    def _load_follow_up_suggestions(self):
+        try:
+            payload = self._preferences_store.load({}) if self._preferences_store is not None else {}
+            return payload.get("follow_up_suggestions", True) is True
+        except Exception:
+            log.warning("Follow up preferences could not be loaded.")
+            return False
+
+    def _set_follow_up_suggestions(self, enabled):
+        self.input.dismiss_suggestion()
+        if self._preferences_store is not None:
+            try:
+                payload = self._preferences_store.load({})
+                self._preferences_store.save({**payload, "follow_up_suggestions": enabled})
+            except Exception:
+                log.warning("Follow up preferences could not be saved.")
 
     def _load_tool_approval_required(self) -> bool:
         try:
@@ -2155,6 +2178,7 @@ class MainWindow(QMainWindow):
         self.input.setFocus()
 
     def _refresh_after_workspace_switch(self, *, deferred=False):
+        self.input.dismiss_suggestion()
         if self._live_selected:
             self._close_voice_view()
         if self._live_voice is not None:
@@ -2260,6 +2284,25 @@ class MainWindow(QMainWindow):
         self.attachment_tray.add_references(references)
         if not self.attachment_tray.is_processing:
             self._attachment_idle()
+
+    def _fit_draft(self, size):
+        if self._voice_view_active:
+            return
+        # Document height includes the text margins but excludes the frame
+        # and stylesheet padding. Keep room for the original toolbar below.
+        padding = self.input.height() - self.input.viewport().height()
+        document = self.input.document()
+        single_line = document.blockCount() == 1 and document.firstBlock().layout().lineCount() <= 1
+        extra = 0 if single_line else min(_COMPOSER_HEIGHT, max(0, round(size.height()) + padding - INPUT_HEIGHT))
+        if self.input.height() == INPUT_HEIGHT + extra:
+            return
+        self.input.setFixedHeight(INPUT_HEIGHT + extra)
+        self._composer_row.setFixedHeight(_COMPOSER_HEIGHT + extra)
+        self.input.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded if extra == _COMPOSER_HEIGHT
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        if self._approval_panel is None and not self._questions_visible() and not self._question_exit:
+            self._animate_composer_height(self._message_composer_height(), animated=False)
 
     def _message_composer_height(self):
         return (self._composer_row.height() + (76 if self.attachment_tray.count else 0)
@@ -2985,6 +3028,14 @@ class MainWindow(QMainWindow):
             self.chat.add_message("Agent", notice)
         if event is not None:
             self.notifications.notify(event)
+        if (not error and not cancelled and voice_task_id is None and not self._voice_view_active
+                and getattr(self.worker, "status", None) in (None, "completed")
+                and not getattr(getattr(text, "completion", None), "incomplete", False)
+                and getattr(text, "question_batch", None) is None and not self.attachment_tray.count
+                and self.follow_up_toggle.isChecked() and (display or images)):
+            self.input.suggest_follow_up(display, bool(images))
+            if self.isActiveWindow() and self.focusWidget() is None and not self.settings_panel.isVisible():
+                self.input.setFocus()
 
     @Slot()
     def _thread_finished(self) -> None:
@@ -3048,6 +3099,7 @@ class MainWindow(QMainWindow):
 
     def _set_busy(self, busy: bool, *, thinking=True, refresh_controls=True) -> float | None:
         if busy:
+            self.input.dismiss_suggestion()
             self._cancel_voice_capture()
             self._context_draft_timer.stop()
         self.earlier_messages.setEnabled(not busy and not self._settings_busy)
@@ -3242,6 +3294,7 @@ class MainWindow(QMainWindow):
         if self._live_voice is not None:
             self._live_voice.reset_chat()
         previous = self._view_session_id
+        self.input.dismiss_suggestion()
         if previous is not None:
             self._conversation_drafts[previous] = self.input.toPlainText()
         self._pending_new_chat = True
