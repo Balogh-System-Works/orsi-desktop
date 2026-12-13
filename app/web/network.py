@@ -1,6 +1,4 @@
 """Public HTTP only, with DNS pinned through connection and every redirect."""
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 import http.client
 import ipaddress
 import socket
@@ -26,27 +24,6 @@ class WebRedirect(WebError):
     def __init__(self, url):
         super().__init__("redirect_requires_approval")
         self.url = url
-
-
-class WebRateLimit(WebError):
-    def __init__(self, retry_after):
-        super().__init__("rate_limited")
-        self.retry_after = retry_after
-
-
-def _retry_after_seconds(header):
-    if not header or len(header) > 128:
-        return None
-    header = header.strip()
-    if header.isascii() and header.isdecimal() and len(header) <= 10:
-        return int(header)
-    try:
-        deadline = parsedate_to_datetime(header)
-        if deadline.tzinfo is not None:
-            return max(0, (deadline - datetime.now(timezone.utc)).total_seconds())
-    except (ValueError, TypeError, OverflowError):
-        pass
-    return None
 
 
 def public_url(url):
@@ -164,7 +141,7 @@ def fetch(url, *, timeout=20, search_params=None, allow_redirects=True):
                 url = destination
                 continue
             if response.status == 429:
-                raise WebRateLimit(_retry_after_seconds(response.getheader("Retry-After")))
+                raise WebError("rate_limited")
             if response.status in {202, 401, 403}:
                 raise WebError("blocked")
             if response.status != 200:

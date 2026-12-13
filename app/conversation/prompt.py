@@ -775,8 +775,9 @@ def compact_agent_system_prompt(
     filename_search_guidance = _FILENAME_SEARCH_GUIDANCE + _SHELL_SESSION_GUIDANCE if "shell.run" in capability_names else ""
     web_guidance = (
         " Use web.search for explicit requests to look something up online and for answers that depend on "
-        "current public information. Ground the answer in the tool results and cite the source URLs. "
-        "Report a blocked or unavailable search plainly."
+        "current public information. Cite only what the evidence supports. If important evidence is missing, "
+        "consider a few materially different attempts proportionate to the task. Each needs its own authorization. "
+        "Never repeat or work around a denial with another query or destination. Report unresolved gaps."
         if "web.search" in capability_names else ""
     )
     deployment_guidance = (
