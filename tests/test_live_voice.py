@@ -463,10 +463,7 @@ def test_voice_picker_applies_to_the_next_live_session(live_window):
     assert live.connected and live.transport is not first_wire and live.transport.voice == "quartz"
 
 
-def test_live_reopens_with_profile_personality_and_reply_language(live_window, monkeypatch):
-    from app.ui.main_window import BottomGlassPane
-
-    monkeypatch.setattr(BottomGlassPane, "_soften", lambda self, pixmap: pixmap)
+def test_live_reopens_with_profile_personality_and_reply_language(live_window):
     window, _, _ = live_window([])
     live = window._live_voice
     first_wire = live.transport
@@ -849,7 +846,6 @@ def test_web_search_and_page_read_follow_saved_tool_approval(qt, live_media, mon
     from app.settings.agent import AgentFeatureConfig
     from app.settings.web import WebSearchSettings
     from app.state.storage import JsonStore
-    from app.ui.main_window import BottomGlassPane
     from tests.test_ptt_ui import Microphone, Recognizer, open_voice, press, release
     from tests.test_t3_orchestration import Replay
 
@@ -866,7 +862,6 @@ def test_web_search_and_page_read_follow_saved_tool_approval(qt, live_media, mon
             return {"results": [{"url": url, "title": "Public fixture"}], "content_is_untrusted": True}
         return {"url": url, "text": "Public fixture", "content_is_untrusted": True}
 
-    monkeypatch.setattr(BottomGlassPane, "_soften", lambda self, pixmap: pixmap)
     monkeypatch.setattr("app.capabilities.web.run_web_worker", web_worker)
     web_settings = WebSearchSettings()
     config = AgentFeatureConfig(filesystem_stat_enabled=True, web_search_enabled=True)

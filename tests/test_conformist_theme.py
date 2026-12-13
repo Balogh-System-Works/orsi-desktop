@@ -128,7 +128,7 @@ def test_flat_background_stays_neutral_around_compact_composer(qt):
         window.close()
 
 
-def test_selected_background_keeps_live_transcript_blur(qt):
+def test_composer_background_tracks_theme_without_transcript_pixels(qt):
     window = MainWindow(None, "SYNTHETIC")
     try:
         window.resize(760, 600)
@@ -136,48 +136,46 @@ def test_selected_background_keeps_live_transcript_blur(qt):
         window._intro_active = False
         window._position_overlays()
         band = window.chat.add_message("Agent", "A line of live transcript text.\n\n" * 40)
-        window.theme_controller.select("conformist")
+        previous = window.bottom_glass._background().toImage()
+        window.theme_controller.select("conformist", persist=False)
         QTest.qWait(30)
         bar = window.chat.verticalScrollBar()
         window.chat._follow_tail = False
         bar.setValue(bar.maximum() // 2)
         QTest.qWait(20)
-        before = window.bottom_glass._blurred_backdrop().toImage()
+        before = window.bottom_glass._background().toImage()
         band.message.label.document.setPlainText("")
         QTest.qWait(10)
-        after = window.bottom_glass._blurred_backdrop().toImage()
-        assert before != after
+        after = window.bottom_glass._background().toImage()
+        assert previous != before == after
     finally:
         window.close()
 
 
 @pytest.mark.parametrize("scale", [1, 2])
-def test_conformist_blur_preserves_flat_tones_and_softens_edges_at_display_scale(qt, scale):
-    window = MainWindow(None, "SYNTHETIC")
-    try:
-        window.theme_controller.select("conformist", persist=False)
-        source = QPixmap(QSize(100, 50) * scale)
-        source.setDevicePixelRatio(scale)
-        dark, light = QColor("#0e0e0e"), QColor("#ececec")
-        source.fill(dark)
-        with QPainter(source) as painter:
-            painter.fillRect(50, 0, 50, 50, light)
-        blurred = window.bottom_glass._soften(source)
-        assert blurred.devicePixelRatio() == scale
-        assert blurred.size() == source.size()
+def test_gaussian_backdrop_preserves_flat_tones_and_softens_edges_at_display_scale(qt, scale):
+    from app.ui.backdrop_blur import gaussian_backdrop
 
-        image = blurred.toImage()
-        row = [image.pixelColor(x * scale, 25 * scale) for x in range(100)]
-        assert row[0] == dark and row[-1] == light
-        assert 25 < row[40].red() < 65 and 180 < row[60].red() < 225
-        assert [pixel.red() for pixel in row] == sorted(pixel.red() for pixel in row)
-        assert all(pixel == image.pixelColor(x * scale, 0) for x, pixel in enumerate(row))
+    source = QPixmap(QSize(100, 50) * scale)
+    source.setDevicePixelRatio(scale)
+    dark, light = QColor("#0e0e0e"), QColor("#ececec")
+    source.fill(dark)
+    with QPainter(source) as painter:
+        painter.fillRect(50, 0, 50, 50, light)
+    blurred = gaussian_backdrop(source, 18.0)
+    assert blurred.devicePixelRatio() == scale
+    assert blurred.size() == source.size()
 
-        source.fill(Qt.GlobalColor.transparent)
-        with QPainter(source) as painter:
-            painter.fillRect(50, 0, 50, 50, Qt.GlobalColor.white)
-        fringe = window.bottom_glass._soften(source).toImage().pixelColor(40 * scale, 25 * scale)
-        assert 0 < fringe.alpha() < 255
-        assert (fringe.red(), fringe.green(), fringe.blue()) == (255, 255, 255)
-    finally:
-        window.close()
+    image = blurred.toImage()
+    row = [image.pixelColor(x * scale, 25 * scale) for x in range(100)]
+    assert row[0] == dark and row[-1] == light
+    assert 25 < row[40].red() < 65 and 180 < row[60].red() < 225
+    assert [pixel.red() for pixel in row] == sorted(pixel.red() for pixel in row)
+    assert all(pixel == image.pixelColor(x * scale, 0) for x, pixel in enumerate(row))
+
+    source.fill(Qt.GlobalColor.transparent)
+    with QPainter(source) as painter:
+        painter.fillRect(50, 0, 50, 50, Qt.GlobalColor.white)
+    fringe = gaussian_backdrop(source, 18.0).toImage().pixelColor(40 * scale, 25 * scale)
+    assert 0 < fringe.alpha() < 255
+    assert (fringe.red(), fringe.green(), fringe.blue()) == (255, 255, 255)

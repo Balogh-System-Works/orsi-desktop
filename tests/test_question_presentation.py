@@ -261,7 +261,7 @@ def test_question_transition_grows_and_fades_without_squeezing_inputs(app, tmp_p
         app.processEvents()
 
 
-def test_transition_reuses_blur_then_returns_to_live_transcript_painting(app, tmp_path, monkeypatch):
+def test_question_transition_keeps_composer_background_aligned(app, tmp_path):
     window = MainWindow(None, "SYNTHETIC")
     window.resize(1200, 820)
     window.show()
@@ -274,14 +274,6 @@ def test_transition_reuses_blur_then_returns_to_live_transcript_painting(app, tm
     panel = window._question_panel = QuestionComposer(batch(), window.composer)
     window._composer_stack.addWidget(panel)
     app.processEvents()
-    sizes = []
-    original = window.bottom_glass._soften
-
-    def soften(pixmap):
-        sizes.append(pixmap.size())
-        return original(pixmap)
-
-    monkeypatch.setattr(window.bottom_glass, "_soften", soften)
     try:
         window._show_questions()
         animation = window._approval_transition
@@ -290,26 +282,20 @@ def test_transition_reuses_blur_then_returns_to_live_transcript_painting(app, tm
         app.processEvents()
         app.processEvents()
         glass = window.bottom_glass
-        cached = glass._blurred_backdrop().toImage()
-        count = len(sizes)
-        assert glass._transition_blur is not None
-        assert glass._blurred_backdrop().toImage() == cached and len(sizes) == count
-        # Blank composer clearance must not be included in the expensive blur.
-        assert sizes[-1].height() < glass.height()
+        mid = glass._background()
+        assert mid.deviceIndependentSize().toSize() == glass.size()
+        assert glass._background().cacheKey() == mid.cacheKey()
         animation.setCurrentTime(animation.duration())
         app.processEvents()
-        assert not glass._reuse_blur and glass._transition_blur is None
-        count = len(sizes)
-        glass._blurred_backdrop()
-        glass._blurred_backdrop()
-        assert len(sizes) == count + 2
-        # A return followed by a resize cancels both the animation and its cache.
+        assert glass._background().deviceIndependentSize().toSize() == glass.size()
+        assert glass._background().cacheKey() != mid.cacheKey()
+        # A resize during the return cancels the animation.
         window._answer_in_chat()
         window._approval_transition.setCurrentTime(100)
         window._show_questions()
         window.resize(850, 650)
-        assert window._approval_transition is None and glass._transition_blur is None
-        assert not glass._reuse_blur and not panel.reveal_effect.isEnabled()
+        assert window._approval_transition is None
+        assert not panel.reveal_effect.isEnabled()
         assert window.composer.geometry().bottom() == window._content.height() - 43
     finally:
         window.close()

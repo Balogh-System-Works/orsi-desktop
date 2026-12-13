@@ -313,9 +313,7 @@ def test_canonical_workspace_constrains_traversal_and_keeps_local_reads(tmp_path
         policy.resolve_read("../other/policy.txt")
 
 
-def test_worker_result_requires_live_readback_authorization(live_window, monkeypatch):
-    from app.ui.main_window import BottomGlassPane
-    monkeypatch.setattr(BottomGlassPane, "_soften", lambda self, pixmap: pixmap)
+def test_worker_result_requires_live_readback_authorization(live_window):
     window, _, _ = live_window([ModelResponse.text(f"Fictional claim result for {A}.")])
     live = window._live_voice
     wire = live.transport
@@ -337,9 +335,6 @@ def test_worker_result_requires_live_readback_authorization(live_window, monkeyp
 
 
 def test_explicit_live_readback_action_sends_without_a_dialog_when_approval_is_off(live_window, monkeypatch):
-    from app.ui.main_window import BottomGlassPane
-
-    monkeypatch.setattr(BottomGlassPane, "_soften", lambda self, pixmap: pixmap)
     result = f"Fictional claim result for {A}."
     window, _, _ = live_window([ModelResponse.text(result)])
     window._set_tool_approval_required(False)

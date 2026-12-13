@@ -32,12 +32,11 @@ from PySide6.QtGui import (
     QLinearGradient,
     QPainter,
     QPixmap,
-    QRegion,
     QTextCharFormat,
     QTextCursor,
 )
 from PySide6.QtWidgets import QWidget as QtWidget
-from PySide6.QtWidgets import (QApplication, QBoxLayout, QGraphicsBlurEffect, QGraphicsOpacityEffect, QGraphicsScene, QGridLayout, QHBoxLayout, QMenu, QStackedLayout, QToolButton, QVBoxLayout)
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QMenu, QStackedLayout, QToolButton, QVBoxLayout)
 
 from app.security.host_access import HostReadScope
 from app.inference.engine import InferenceUnavailable
@@ -50,7 +49,6 @@ from app.conversation.context import ContextBudget, estimate_composer_draft
 from app.conversation.compaction import trigger_reason
 from app.conversation.questions import question_chat_text
 from app.ui.operation_review import OperationReviewDialog
-from app.ui.backdrop_blur import TranscriptFragment, gaussian_backdrop, uses_smooth_backdrop
 from app.ui.chat import ChatView
 from app.ui.conversation_history import ConversationHistoryDock, ConversationViewport
 from app.ui.context_window import ContextGauge
@@ -124,8 +122,6 @@ _STARTUP_GREETING_HEIGHT = 64
 _STARTUP_GREETING_GAP = 24
 _STARTUP_TRANSITION_MS = 340
 _APPROVAL_TRANSITION_MS = 240
-_BOTTOM_GLASS_BLUR_RADIUS = 18.0
-_BOTTOM_GLASS_BLUR_PADDING = 80
 _BOTTOM_GLASS_TOP_FEATHER = 34
 _MIDDLE_PANEL_WIDTH = 1120
 _BACKGROUND_TOP_CROP = 68
@@ -177,51 +173,22 @@ def _apply_greeting_font(widget: QWidget) -> None:
 
 
 class BottomGlassPane(QWidget):
-    """Composer backdrop with live blur when chat is idle."""
+    """Fade the transcript into the theme background behind the composer."""
 
-    def __init__(self, parent: QWidget | None = None):
+    def __init__(self, parent: ChatSurface):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAutoFillBackground(False)
-        self._backdrop_surface = None
-        self._chat_view = None
-        self._reuse_blur = False
-        self._transition_blur = None
-        self._reply_active = False
-        self._reply_backdrop = None
+        self._background_cache = None
 
-    def set_backdrop_widgets(self, surface: QWidget, chat_view: ChatView) -> None:
-        self._backdrop_surface = surface
-        self._chat_view = chat_view
-
-    def backdrop_widgets(self) -> tuple[QWidget | None, ChatView | None]:
-        return self._backdrop_surface, self._chat_view
-
-    def set_reply_active(self, active: bool) -> None:
-        if active != self._reply_active:
-            self._reply_active = active
-            self.invalidate_reply_backdrop()
-
-    def invalidate_reply_backdrop(self) -> None:
-        self._reply_backdrop = None
-        self._transition_blur = None
-        self.update()
-
-    def transcript_moved(self, *_):
-        if not self._reply_active:
-            self.update()
-
-    def reuse_transition_blur(self, enabled: bool) -> None:
-        # Reuse the blur only during a short composer/sidebar handoff. Normal
-        # scrolling and painting outside that transition stay live.
-        self._reuse_blur = enabled
-        self._transition_blur = None
+    def invalidate_background(self):
+        self._background_cache = None
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API name
         del event
-        backdrop = self._blurred_backdrop()
+        backdrop = self._background()
         if backdrop.isNull():
             return
         painter = QPainter(self)
@@ -234,90 +201,20 @@ class BottomGlassPane(QWidget):
             rect = QRectF(composer.geometry()).translated(-self.x(), -self.y())
             paint_composer_shadow(self, painter, rect)
 
-    def _blurred_backdrop(self) -> QPixmap:
-        surface = self._backdrop_surface
-        chat_view = self._chat_view
-        if surface is None or chat_view is None or self.width() <= 0 or self.height() <= 0:
-            return QPixmap()
-
-        source_in_surface = self.geometry()
-        key = (source_in_surface, surface.size(), surface.devicePixelRatioF())
-        if self._reply_active and self._reply_backdrop is not None and self._reply_backdrop[0] == key:
-            return self._reply_backdrop[1]
-
-        scale = self.devicePixelRatioF() if uses_smooth_backdrop(self) else 1.0
-        backdrop = QPixmap(self.size() * scale)
-        backdrop.setDevicePixelRatio(scale)
-        backdrop.fill(Qt.GlobalColor.transparent)
-        chat_content = chat_view.widget()
-        if chat_content is None:
-            return backdrop
-
-        content_top_left = chat_content.mapTo(surface, QPoint(0, 0))
-        content_rect = QRect(content_top_left, chat_content.size())
-        overlap = source_in_surface if self._reply_active else source_in_surface.intersected(content_rect)
-        if overlap.isEmpty():
-            return backdrop
-
-        target_rect = QRect(
-            overlap.topLeft() - source_in_surface.topLeft(),
-            overlap.size(),
-        )
-        render_background = getattr(surface, "paint_background_region", None)
-        if callable(render_background):
-            background_painter = QPainter(backdrop)
-            render_background(background_painter, QRectF(target_rect), QRectF(overlap))
-            background_painter.end()
-        else:
-            surface.render(
-                backdrop,
-                target_rect.topLeft() - overlap.topLeft(),
-                QRegion(overlap),
-                QWidget.RenderFlag.DrawWindowBackground,
-            )
-
-        if self._reply_active:
-            backdrop = self._feather_top(backdrop)
-            self._reply_backdrop = (key, backdrop)
-            return backdrop
-
-        chat_source = QRect(
-            overlap.x() - content_rect.x(),
-            overlap.y() - content_rect.y(),
-            overlap.width(),
-            overlap.height(),
-        )
-        blur_bounds = QRect(QPoint(0, 0), chat_content.size())
-        # Composer clearance is empty layout space. Keep enough padding for
-        # blur spill, but don't snapshot and blur that growing blank area.
-        blur_bounds.setBottom(min(blur_bounds.bottom(),
-            chat_content.layout().contentsRect().bottom() + _BOTTOM_GLASS_BLUR_PADDING))
-        expanded_source = chat_source.adjusted(
-            -_BOTTOM_GLASS_BLUR_PADDING,
-            -_BOTTOM_GLASS_BLUR_PADDING,
-            _BOTTOM_GLASS_BLUR_PADDING,
-            _BOTTOM_GLASS_BLUR_PADDING,
-        ).intersected(blur_bounds)
-        if not expanded_source.isEmpty():
-            if self._reuse_blur:
-                # The sidebar moves the column horizontally. Blur the full
-                # stable-width strip once, then sample it at the current origin.
-                expanded_source.setLeft(0)
-                expanded_source.setRight(blur_bounds.right())
-            key = (expanded_source, chat_content.width(), chat_content.devicePixelRatioF())
-            cached = self._transition_blur
-            if cached is not None and cached[0] == key:
-                blurred_fragment = cached[1]
-            else:
-                blurred_fragment = self._soften(chat_content.grab(expanded_source))
-                if self._reuse_blur:
-                    self._transition_blur = (key, blurred_fragment)
-            fragment_offset = chat_source.topLeft() - expanded_source.topLeft()
-            text_painter = QPainter(backdrop)
-            text_painter.setClipRect(target_rect)
-            text_painter.drawPixmap(target_rect.topLeft() - fragment_offset, blurred_fragment)
-            text_painter.end()
-        return self._feather_top(backdrop)
+    def _background(self) -> QPixmap:
+        # Only the wallpaper belongs here. Scrolling and streaming never
+        # require a snapshot of the widgets underneath the composer.
+        surface = self.parentWidget()
+        scale = self.devicePixelRatioF()
+        key = (self.geometry(), surface.geometry(), surface.parentWidget().size(), scale)
+        if self._background_cache is None or self._background_cache[0] != key:
+            backdrop = QPixmap(self.size() * scale)
+            backdrop.setDevicePixelRatio(scale)
+            backdrop.fill(Qt.GlobalColor.transparent)
+            with QPainter(backdrop) as painter:
+                surface.paint_background_region(painter, QRectF(self.rect()), QRectF(self.geometry()))
+            self._background_cache = (key, self._feather_top(backdrop))
+        return self._background_cache[1]
 
     @staticmethod
     def _feather_top(pixmap: QPixmap) -> QPixmap:
@@ -340,31 +237,6 @@ class BottomGlassPane(QWidget):
         )
         painter.end()
         return pixmap
-
-    def _soften(self, pixmap: QPixmap) -> QPixmap:
-        if uses_smooth_backdrop(self):
-            return gaussian_backdrop(pixmap, _BOTTOM_GLASS_BLUR_RADIUS)
-        if pixmap.isNull():
-            return pixmap
-
-        scene = QGraphicsScene()
-        scene.setSceneRect(QRectF(pixmap.rect()))
-
-        item = TranscriptFragment(pixmap)
-        if item.boundingRect().isEmpty():
-            return pixmap
-        blur = QGraphicsBlurEffect()
-        blur.setBlurRadius(_BOTTOM_GLASS_BLUR_RADIUS)
-        blur.setBlurHints(QGraphicsBlurEffect.BlurHint.QualityHint)
-        item.setGraphicsEffect(blur)
-        scene.addItem(item)
-
-        softened = QPixmap(pixmap.size())
-        softened.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(softened)
-        scene.render(painter, QRectF(softened.rect()), QRectF(pixmap.rect()))
-        painter.end()
-        return softened
 
 
 class ChatSurface(QWidget):
@@ -747,10 +619,6 @@ class MainWindow(QMainWindow):
 
         self.bottom_glass = BottomGlassPane(content)
         self.bottom_glass.setObjectName("bottomGlass")
-        self.bottom_glass.set_backdrop_widgets(content, self.chat)
-        self.history_dock.motion_changed.connect(self.bottom_glass.reuse_transition_blur)
-        self.chat.thinking_changed.connect(self.bottom_glass.set_reply_active)
-        self.theme_controller.changed.connect(self.bottom_glass.invalidate_reply_backdrop)
 
         self.startup_greeting = QLabel(self._greeting_message, content)
         self.startup_greeting.setObjectName("startupGreeting")
@@ -964,8 +832,6 @@ class MainWindow(QMainWindow):
         self.attachment_tray.changed.connect(self._refresh_attachment_composer)
         self.attachment_tray.notice.connect(self._attachment_notice)
         self.attachment_tray.idle.connect(self._attachment_idle)
-        self.chat.verticalScrollBar().valueChanged.connect(self.bottom_glass.transcript_moved)
-        self.chat.verticalScrollBar().rangeChanged.connect(self.bottom_glass.transcript_moved)
         self._greeting_save_timer = QTimer(self)
         self._greeting_save_timer.setSingleShot(True)
         self._greeting_save_timer.timeout.connect(self._save_greeting_message)
@@ -2642,7 +2508,6 @@ class MainWindow(QMainWindow):
         if self._question_submission and self._question_exit:
             # Keep the widget until the fade ends, but retire its submission key.
             self._question_key = None
-            self.bottom_glass.reuse_transition_blur(False)
             return
         self._clear_question_form()
         if self._question_submission:
@@ -2855,7 +2720,6 @@ class MainWindow(QMainWindow):
 
     def _animate_composer_height(self, height: int, *, animated: bool = True, reveal=None,
                                  opacity: float = 1., on_finished=None) -> None:
-        self.bottom_glass.reuse_transition_blur(False)
         if self._approval_transition is not None:
             self._approval_transition.stop()
             self._approval_transition.deleteLater()
@@ -2906,15 +2770,12 @@ class MainWindow(QMainWindow):
 
         def finish() -> None:
             self._approval_transition = None
-            self.bottom_glass.reuse_transition_blur(False)
             resize(height)
             finish_reveal()
             transition.deleteLater()
 
         transition.finished.connect(finish)
         self._approval_transition = transition
-        self.bottom_glass.reuse_transition_blur(
-            self._question_panel is not None and self._approval_panel is None and self.thread is None)
         self._position_overlays()
         transition.start()
 

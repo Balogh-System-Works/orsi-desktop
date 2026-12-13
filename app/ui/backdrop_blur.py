@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QGraphicsBlurEffect, QGraphicsPixmapItem
+from PySide6.QtWidgets import QGraphicsBlurEffect
 
 from app.ui.theme_runtime import controller_for
 
@@ -17,36 +17,6 @@ def _theme_identity(widget):
 
 def uses_smooth_backdrop(widget):
     return _theme_identity(widget) == "conformist"
-
-
-class TranscriptFragment(QGraphicsPixmapItem):
-    """Limit Qt's blur buffer to the painted part of a transcript snapshot."""
-
-    def __init__(self, pixmap):
-        from PIL import Image
-
-        super().__init__(pixmap)
-        image = pixmap.toImage()
-        if image.depth() != 32:
-            self._bounds = super().boundingRect()
-            return
-        # Test all four bytes so the scan works on native premultiplied pixels
-        # without a full-frame channel conversion or a byte-order assumption.
-        pixels = Image.frombuffer("RGBA", (image.width(), image.height()), image.constBits(),
-                                  "raw", "RGBA", image.bytesPerLine(), 1)
-        bounds = pixels.getbbox(alpha_only=False)
-        self._bounds = QRectF()
-        if bounds:
-            # Keep the original pixmap origin and Qt's two-pixel blur sampling
-            # grid. The effect adds its own spill margin around these bounds.
-            left, top, right, bottom = bounds
-            step = 2 * pixmap.devicePixelRatio()
-            grid = QRectF(left / step, top / step, (right - left) / step,
-                          (bottom - top) / step).toAlignedRect()
-            self._bounds = QRectF(grid.topLeft() * 2, grid.size() * 2)
-
-    def boundingRect(self):  # noqa: N802
-        return self._bounds
 
 
 def gaussian_backdrop(source: QPixmap, radius: float) -> QPixmap:

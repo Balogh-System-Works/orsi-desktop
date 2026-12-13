@@ -257,9 +257,7 @@ class UiTests(unittest.TestCase):
             window.input.horizontalScrollBarPolicy(),
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
         )
-        surface, chat = window.bottom_glass.backdrop_widgets()
-        self.assertIs(surface, window._content)
-        self.assertIs(chat, window.chat)
+        self.assertIs(window.bottom_glass.parentWidget(), window._content)
         self.assertTrue(window.settings_panel.isAncestorOf(window.model_selector))
         pasted = ("A full paragraph.\n\n" * 3000).rstrip()
         window.input.setPlainText(pasted)

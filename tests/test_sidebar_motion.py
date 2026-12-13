@@ -84,7 +84,7 @@ def test_sidebar_wallpaper_has_a_smooth_gaussian_falloff(app, tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("size", [(1920, 1080), (760, 650)])
-def test_transcript_stays_live_and_bottom_blur_is_bounded_during_slide(app, tmp_path, monkeypatch, size):
+def test_transcript_stays_live_without_captures_during_slide(app, tmp_path, monkeypatch, size):
     window, _ = create_window(tmp_path)
     try:
         window.resize(*size)
@@ -92,15 +92,16 @@ def test_transcript_stays_live_and_bottom_blur_is_bounded_during_slide(app, tmp_
         window._position_overlays()
         window.chat.add_message("Agent", "The answer must stay visible throughout the sidebar slide. " * 5)
         app.processEvents()
-        softens = []
-        original = window.bottom_glass._soften
-        def soften(pixmap):
-            softens.append(pixmap.size())
-            return original(pixmap)
-        monkeypatch.setattr(window.bottom_glass, "_soften", soften)
+        captures = []
+        grab = window.chat.widget().grab
+
+        def track_capture(*args):
+            captures.append(args)
+            return grab(*args)
+
+        monkeypatch.setattr(window.chat.widget(), "grab", track_capture)
         message = window.chat._messages[0]
         for opening in (True, False):
-            softens.clear()
             window.history_button.setChecked(opening)
             animation = window.history_dock.animation
             animation.pause()
@@ -113,11 +114,9 @@ def test_transcript_stays_live_and_bottom_blur_is_bounded_during_slide(app, tmp_
                 hidden = window.grab(region).toImage()
                 message.show()
                 assert visible != hidden, "Transcript is blank or obscured by a cached frame"
-            assert len(softens) <= 2, f"Blur was recomputed {len(softens)} times during the slide"
+            assert not captures
             animation.setCurrentTime(animation.duration())
             app.processEvents()
-        assert not window.bottom_glass._reuse_blur
-        assert window.bottom_glass._transition_blur is None
     finally:
         wait_for(lambda: window._history_list_thread is None)
         window.close()
@@ -224,7 +223,7 @@ def test_resizing_or_retheming_finishes_slide_and_releases_width_lock(app, tmp_p
         assert dock.animation.state() == QAbstractAnimation.State.Stopped
         assert dock.width() == 272 and dock.sidebar.isVisible()
         assert dock.parentWidget().layout().isEnabled()
-        assert not dock._moving and not window.bottom_glass._reuse_blur
+        assert not dock._moving
         assert window.chat_host._locked_width is None
         assert window.chat.width() == window._root.width() - 272
         assert window.input.toPlainText() == "Keep this draft through layout changes"
@@ -271,7 +270,7 @@ def test_sidebar_reveal_uses_live_settings_speed_and_reduced_motion_without_rebl
         assert animation.state() == QAbstractAnimation.State.Stopped
         assert dock.width() == 272 and sidebar.isVisible()
         assert dock.parentWidget().layout().isEnabled()
-        assert not dock._moving and not window.bottom_glass._reuse_blur
+        assert not dock._moving
         assert window.chat_host._locked_width is None
         panel.hide()
         window.history_button.click()
@@ -324,7 +323,7 @@ def test_interrupted_sidebar_reveal_is_cancelled_on_close_or_profile_clear(app, 
         assert animation.state() == QAbstractAnimation.State.Stopped
         assert window.history_dock.width() == 0 and window.history_sidebar.isHidden()
         assert window.history_dock.parentWidget().layout().isEnabled()
-        assert not window.history_dock._moving and not window.bottom_glass._reuse_blur
+        assert not window.history_dock._moving
         wait_for(lambda: window._history_list_thread is None)
         app.processEvents()
         assert window.history_sidebar.isHidden() and window.history_dock.width() == 0

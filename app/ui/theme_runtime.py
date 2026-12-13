@@ -688,8 +688,7 @@ class ThemeController(QObject):
     def _refresh_appearance(self):
         self.apply_tree(self.window)
         self.window.chat.refresh_theme()
-        self.window.bottom_glass._transition_blur = None
-        self.window.bottom_glass.update()
+        self.window.bottom_glass.invalidate_background()
 
     def select_font(self, identity, *, persist=True):
         family = load_font(identity)
@@ -706,6 +705,7 @@ class ThemeController(QObject):
         self.font_settings.close()
         self.font_identity, self._font_family, self.font_notice = "theme", "", ""
         self.apply_tree(self.window)
+        self.window.bottom_glass.invalidate_background()
         previous.close()
         self.repository.clear()
 

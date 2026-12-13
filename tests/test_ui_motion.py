@@ -3,8 +3,8 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QPointF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QWheelEvent
-from PySide6.QtWidgets import QApplication, QGraphicsPixmapItem, QScrollArea, QWidget
+from PySide6.QtGui import QColor, QImage, QWheelEvent
+from PySide6.QtWidgets import QApplication, QScrollArea, QWidget
 
 from app.ui.motion import install_smooth_scroll
 from tests.test_attachment_composer import windows, wait_for, text_file
@@ -63,51 +63,34 @@ def test_scrolling_up_during_streaming_is_not_overridden_by_queued_tail_follow(w
     chat.set_thinking(False)
 
 
-def test_scrolling_and_streaming_reuse_one_backdrop_until_reply_finishes(windows, monkeypatch):
+def test_scrolling_and_streaming_never_capture_the_transcript(windows, monkeypatch):
     window = windows()
     window._leave_intro_mode()
     chat, glass = window.chat, window.bottom_glass
     for index in range(12):
         chat.add_message("Agent", f"Message {index}\n" + "Long synthetic paragraph. " * 30)
     bar = chat.verticalScrollBar()
-    wait_for(lambda: bar.maximum() > 200 and bar.value() == bar.maximum())
-    blur_calls = []
-    monkeypatch.setattr(glass, "_soften", lambda pixmap: blur_calls.append(pixmap.size()) or pixmap)
-    chat.set_thinking(True)
-    initial = glass._blurred_backdrop()
-    before = bar.value()
-    wheel(chat, pixel=150)
-    assert bar.value() < before
-    chat.set_stream_preview("More streamed text " * 40)
-    QApplication.processEvents()
-    assert glass._blurred_backdrop().cacheKey() == initial.cacheKey()
-    wheel(chat, pixel=150)
-    assert glass._blurred_backdrop().cacheKey() == initial.cacheKey()
-    assert not blur_calls
-    chat.set_thinking(False)
-    QApplication.processEvents()
-    bar.setValue(bar.maximum() // 2)
-    glass._blurred_backdrop()
-    assert blur_calls
+    wait_for(lambda: window._intro_transition is None and bar.value() == bar.maximum() > 600)
+    captures = []
+    grab = chat.widget().grab
 
+    def track_capture(*args):
+        captures.append(args)
+        return grab(*args)
 
-def test_transcript_blur_skips_transparent_margins_without_moving_the_halo(windows, monkeypatch):
-    from app.ui import main_window
-
-    glass = windows().bottom_glass
-    for scale in (1, 2):
-        source = QPixmap(640 * scale, 180 * scale)
-        source.setDevicePixelRatio(scale)
-        source.fill(Qt.GlobalColor.transparent)
-        assert main_window.TranscriptFragment(source).boundingRect().isEmpty()
-        with QPainter(source) as painter:
-            painter.fillRect(391, 51, 101, 57, QColor(100, 150, 200, 190))
-        bounds = main_window.TranscriptFragment(source).boundingRect()
-        assert bounds.contains(QPointF(391, 51)) and bounds.width() < 110
-        actual = glass._soften(source).toImage()
-        with monkeypatch.context() as patch:
-            patch.setattr(main_window, "TranscriptFragment", QGraphicsPixmapItem)
-            assert actual == glass._soften(source).toImage()
+    monkeypatch.setattr(chat.widget(), "grab", track_capture)
+    initial = glass._background().cacheKey()
+    for streaming in (False, True, False):
+        chat.set_thinking(streaming)
+        before = bar.value()
+        wheel(chat, pixel=150)
+        if streaming:
+            chat.set_stream_preview("More streamed text " * 40)
+        QApplication.processEvents()
+        glass.repaint()
+        assert bar.value() == before - 150
+        assert glass._background().cacheKey() == initial
+    assert not captures
 
 
 def test_scroll_reuses_markdown_geometry_until_reflow(windows, monkeypatch):
