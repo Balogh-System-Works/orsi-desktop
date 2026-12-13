@@ -148,6 +148,7 @@ def run_web_worker(request, *, timeout, cancellation):
             "unsupported_content": "This reader supports public HTML and text pages.",
             "unsupported_encoding": "The website returned an unsupported content encoding.",
             "redirect_limit": "The website exceeded the redirect limit.",
+            "empty_text": "The URL returned an empty or whitespace-only text document. Check the source URL.",
             "unreadable_page": "Readable page text was unavailable; the page may require JavaScript or login.",
             "http_error": "The website returned an unsuccessful HTTP response.",
             "invalid_search_response": "The search provider returned an unrecognized page."}

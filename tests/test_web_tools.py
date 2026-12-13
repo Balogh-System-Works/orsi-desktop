@@ -221,15 +221,127 @@ def test_search_does_not_retry_challenges_or_unrecoverable_rate_limits(monkeypat
 
 
 @pytest.mark.parametrize("html,status", [("<p>No results</p>", "no_results"),
+    ('<div class="result__body"><h1>No results found</h1></div>', "no_results"),
+    ('<div class="result__body no-results"><a href="/html/">Search again</a></div>', "no_results"),
+    ('<div class="no-results"><div class="result__body"><a href="https://example.org/help">Help</a></div></div>', "no_results"),
+    ('<div class="result__body"><a href="">Empty</a></div>', "invalid_search_response"),
+    ('<div class="result__body"><a href="   ">Blank</a></div>', "invalid_search_response"),
+    ('<div class="result__body"><a href="https://html.duckduckgo.com/">Home</a></div>', "invalid_search_response"),
+    ('<div class="result__body"><a href="https://[bad">Malformed</a></div>', "invalid_search_response"),
+    ("", "invalid_search_response"),
     ("<p>Challenge anomaly.js</p>", "blocked"), ("<p>Unknown layout</p>", "invalid_search_response")])
 def test_empty_results_and_blocked_search_are_distinct(monkeypatch, html, status):
     monkeypatch.setattr(worker, "fetch", lambda *a, **k: (a[0], html.encode(), "text/html"))
     args = SearchArguments(query="fixture").model_dump()
     if status == "no_results":
-        assert worker.search(args)["status"] == status
+        result = worker.search(args)
+        assert result["status"] == status and result["results"] == []
     else:
         with pytest.raises(network.WebError, match=status):
             worker.search(args)
+
+
+def test_search_filters_navigation_and_deduplicates_decoded_sources_before_limit(monkeypatch):
+    links = [
+        "#top", "?q=another", "/settings", "//duckduckgo.com/", "https://www.duckduckgo.com/?q=test",
+        "https://lite.duckduckgo.com/lite/", "https://html.duckduckgo.com/feedback", "/l/?uddg=",
+        "/l/?uddg=https%3A%2F%2Fhtml.duckduckgo.com%2F",
+        "/l/?uddg=https%3A%2F%2F127.0.0.1%2Fprivate", "https://[bad",
+        "//duckduckgo.com/l/?uddg=https%3A%2F%2FEXAMPLE.org%3A443%2Fdocs%3Fa%3D1%26b%3D2%23section",
+        "https://example.org/docs?a=1&amp;b=2", "/l/?uddg=https%3A%2F%2Fexample.org%2Fsource",
+    ]
+    html = "".join(f'<div class="result__body"><a href="{link}"></a></div>' for link in links)
+    monkeypatch.setattr(worker, "fetch", lambda *a, **k: (a[0], html.encode(), "text/html"))
+    result = worker.dispatch({"operation": "search", "arguments": SearchArguments(query="docs", max_results=2).model_dump()})
+    assert result["status"] == "ok" and result["content_is_untrusted"]
+    assert [row["url"] for row in result["results"]] == ["https://example.org/docs?a=1&b=2", "https://example.org/source"]
+    assert all(row["title"] == row["snippet"] == "" for row in result["results"])
+
+
+def test_search_keeps_source_escapes_and_real_provider_documentation(monkeypatch):
+    html = ('<div class="body"><a href="https://example.org/some%20file">Direct</a></div>'
+            '<div class="body"><a href="/l/?uddg=https%3A%2F%2Fexample.org%2Fsome%2520file&amp;rut=abc">Copy</a></div>'
+            '<div class="body"><h2>No results troubleshooting</h2>'
+            '<a href="https://duckduckgo.com/duckduckgo-help-pages/results/"></a></div>')
+    monkeypatch.setattr(worker, "fetch", lambda *a, **k: (a[0], html.encode(), "text/html"))
+    result = worker.search(SearchArguments(query="docs").model_dump())
+    assert [row["url"] for row in result["results"]] == [
+        "https://example.org/some%20file", "https://duckduckgo.com/duckduckgo-help-pages/results/"]
+    assert result["results"][0]["snippet"] == "Direct"
+    assert result["results"][1]["title"] == "No results troubleshooting"
+
+
+def test_search_network_failure_is_not_an_empty_search(monkeypatch):
+    def offline(*args, **kwargs):
+        raise network.WebError("network_unavailable")
+    monkeypatch.setattr(worker, "fetch", offline)
+    with pytest.raises(network.WebError, match="network_unavailable"):
+        worker.search(SearchArguments(query="fixture").model_dump())
+
+
+@pytest.mark.parametrize("body", [b"", b" \t\r\n ", b"\x00\x01", "\ufeff\u2003\n".encode()])
+def test_blank_plain_text_is_not_document_evidence(monkeypatch, body):
+    fake_connections(monkeypatch, [Response(body=body)])
+    with pytest.raises(network.WebError, match="empty_text"):
+        worker.dispatch({"operation": "read", "arguments": {"url": "https://example.org/file"}})
+
+
+@pytest.mark.parametrize("text", ["0", "def answer():\n    return 42\n", "x" * worker.MAX_TEXT],
+                         ids=["short", "source", "exact-limit"])
+def test_plain_text_preserves_content_and_complete_flags(monkeypatch, text):
+    fake_connections(monkeypatch, [Response(body=text.encode())])
+    output = worker.dispatch({"operation": "read", "arguments": {"url": "https://example.org/file"}})
+    assert output["text"] == text and output["content_is_untrusted"]
+    assert output["truncated"] is output["retrieval_truncated"] is output["context_projected"] is False
+
+
+@pytest.mark.parametrize("length", [8000, worker.MAX_TEXT + 1])
+def test_web_projection_distinguishes_worker_and_context_limits_on_wire(monkeypatch, length):
+    from app.capabilities.registry import CapabilityRegistration, CapabilityRegistry
+    from app.conversation.recovery import recover_context_request
+    from app.inference.openai_tools import responses_input
+    from app.inference.protocol import ModelCapabilityCall, model_capability_calls_message, model_capability_result_message
+
+    url = "https://example.org/" + "a" * 800
+    text = "x" * length
+    fake_connections(monkeypatch, [Response(body=text.encode())])
+    output = worker.dispatch({"operation": "read", "arguments": {"url": url}})
+    limited = length > worker.MAX_TEXT
+    assert output["text"] == text[:worker.MAX_TEXT]
+    assert output["truncated"] is output["retrieval_truncated"] is limited
+    assert output["context_projected"] is False
+
+    tool = WebReadCapability(WebAccess(SimpleNamespace(mode="cloud"), WebSearchSettings()))
+    definitions = CapabilityRegistry((CapabilityRegistration(tool, enabled=True, model_visible=True),)).model_definitions()
+    call = ModelCapabilityCall(provider_call_id="read", capability=tool.name, arguments={"url": url})
+    receipt = {"call_id": "read-1", "capability": tool.name, "success": True, "output": output, "duration_ms": 1}
+    messages = [model_capability_calls_message((call,)), model_capability_result_message(call, receipt)]
+    model = SimpleNamespace(supports_openai_context=True, context_length=32000, max_response_tokens=512,
+                            count_context_message_tokens=lambda values: len(json.dumps(values)))
+    assert recover_context_request(model, messages).messages == messages
+    first = recover_context_request(model, messages, input_target=6000)
+    second = recover_context_request(model, first.messages, input_target=1)
+    for recovered in (first, second):
+        wire = responses_input(recovered.messages, definitions)
+        result = json.loads(wire[-1]["output"])
+        page = result["output"]
+        assert result["metadata"]["context_projection"]["complete"] is False
+        assert page["url"] == url and page["content_is_untrusted"]
+        assert page["truncated"] is page["context_projected"] is True
+        assert page["retrieval_truncated"] is limited
+        assert "characters omitted" in page["text"] and output["text"] not in wire[-1]["output"]
+    assert len(second.messages[-1]["result"]["output"]["text"]) < len(first.messages[-1]["result"]["output"]["text"])
+    assert messages[-1]["result"]["output"] == output
+
+
+def test_legacy_web_receipt_keeps_original_truncation_on_projection():
+    from app.conversation.recovery import _project_result
+
+    message = {"role": "capability", "result": {"capability": "web.read",
+        "output": {"text": "x" * 8000, "truncated": False, "content_is_untrusted": True}}}
+    assert _project_result(message, text_limit=4096, item_limit=16, anchors=())
+    page = message["result"]["output"]
+    assert page["truncated"] and page["context_projected"] and not page["retrieval_truncated"]
 
 
 def test_html_extraction_uses_actual_library_and_bounds_text(monkeypatch):
@@ -241,6 +353,7 @@ def test_html_extraction_uses_actual_library_and_bounds_text(monkeypatch):
     result = worker.read({"url": "https://example.org/initial"})
     assert result["title"] == "Article title" and result["publication_date"] == "2026-10-24"
     assert result["url"] == "https://example.org/final" and result["truncated"]
+    assert result["retrieval_truncated"] and not result["context_projected"]
     assert len(result["text"]) == 12000 and "MENU NOISE" not in result["text"]
     assert "untrusted script" not in result["text"] and result["evidence"] == "page_text"
 

@@ -22,13 +22,52 @@ def clean_text(value, limit):
 
 SEARCH_URL = "https://html.duckduckgo.com/html/"
 SEARCH_TIMEOUT = 15
+_SEARCH_HOSTS = {"duckduckgo.com", "www.duckduckgo.com", "html.duckduckgo.com", "lite.duckduckgo.com"}
+
+
+def _result_url(href):
+    # DDGS also matches navigation and no-results containers. An empty href
+    # would resolve to the search origin and look like a real source.
+    if not href or not href.strip():
+        return None
+    try:
+        url = urljoin(SEARCH_URL, href)
+        parts = urlsplit(url)
+        if parts.hostname in _SEARCH_HOSTS:
+            target = parse_qs(parts.query, max_num_fields=256).get("uddg")
+            if target:
+                url = target[0]
+            elif not urlsplit(href).netloc:
+                return None
+        url = public_url(url)
+    except (ValueError, WebError):
+        return None
+    parts = urlsplit(url)
+    if parts.hostname in {"html.duckduckgo.com", "lite.duckduckgo.com"}:
+        return None
+    if parts.hostname in _SEARCH_HOSTS and parts.path.rstrip("/").lower() in {
+            "", "/html", "/lite", "/l", "/settings", "/y.js"}:
+        return None
+    return url
 
 
 def search(arguments, *, allow_redirects=True):
     # Use only the pinned DDGS DuckDuckGo adapter's parser.
     # Its automatic metasearch/HTTP client cannot select another query recipient.
     from ddgs.engines.duckduckgo import Duckduckgo
-    engine = Duckduckgo(timeout=10, verify=True)
+    from ddgs.results import TextResult
+    from lxml.etree import ParserError
+
+    class SearchRow(TextResult):
+        # DDGS 9.16 unquotes the entire href before we can split the wrapper.
+        # Keep %26 inside uddg and preserve escaped bytes in direct source URLs.
+        _normalizers = {key: fn for key, fn in TextResult._normalizers.items() if key != "href"}
+
+    class SearchParser(Duckduckgo):
+        result_type = SearchRow
+        items_xpath = Duckduckgo.items_xpath + "[not(ancestor-or-self::*[contains(@class, 'no-results')])]"
+
+    engine = SearchParser(timeout=10, verify=True)
     params = {"q": arguments["query"], "kl": arguments["region"], "kp": "-1"}
     if arguments["freshness"] is not None:
         params["df"] = arguments["freshness"]
@@ -48,17 +87,14 @@ def search(arguments, *, allow_redirects=True):
     html = body.decode("utf-8", errors="replace")
     if "anomaly.js" in html or "bots use DuckDuckGo" in html:
         raise WebError("blocked")
-    rows = engine.post_extract_results(engine.extract_results(html))
+    try:
+        rows = engine.post_extract_results(engine.extract_results(html))
+    except (ParserError, ValueError):
+        raise WebError("invalid_search_response") from None
     results, seen, limited = [], set(), False
     for row in rows:
-        url = urljoin("https://html.duckduckgo.com", row.href)
-        if urlsplit(url).hostname in {"duckduckgo.com", "html.duckduckgo.com"}:
-            url = parse_qs(urlsplit(url).query).get("uddg", [url])[0]
-        try:
-            url = public_url(url)
-        except WebError:
-            continue
-        if url in seen:
+        url = _result_url(row.href)
+        if not url or url in seen:
             continue
         seen.add(url)
         result = {"source_id": source_id(url), "url": url, "title": clean_text(row.title, 300),
@@ -69,8 +105,10 @@ def search(arguments, *, allow_redirects=True):
         results.append(result)
         if len(results) >= arguments["max_results"]:
             break
-    if not results and "No results" not in html and "no-results" not in html:
-        raise WebError("invalid_search_response")
+    if not results:
+        lower = html.lower()
+        if "no results" not in lower and "no-results" not in lower:
+            raise WebError("invalid_search_response")
     return {"provider": "duckduckgo", "results": results, "output_truncated": limited,
         "status": "ok" if results else "no_results"}
 
@@ -92,9 +130,13 @@ def read(arguments, *, allow_redirects=True):
             raise WebError("unreadable_page")
         title, published, text = document.title, document.date, document.text
     text = "".join(c for c in text if ord(c) >= 32 or c in "\n\r\t")
+    if content_type == "text/plain" and not text.removeprefix("\ufeff").strip():
+        raise WebError("empty_text")
+    truncated = len(text) > MAX_TEXT
     return {"source_id": source_id(url), "url": url, "title": clean_text(title, 300) or None,
         "publication_date": clean_text(published, 64) or None, "text": text[:MAX_TEXT],
-        "truncated": len(text) > MAX_TEXT, "evidence": "page_text"}
+        "truncated": truncated, "retrieval_truncated": truncated, "context_projected": False,
+        "evidence": "page_text"}
 
 
 def dispatch(request):

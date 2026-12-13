@@ -102,7 +102,16 @@ def _project_result(message: dict, *, text_limit: int, item_limit: int, anchors:
         return False
     paged = result.get("capability") in {"skill.read_reference", "conversation.read_turn"}
     source_page = result.get("capability") == "filesystem.read_text" and isinstance(output, dict) and "text_offset" in output
-    if (paged or source_page) and isinstance(output, dict) and isinstance(output.get("text"), str):
+    web_page = result.get("capability") == "web.read" and isinstance(output, dict) and isinstance(output.get("text"), str)
+    if web_page:
+        # Keep the citation and flags intact even when a smaller projection
+        # would otherwise turn the entire result into an excerpt of JSON.
+        text = _text_excerpt(output["text"], text_limit, anchors)
+        if text == output["text"]:
+            return False
+        projected = {**output, "text": text, "truncated": True, "context_projected": True,
+            "retrieval_truncated": output.get("retrieval_truncated", output.get("truncated", False))}
+    elif (paged or source_page) and isinstance(output, dict) and isinstance(output.get("text"), str):
         # This reader has contiguous byte offsets. Preserve its provenance and
         # continuation contract when projecting, rather than joining head/tail
         # snippets and leaving a misleading complete_document flag.
@@ -131,7 +140,7 @@ def _project_result(message: dict, *, text_limit: int, item_limit: int, anchors:
         projected = _project_value(output, text_limit=text_limit, item_limit=item_limit, anchors=anchors)
     encoded_projection = _encoded(projected)
     # Very broad dictionaries can exceed the budget despite per-value projection.
-    if len(encoded_projection) > text_limit * 3 and not (paged or source_page):
+    if len(encoded_projection) > text_limit * 3 and not (paged or source_page or web_page):
         projected = {"context_projection_excerpt": _text_excerpt(raw.decode("utf-8"), text_limit, anchors)}
         if isinstance(output, dict):
             projected.update({key: value for key, value in output.items()
