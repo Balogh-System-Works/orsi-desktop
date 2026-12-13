@@ -211,6 +211,7 @@ class ToolHost:
         deadline_cancellation: _DeadlineCancellationToken,
         activity_observer: Callable[[str], None] | None = None,
         tool_paths=None,
+        delivered_inspections=frozenset(),
     ) -> _CallOutcome:
         phase_timings = {}
         preparation_started = perf_counter()
@@ -267,6 +268,7 @@ class ToolHost:
             host_access_policy=host_access_policy,
             activity_observer=activity_observer,
             project_tool_result=tool_paths.result if tool_paths is not None else None,
+            delivered_inspections=delivered_inspections,
             check_cloud_source=check_cloud_source if tool_paths is not None else None,
         )
         try:

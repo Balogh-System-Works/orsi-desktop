@@ -117,6 +117,7 @@ _READ_CAPABILITIES = frozenset(
         "filesystem.list",
         "filesystem.read_text",
         "filesystem.search",
+        "project.assess",
     }
 )
 _WRITE_CAPABILITIES = frozenset(
@@ -421,6 +422,7 @@ def agent_system_prompt(
             )
         for name, detail in (("project.verify", "runs a bounded project build or selected test command after exact approval"),
                 ("project.inspect", "inspects a local preview or project desktop window after exact approval"),
+                ("project.assess", "records an optional visual assessment of a screenshot delivered this turn"),
                 ("shell.run", "runs an approved bounded PowerShell/cmd command in an absolute working directory; supports scripts and pipelines with account access, not an OS sandbox"),
                 ("conversation.read_turn", "recalls bounded original neutral evidence from this conversation")):
             if name in capability_names:

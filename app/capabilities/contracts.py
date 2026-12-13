@@ -103,6 +103,7 @@ class CapabilityContext:
     activity_observer: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
     project_tool_result: Callable[[dict], dict] | None = field(default=None, repr=False, compare=False)
     check_cloud_source: Callable[[Any], None] | None = field(default=None, repr=False, compare=False)
+    delivered_inspections: frozenset[str] = frozenset()
 
 
 class CapabilityExecutionError(RuntimeError):

@@ -4,7 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from app.capabilities.application_launch import ApplicationLaunchCapability
-from app.capabilities.project_verification import ProjectVerifyCapability, ProjectInspectCapability
+from app.capabilities.project_verification import ProjectVerifyCapability, ProjectInspectCapability, ProjectAssessCapability
 from app.capabilities.shell_run import ShellRunCapability
 from app.capabilities.contracts import Capability
 from app.capabilities.filesystem_copy import FilesystemCopyCapability
@@ -51,6 +51,7 @@ def build_builtin_registry(
         (config.general_execution_enabled and config.application_launch_enabled, ApplicationLaunchCapability),
         (config.general_execution_enabled and config.project_verify_enabled, lambda: ProjectVerifyCapability(state_directory)),
         (config.general_execution_enabled and config.project_inspect_enabled, lambda: ProjectInspectCapability(state_directory)),
+        (config.general_execution_enabled and config.project_inspect_enabled, ProjectAssessCapability),
         (config.general_execution_enabled and config.shell_run_enabled, ShellRunCapability),
     ]
     if provider_models_access is not None:

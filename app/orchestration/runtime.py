@@ -19,7 +19,8 @@ from app.agent.contracts import AgentRunResult, AgentRunStatus, SettledCall
 from app.agent.edit_progress import EditProgressTracker
 from app.agent.feedback import call_fingerprint, constrained_fallback_messages, failure_result, json_size, protocol_feedback
 from app.agent.progress import RECOVERY_STOP_STATUSES, recorded_tool_results, recovery_stop_progress
-from app.agent.inspection_images import inspection_image_message, without_inspection_pixels
+from app.agent.inspection_images import (inspection_guidance, inspection_image_message,
+                                         submitted_inspections, without_inspection_pixels)
 from app.capabilities.contracts import PermissionClass, CapabilityErrorCode, CapabilityFailure
 from app.inference.attachments import AttachmentError, has_attachments
 from app.inference.cloud_errors import CLOUD_ACCESS_DENIED, CLOUD_INPUT_BLOCKED, CloudErrorCode
@@ -238,7 +239,7 @@ class AgentRuntime(ToolHost):
         requests = protocols = calls_count = output_repairs = 0
         bounded_level = 0
         settled, completions = [], []
-        delivered_visuals, pending_visuals = [], []
+        delivered_visuals, pending_visuals, inspection_deliveries = [], {}, {}
         completion = CompletionMetadata()
         definitions = tuple(d for d in self.registry.model_definitions()
                             if capability_names is None or d.name in capability_names)
@@ -339,7 +340,8 @@ class AgentRuntime(ToolHost):
             transport_retry_used = p.get("transport_retry_used", False)
             context_retry_used = p.get("context_retry_used", False)
             bounded_level = p["bounded_level"]
-            delivered_visuals, pending_visuals = list(p["delivered_visuals"]), list(p["pending_visuals"])
+            delivered_visuals = list(p["delivered_visuals"])
+            inspection_deliveries = dict(p.get("inspection_deliveries", {}))
             summary_requests, projections = p["summary_requests"], p["projections"]
             completion = CompletionMetadata.model_validate_json(json.dumps(p["completion"]))
             completions = [CompletionMetadata.model_validate_json(json.dumps(item)) for item in p["completions"]]
@@ -396,7 +398,7 @@ class AgentRuntime(ToolHost):
                 transport_retry_used=transport_retry_used, context_retry_used=context_retry_used,
                 compaction_failures=compaction_failures,
                 bounded_level=bounded_level,
-                delivered_visuals=delivered_visuals, pending_visuals=pending_visuals,
+                delivered_visuals=delivered_visuals, inspection_deliveries=dict(inspection_deliveries),
                 summary_requests=summary_requests + (compactor.requests if compactor else 0), projections=projections,
                 completion=completion.model_dump(mode="json"), completions=[item.model_dump(mode="json") for item in completions],
                 elapsed_seconds=max(0.0, self._timestamp() - started))
@@ -434,6 +436,7 @@ class AgentRuntime(ToolHost):
                 settled_calls=tuple(settled),
                 delivered_references=coverage.changes if coverage is not None else {},
                 delivered_visuals=tuple(delivered_visuals),
+                inspection_deliveries=inspection_deliveries,
                 completion=final, completion_history=tuple(completions), engine_schema=self.engine_schema)
             if status in RECOVERY_STOP_STATUSES and partial_text is None:
                 outcome = outcome.model_copy(update={"partial_text": recovery_stop_progress(outcome)})
@@ -497,12 +500,12 @@ class AgentRuntime(ToolHost):
                 stopped = check()
                 if stopped is not None:
                     return stopped
-                if coverage is not None:
-                    # Include prior delivery before budgeting. Keep the source
-                    # snapshot independent of the protected compaction prompt.
-                    guidance_text = coverage.guidance(settled)
-                    if guidance_text:
-                        transcript = [{"role": "system", "content": system_text + guidance_text}, *transcript[1:]]
+                # Include prior delivery before budgeting. Keep the source
+                # snapshot independent of the protected compaction prompt.
+                guidance_text = coverage.guidance(settled) if coverage is not None else ""
+                guidance_text += inspection_guidance(settled, inspection_deliveries)
+                if guidance_text:
+                    transcript = [{"role": "system", "content": system_text + guidance_text}, *transcript[1:]]
                 # This is a private request copy. Durable receipts and provider
                 # call/reasoning replay remain exact in the conversation store.
                 if compactor is None:
@@ -683,6 +686,7 @@ class AgentRuntime(ToolHost):
                         if (json_size(provider_messages) > self.limits.max_transcript_bytes
                                 or not calculate_context_budget(self.model, provider_messages).fits):
                             return result(AgentRunStatus.CONTEXT_LIMIT, "The text fallback cannot fit the active model.")
+                    submitted = submitted_inspections(provider_messages, pending_visuals)
                     store.requested()
                     requests += 1
                     report_activity(context_observer, budget)
@@ -721,10 +725,6 @@ class AgentRuntime(ToolHost):
                     return result(status, message, partial_text=error.partial_text)
                 if self._decision.poisoned:
                     return result(AgentRunStatus.INCOMPLETE, "The model worker did not release normally; no further operation ran.")
-                for digest in pending_visuals:
-                    if digest not in delivered_visuals:
-                        delivered_visuals.append(digest)
-                pending_visuals.clear()
                 completion=response.completion
                 if (compactor is not None and not text_fallback and not completion.incomplete
                         and getattr(self.model, "mode", None) == "cloud"
@@ -756,6 +756,11 @@ class AgentRuntime(ToolHost):
                     if completion.incomplete and stopped.status in {AgentRunStatus.CANCELLED, AgentRunStatus.TIMED_OUT}:
                         stopped = stopped.model_copy(update={"partial_text": response.partial_text})
                     return stopped
+                if acknowledged and submitted:
+                    inspection_deliveries.update(submitted)
+                    delivered_visuals = list(dict.fromkeys([*delivered_visuals, *submitted.values()]))
+                    pending_visuals = {caption: remaining for caption, bindings in pending_visuals.items()
+                                       if (remaining := [b for b in bindings if b[1] not in submitted])}
                 if redelivered:
                     return result(AgentRunStatus.INCOMPLETE,
                         "The provider redelivered a tool-call identity. No repeated action was dispatched.")
@@ -901,7 +906,8 @@ class AgentRuntime(ToolHost):
                             f"{rule} Submit a corrected batch or one edit for the remaining work. "
                             "Preserve all previously settled results."})
                         continue
-                if compactor is not None and store.store is not None and store.record.continuation is None:
+                if compactor is not None and store.store is not None and (
+                        store.record.continuation is None or submitted and acknowledged):
                     # Establish a restart boundary before the first durable
                     # dispatch, even in a turn that never needs compaction.
                     store.save_continuation(boundary(transcript, checkpoints),
@@ -1047,7 +1053,8 @@ class AgentRuntime(ToolHost):
                             session_id=session_id, turn_id=turn_id, portable_root=portable_root,
                             allowed_read_roots=allowed_read_roots, host_access_policy=host_access_policy,
                             cancellation=token, started=started, user_cancellation=user, deadline_cancellation=deadline,
-                            activity_observer=activity_observer, tool_paths=tool_paths)
+                            activity_observer=activity_observer, tool_paths=tool_paths,
+                            delivered_inspections=frozenset(inspection_deliveries))
                     if outcome.result is not None:
                         item=SettledCall(provider_message_id=message_id, call=call, result=outcome.result,
                             assistant_text=response.assistant_text if index == 0 else None)
@@ -1066,13 +1073,9 @@ class AgentRuntime(ToolHost):
                                 supplements.append({"role": "system", "content": INSPECTION_REPAIR_GUIDANCE})
                             if outcome.result.success and not token.is_cancelled:
                                 tool = self.registry.resolve(call.capability)
-                                supplement = inspection_image_message(tool, outcome.result, self.model)
+                                supplement = inspection_image_message(tool, outcome.result, self.model, pending_visuals)
                                 if supplement is not None:
                                     supplements.append(supplement)
-                                    if supplement["role"] == "user":
-                                        output = outcome.result.output
-                                        pending_visuals.extend(observation["screenshot_sha256"] for observation in
-                                            [*output.get("checkpoints", []), output])
                     if outcome.stop_status is not None:
                         if outcome.result is None:
                             store.stop_tool(node_id)

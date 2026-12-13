@@ -80,6 +80,9 @@ def build_default_permission_gate(
                 )
             )
 
+    if config.general_execution_enabled and config.project_inspect_enabled:
+        rules.append(PermissionRule("report-inspection", PermissionDecision.ALLOW,
+            permission=PermissionClass.READ, capability_pattern="project.assess"))
     if config.application_launch_enabled:
         rules.append(
             PermissionRule(

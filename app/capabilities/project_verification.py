@@ -450,6 +450,30 @@ class ProjectVerifyCapability(_ProjectCapability):
             "command": command, "content_is_untrusted": True, **result}
 
 
+class AssessmentArguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    image_id: str = Field(min_length=1, max_length=160, description="Exact screenshot_path from this turn's inspection.")
+    status: Literal["defect", "no_defect_seen", "uncertain", "incomplete"]
+    detail: str = Field(min_length=1, max_length=400, description="Describe the visible issue, observation or limitation.")
+
+
+class ProjectAssessCapability(Capability[AssessmentArguments]):
+    name = "project.assess"
+    description = ("Optionally report a visual assessment of one delivered project.inspect image. "
+                   "Automated checks and capture alone cannot establish visual quality. Edits can invalidate prior reviews.")
+    arguments_model = AssessmentArguments
+    permission = PermissionClass.READ
+    execution_isolation = ExecutionIsolation.IN_PROCESS_COOPERATIVE
+    timeout_seconds = 2.0
+
+    def execute(self, arguments, context):
+        context.cancellation.raise_if_cancelled()
+        if arguments.image_id not in context.delivered_inspections or not arguments.detail.strip():
+            raise Error(Code.INVALID_ARGUMENTS, "Use a delivered screenshot ID from this turn and a concrete observation.")
+        return {"image_id": arguments.image_id, "model_assessment": arguments.status,
+                "detail": arguments.detail, "content_is_untrusted": True}
+
+
 class ProjectInspectCapability(_ProjectCapability):
     def argument_error_message(self, details):
         return inspection_argument_error(details)

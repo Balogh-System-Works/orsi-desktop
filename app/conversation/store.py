@@ -500,6 +500,15 @@ class ConversationStore:
             turn.reference_scope = value
             self._commit(proposed)
 
+    def inspection_evidence(self):
+        """Recompute freshness across committed turns in this workspace, without restoring image access."""
+        from app.agent.inspection_images import inspection_evidence
+        with self._lock:
+            start = self._conversation.workspace_context_start or 0
+            turns = [t for t in self._conversation.turns if t.user_index >= start and t.outcome is not None]
+            deliveries = {key: digest for t in turns for key, digest in t.outcome.inspection_deliveries.items()}
+            return deepcopy(inspection_evidence((item for t in turns for item in t.settled_calls), deliveries))
+
     def reference_deliveries(self, scope):
         """Only committed delivery evidence from this workspace and package."""
         with self._lock:
