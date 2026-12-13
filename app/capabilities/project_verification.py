@@ -78,7 +78,7 @@ class InspectionStep(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     action: Literal["click", "fill", "select_option", "scroll", "visible", "text", "wait", "in_view", "model_loaded",
         "checkpoint", "key", "touch", "scroll_to", "frame_timing"] = Field(
-        description="select_option selects one native HTML select option by exact value and verifies its current selected value; use a separate text/checkpoint assertion for the resulting app behavior. fill supports text inputs, not native selects. checkpoint captures current pixels, scroll position, target bounds and selected styles without moving the target. Use named initial/partial/completed/return checkpoints in one session. key and touch use native input; scroll_to sets an absolute scroll position. frame_timing samples bounded animation-frame intervals, not proof of smooth rendering. in_view only moves offscreen targets. Review pixels for visual correctness.")
+        description="select_option selects one native HTML select option by exact value and verifies its current selected value; use a separate text/checkpoint assertion for the resulting app behavior. fill supports text inputs, not native selects. checkpoint records scroll position, target bounds and selected styles without moving the target, plus pixels only when capture_screenshots is true. Use named initial/partial/completed/return checkpoints in one session. key and touch use native input; scroll_to sets an absolute scroll position. frame_timing samples bounded animation-frame intervals, not proof of smooth rendering. in_view only moves offscreen targets.")
     target: str = Field(default="", max_length=256, description="Browser CSS selector or unique desktop automation ID/exact accessible name. Empty scroll target means the page.")
     value: str = Field(default="", max_length=1000,
         description="fill/text/key content, or the exact native option value for select_option (explicitly supply even an empty value).")
@@ -118,6 +118,10 @@ class ProjectInspectionArguments(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     project_path: str = Field(min_length=1, max_length=32767)
     kind: Literal["browser", "desktop"]
+    capture_screenshots: bool = Field(default=True, description=(
+        "Set false for automated browser checks only or when screenshots are prohibited. "
+        "This skips all checkpoint and final screenshots while keeping checks and structural layout diagnostics. "
+        "Defaults to true. Desktop inspection requires true."))
     url: str | None = Field(default=None, max_length=2048,
         description="Browser only: required unauthenticated HTTP URL on localhost, 127.0.0.1 or ::1. Use null for desktop.")
     pid: int | None = Field(default=None, ge=1,
@@ -137,6 +141,8 @@ class ProjectInspectionArguments(BaseModel):
             if self.url is None or self.pid is not None:
                 raise ValueError("Browser inspection requires a loopback HTTP URL and no PID.")
             local_origin(self.url)
+        elif not self.capture_screenshots:
+            raise ValueError("Desktop inspection requires capture_screenshots=true.")
         elif self.pid is None or self.url is not None or self.server_executable is not None:
             raise ValueError("Desktop inspection requires an existing project process PID and no URL/server.")
         if self.kind == "desktop" and any(step.action in {"wait", "in_view", "model_loaded"} for step in self.steps):
@@ -152,7 +158,7 @@ class ProjectInspectionArguments(BaseModel):
                     raise ValueError("Checkpoint labels must be unique and references must name an earlier checkpoint.")
                 labels.add(step.label)
         if len(labels) >= MAX_INSPECTION_IMAGES:
-            raise ValueError("Inspection supports at most four checkpoints plus the final screenshot.")
+            raise ValueError("Inspection supports at most four checkpoints.")
         if sum(step.action == "frame_timing" for step in self.steps) > 1:
             raise ValueError("Inspection supports one bounded frame timing capture.")
         if any(step.action in {"in_view", "model_loaded"} and not step.target for step in self.steps):
@@ -179,6 +185,7 @@ def inspection_argument_error(details) -> str:
         "extra_forbidden": "unexpected field; use the advertised schema",
         "literal_error": "use one of the advertised choices",
         "int_type": "must be an integer",
+        "bool_type": "must be true or false",
         "string_type": "must be text",
         "list_type": "must be a list",
         "model_type": "must be an object",
@@ -194,7 +201,8 @@ def inspection_argument_error(details) -> str:
         "Checkpoint and navigation actions are browser-only.",
         "Native option selection is browser-only.",
         "Checkpoint labels must be unique and references must name an earlier checkpoint.",
-        "Inspection supports at most four checkpoints plus the final screenshot.",
+        "Inspection supports at most four checkpoints.",
+        "Desktop inspection requires capture_screenshots=true.",
         "Inspection supports one bounded frame timing capture.",
         "Browser inspection requires a loopback HTTP URL and no PID.",
         "Only unauthenticated local loopback HTTP previews are supported.",
@@ -460,7 +468,8 @@ class AssessmentArguments(BaseModel):
 class ProjectAssessCapability(Capability[AssessmentArguments]):
     name = "project.assess"
     description = ("Optionally report a visual assessment of one delivered project.inspect image. "
-                   "Automated checks and capture alone cannot establish visual quality. Edits can invalidate prior reviews.")
+                   "no_defect_seen covers only the visible region, never other sections or viewports. "
+                   "Consider advisory layout findings and explain intentional choices or uncertainty. Edits can invalidate reviews.")
     arguments_model = AssessmentArguments
     permission = PermissionClass.READ
     execution_isolation = ExecutionIsolation.IN_PROCESS_COOPERATIVE
@@ -470,7 +479,7 @@ class ProjectAssessCapability(Capability[AssessmentArguments]):
         context.cancellation.raise_if_cancelled()
         if arguments.image_id not in context.delivered_inspections or not arguments.detail.strip():
             raise Error(Code.INVALID_ARGUMENTS, "Use a delivered screenshot ID from this turn and a concrete observation.")
-        return {"image_id": arguments.image_id, "model_assessment": arguments.status,
+        return {"image_id": arguments.image_id, "model_assessment": arguments.status, "scope": "visible_region",
                 "detail": arguments.detail, "content_is_untrusted": True}
 
 
@@ -479,8 +488,11 @@ class ProjectInspectCapability(_ProjectCapability):
         return inspection_argument_error(details)
 
     name = "project.inspect"
-    description = ("After building/testing, inspect a local browser preview or a project desktop process. "
-        "Runs up to 12 approved interactions/checks in one session, captures up to four named checkpoints and a final screenshot. "
+    description = ("Use project.inspect for local browser checks with managed Chromium, even if shell Playwright cannot find it. "
+        "For automated checks only or no screenshots, use kind=browser and capture_screenshots=false. "
+        "This keeps structural diagnostics and leaves appearance unverified. Report unavailable verification honestly. "
+        "Runs up to 12 approved interactions/checks in one session with up to four named checkpoints. "
+        "By default captures screenshots at checkpoints and at the end. Also supports project desktop inspection. "
         "For scroll/animation complaints, capture initial, partial, complete and return states with relevant computed properties; "
         "use checkpoint assertions to test visibility, immediate reverse scrolling and restoration at the same position. "
         "Use native key/touch navigation and frame_timing for requested jerkiness investigations. "
@@ -493,7 +505,7 @@ class ProjectInspectCapability(_ProjectCapability):
         "Computed properties accept only opacity, transform, visibility, display, position and bounded --custom-properties. "
         "Correct rejected arguments in the same task; argument rejection does not establish that the browser is unavailable. "
         "A server started by shell.run stops when that shell call returns. Desktop targets use automation IDs. "
-        "Screenshots and observations are evidence for the inspected surface, not proof of all visual correctness.")
+        "Success and screenshot delivery do not establish visual review. Consider advisory layout_diagnostics for each captured region.")
     arguments_model = ProjectInspectionArguments
     timeout_seconds = 75.0
 
@@ -503,6 +515,9 @@ class ProjectInspectCapability(_ProjectCapability):
         self._inspection_images = {}
 
     def approval_preview(self, arguments, context):
+        if not arguments.capture_screenshots:
+            return ("Automated browser checks and structural diagnostics only. No screenshots will be captured.\n"
+                    + super().approval_preview(arguments, context))
         return ("Inspection captures screenshots temporarily in memory. "
                 "In Cloud mode, the selected model may receive the screenshots.\n"
                 + super().approval_preview(arguments, context))
@@ -554,19 +569,26 @@ class ProjectInspectCapability(_ProjectCapability):
                 raise ValueError
             labels = {step.label: step.target for step in arguments.steps if step.action == "checkpoint"}
             total_bytes, seen, images = 0, set(), {}
-            capture_id = uuid4().hex
             captures = []
             for index, checkpoint in enumerate(checkpoints):
                 if (not isinstance(checkpoint, dict) or checkpoint.get("label") in seen
                         or checkpoint.get("label") not in labels or checkpoint.get("target") != labels[checkpoint["label"]]):
                     raise ValueError
                 seen.add(checkpoint["label"])
-                captures.append((checkpoint, f"checkpoint-{index}.png"))
-            if observations.get("screenshot_path") is not None:
+                if arguments.capture_screenshots:
+                    captures.append((checkpoint, f"checkpoint-{index}.png"))
+            if not arguments.capture_screenshots:
+                # Reject unexpected image evidence before decoding or caching it.
+                for shot in [*checkpoints, observations]:
+                    if "inspection_pixels" in shot or "visual_verification_status" in shot or any(
+                            key.startswith("screenshot_") for key in shot):
+                        raise ValueError
+            elif observations.get("screenshot_path") is not None:
                 captures.append((observations, "screenshot.png"))
                 observations["visual_verification_status"] = "requires_review"
             if set(encoded) != {name for _, name in captures}:
                 raise ValueError
+            capture_id = uuid4().hex if captures else None
             for observation, name in captures:
                 if observation["screenshot_path"] != name:
                     raise ValueError

@@ -190,13 +190,24 @@ def browser_inspection(spec):
             for socket in blocked_sockets:
                 socket.close(code=1000, reason="Outside the approved preview origin")
             blocked_sockets.clear()
-            def capture(path):
+            def observe_viewport(path):
                 nonlocal image_bytes
-                pixels = page.screenshot(full_page=False, timeout=3000)
-                image_bytes += len(pixels)
-                if image_bytes > 8 * 1024 * 1024:
-                    raise ValueError("Combined inspection screenshots exceed 8 MiB.")
-                images[path] = base64.b64encode(pixels).decode('ascii')
+                evidence = {}
+                if spec.get("capture_screenshots", True):
+                    pixels = page.screenshot(full_page=False, timeout=3000)
+                    image_bytes += len(pixels)
+                    if image_bytes > 8 * 1024 * 1024:
+                        raise ValueError("Combined inspection screenshots exceed 8 MiB.")
+                    images[path] = base64.b64encode(pixels).decode('ascii')
+                    evidence["screenshot_path"] = path
+                # Optional evidence never changes interaction results. Keep page
+                # content in the untrusted receipt and out of failure messages.
+                if __package__ or sys.flags.isolated:
+                    from app.runtime.layout_diagnostics import layout_diagnostics
+                else:  # Source worker invoked by script path with ordinary Python.
+                    from layout_diagnostics import layout_diagnostics
+                evidence["layout_diagnostics"] = layout_diagnostics(page)
+                return evidence
 
             def observation(locator, properties):
                 return locator.evaluate("""(e, properties) => {
@@ -232,8 +243,9 @@ def browser_inspection(spec):
                         finally:
                             element.dispose()
                         path = f"checkpoint-{len(checkpoints)}.png"
-                        capture(path)
-                        current["screenshot_path"] = path
+                        # Do not log intermediate navigation URLs or form queries.
+                        current["url"] = spec["url"] if page.url == spec["url"] else None
+                        current.update(observe_viewport(path))
                         checkpoints.append(current)
                         reference = next((c for c in checkpoints[:-1] if c["label"] == step["reference"]), None)
                         check["label"] = step["label"]
@@ -369,12 +381,13 @@ def browser_inspection(spec):
                         else _failure_kind(str(error),target,checkpoint_attached,action=action))
                 checks.append(check)
             layout = page.evaluate("""() => {
-                const e=document.scrollingElement, all=[...document.querySelectorAll('*')], scan=all.slice(0,2000);
+                const e=document.scrollingElement, all=document.getElementsByTagName('*'), scan=[];
+                for (let i=0; i<2000 && all[i]; i++) scan.push(all[i]);
                 const brokenImages=scan.filter(x=>x.tagName==='IMG' && (!x.complete || x.naturalWidth===0)).slice(0,20).map(x=>x.getAttribute('src'));
                 const missingFragments=scan.filter(x=>x.tagName==='A' && (x.getAttribute('href')||'').startsWith('#') && x.hash.length>1 && !document.getElementById(decodeURIComponent(x.hash.slice(1)))).slice(0,20).map(x=>x.hash);
                 return {scrollTop:e.scrollTop, scrollHeight:e.scrollHeight, viewportHeight:e.clientHeight,
                     horizontalOverflow:e.scrollWidth>e.clientWidth+1, brokenImages, missingFragments,
-                    elementsScanned:scan.length, scanTruncated:all.length>scan.length,
+                    elementsScanned:scan.length, scanTruncated:!!all[scan.length],
                     previewError:document.querySelector('vite-error-overlay')?.shadowRoot?.textContent?.slice(0,1000) || null,
                     models:scan.filter(x=>x.tagName==='MODEL-VIEWER').slice(0,12).map(x=> {
                         const r=x.getBoundingClientRect();
@@ -407,7 +420,7 @@ def browser_inspection(spec):
                 problem("broken_image", value)
             for value in layout["missingFragments"]:
                 problem("missing_fragment", value)
-            capture(spec["screenshot"])
+            final = observe_viewport(spec["screenshot"])
             source_verified, source_fingerprint = False, None
             if spec.get("expected_sources"):
                 from app.task_engine.project_evidence import verify_served
@@ -430,9 +443,9 @@ def browser_inspection(spec):
             return {"passed": passed, "verification_status": "passed" if passed else "failed", "url": page.url,
                 "source_files_verified": source_verified, "source_fingerprint": source_fingerprint,
                 "title": page.title()[:200], "checks": checks, "problems": problems, "layout": layout,
-                "capture_targets": capture_targets,
-                "checkpoints": checkpoints, "inspection_pixels": images,
-                "screenshot_path": spec["screenshot"], "preview_pid": server.pid if server is not None else None,
+                "capture_targets": capture_targets, "checkpoints": checkpoints, **final,
+                **({"inspection_pixels": images} if images else {}),
+                "preview_pid": server.pid if server is not None else None,
                 "retry_guidance": None if passed else (
                     "Inspection ran; these are failed checks, not an unavailable browser. "
                     "Correct invalid selectors, unsupported actions or preview setup before retrying; these are inspection corrections. "
@@ -440,7 +453,9 @@ def browser_inspection(spec):
                     "For a read-only test/report request, report the observed failures and any unverified interaction or visual checks. "
                     "If source edits are authorized and an application defect was observed, fix the relevant code before retesting. "
                     "Do not claim failed checks passed."),
-                "scope": "Loaded local preview, specified interactions and viewport; screenshot requires visual review."}
+                "scope": ("Loaded local preview, specified interactions and viewport; screenshot requires visual review."
+                          if images else "Automated checks and structural diagnostics for the inspected viewport only. "
+                          "No screenshots captured. Appearance remains visually unverified.")}
         finally:
             context.close()
             browser.close()

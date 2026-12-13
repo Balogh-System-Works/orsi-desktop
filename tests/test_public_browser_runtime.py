@@ -211,6 +211,11 @@ def test_public_browser_worker_loads_loopback_page_and_returns_png(tmp_path, mon
 
     project = tmp_path / "preview project"
     project.mkdir()
+    monkeypatch.chdir(project)
+    # A project's Python and its default Playwright cache are independent
+    # of the pinned browser worker, even with both runtimes installed.
+    assert "PLAYWRIGHT_BROWSERS_PATH" not in verification.worker_environment()
+    assert verification._bundled_python(desktop=True) == python / "python.exe"
     manager = ProfileManager(tmp_path)
     session = manager.create(tmp_path / "fresh profile", encrypted=encrypted, password=b"synthetic profile passphrase")
     try:
@@ -236,6 +241,7 @@ def test_public_browser_worker_loads_loopback_page_and_returns_png(tmp_path, mon
     receipt = result.output
     assert receipt["inspection_complete"] and receipt["owned_processes_released"], receipt
     assert receipt["passed"] and receipt["url"] == url and receipt["title"] == "Portable preview", receipt
+    assert receipt["layout_diagnostics"]["region"] == dict(x=0, y=0, width=640, height=480)
     assert [check["passed"] for check in receipt["checks"]] == [True, True]
     png = tool.take_images(result.call_id)[receipt["screenshot_path"]]
     assert png.startswith(b"\x89PNG\r\n\x1a\n")

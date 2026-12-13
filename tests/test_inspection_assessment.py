@@ -189,7 +189,14 @@ def test_compaction_restart_does_not_restore_pixels(inspector, monkeypatch, drop
     from app.settings.compaction import CompactionConfig
     from tests.test_auto_compaction import Crash, summary_value
 
-    runtime, model, _, args, run, _, executions, data, app, _ = inspector()
+    runtime, model, tool, args, run, _, executions, data, app, _ = inspector()
+    execute = tool.execute
+    hints = {"region": {"x": 0, "y": 120, "width": 16, "height": 12},
+             "findings": [{"category": "text_overlap", "status": "advisory"}], "truncated": False}
+    def capture(arguments, context):
+        return dict(execute(arguments, context), layout_diagnostics=hints,
+                    source_files_verified=True, source_fingerprint="a"*64)
+    monkeypatch.setattr(tool, "execute", capture)
     runtime.auto_compaction = CompactionConfig(enabled=True, recent_tokens=0)
     def count(messages):
         if image_messages(messages) and (drop or any(m.get("role") == "capability" and
@@ -217,3 +224,4 @@ def test_compaction_restart_does_not_restore_pixels(inspector, monkeypatch, drop
     image, = result.inspection_evidence.values()
     assert image["delivered"] is not drop
     assert image["assessment"] == (None if drop else "defect")
+    assert image["layout_diagnostics"] == hints and image["source_fingerprint"] == "a"*64
