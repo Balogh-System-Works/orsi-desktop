@@ -8,6 +8,11 @@ from PySide6.QtWidgets import QApplication
 
 from app.state.storage import JsonStore
 from app.ui.main_window import MainWindow
+from app.ui.composer import _follow_up
+from app.ui.motion_runtime import MotionPolicy
+
+
+CODE_REPLY = "Here is the code.\n```py\npass\n```"
 
 
 def test_list_keys_wrap_undo_and_markdown_submission(windows):
@@ -46,7 +51,52 @@ def test_list_keys_wrap_undo_and_markdown_submission(windows):
     QTest.keyClick(editor, Qt.Key.Key_Return)
     wait_for(lambda: window.thread is None)
     assert window.service.store.messages()[0]["content"] == expected
-    assert window.composer.height() == 110 and window.input.height() == 41
+    wait_for(lambda: window.composer.height() == 110 and window.input.height() == 41)
+
+
+def test_shift_enter_continues_and_exits_indented_list(windows):
+    window = windows()
+    editor = window.input
+    shift = Qt.KeyboardModifier.ShiftModifier
+    QTest.keyClicks(editor, "first")
+    QTest.keyClick(editor, Qt.Key.Key_Return, shift)
+    QTest.keyClicks(editor, "  - one")
+    QTest.keyClick(editor, Qt.Key.Key_Return, shift)
+    assert editor.toPlainText() == "first\n  - one\n  - "
+    assert editor.textCursor().positionInBlock() == 4 and editor.textCursor().blockFormat().leftMargin()
+    QTest.keyClick(editor, Qt.Key.Key_Return, shift)
+    assert editor.toPlainText() == "first\n  - one\n"
+    assert not editor.textCursor().blockFormat().leftMargin() and window.thread is None
+
+
+def test_draft_motion_retargets_and_obeys_global_policy(windows):
+    window = windows()
+    editor = window.input
+    animation = window._draft_animation
+    normal = animation.duration()
+    editor.setPlainText("line\n" * 20)
+    animation.setCurrentTime(normal // 3)
+    mid = window.composer.height()
+    assert 110 < mid < 220 and editor.height() == mid - 69
+    window.motion_controller.use_policy(MotionPolicy(speed=2))
+    assert animation.duration() == normal // 2 and window.composer.height() == mid
+    editor.clear()
+    assert window.composer.height() == mid
+    animation.setCurrentTime(animation.duration() // 3)
+    assert 110 < window.composer.height() < mid
+    window.motion_controller.use_policy(MotionPolicy(reduced_motion=True))
+    assert window.composer.height() == 110
+    editor.setPlainText("line\n" * 20)
+    assert window.composer.height() == 220
+    editor.clear()
+    assert window.composer.height() == 110
+    window.motion_controller.use_policy(MotionPolicy())
+    editor.setPlainText("line\n" * 20)
+    wait_for(lambda: window.composer.height() == 220)
+    window.submit()
+    assert window.composer.height() > 110
+    wait_for(lambda: window.thread is None and window._intro_transition is None)
+    assert window.composer.height() == 110 and window.composer.geometry() == window._composer_target_geometry()
 
 
 def test_prefix_edits_and_keyboard_send_inside_list(windows):
@@ -101,11 +151,26 @@ def test_long_paste_scroll_clear_and_reading_position(windows):
     assert bar.value() == reading and window.composer.height() == 110
 
 
+def test_social_and_unproductive_exchanges_leave_the_placeholder_alone(windows, monkeypatch):
+    window = windows()
+    original = window.input.placeholderText()
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CODE_REPLY)
+    window.input.setPlainText("hey")
+    window.submit()
+    wait_for(lambda: window.thread is None)
+    assert window.input.placeholderText() == original
+    assert _follow_up(CODE_REPLY, False, "Great, thanks!") is None
+    assert _follow_up("What code do you need help with?", False, "Help me") is None
+    assert _follow_up("I can help with code, recipes or travel plans.", False, "What can you do?") is None
+    assert _follow_up("You're welcome!", False, "Much appreciated") is None
+    assert _follow_up(CODE_REPLY, False, "Hey, write a function")
+
+
 def test_follow_up_after_reply_is_placeholder_until_tab(windows, monkeypatch):
     window = windows()
     editor = window.input
     original = editor.placeholderText()
-    monkeypatch.setattr(window.service.inference, "respond", lambda messages: "Here is the code.\n```py\npass\n```")
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CODE_REPLY)
     QTest.keyClicks(editor, "Show me a function")
     QTest.keyClick(editor, Qt.Key.Key_Return)
     wait_for(lambda: window.thread is None and editor.placeholderText() != original)
@@ -121,7 +186,7 @@ def test_follow_up_after_reply_is_placeholder_until_tab(windows, monkeypatch):
     editor.redo()
     QTest.keyClicks(editor, " More")
     assert editor.toPlainText() == suggestion + " More"
-    monkeypatch.setattr(window.service.inference, "respond", lambda messages: "Two options are available.")
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: "Two options:\n- A is fast\n- B is cheap")
     QTest.keyClick(editor, Qt.Key.Key_Return)
     wait_for(lambda: window.thread is None and "recommend" in editor.placeholderText())
     QTest.keyClick(editor, Qt.Key.Key_Escape)
@@ -132,6 +197,7 @@ def test_follow_up_after_reply_is_placeholder_until_tab(windows, monkeypatch):
 
 def test_follow_up_draft_switch_and_failure(windows, monkeypatch):
     window = windows()
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CODE_REPLY)
     editor = window.input
     original = editor.placeholderText()
     editor.setPlainText("First request")
@@ -146,12 +212,12 @@ def test_follow_up_draft_switch_and_failure(windows, monkeypatch):
     second = window.service.store.session_id
     QTest.keyClicks(editor, "my draft")
     assert editor.placeholderText() == original
-    editor.suggest_follow_up("code", False)
+    editor.suggest_follow_up(CODE_REPLY, False)
     QApplication.processEvents()
     assert editor.placeholderText() == original and editor.toPlainText() == "my draft"
     window._open_conversation(session)
     wait_for(lambda: window.thread is None and window._view_session_id == session)
-    editor.suggest_follow_up("code", False)
+    editor.suggest_follow_up(CODE_REPLY, False)
     window._open_conversation(second)
     wait_for(lambda: window.thread is None and window._view_session_id == second)
     assert editor.toPlainText() == "my draft" and editor.placeholderText() == original
@@ -163,16 +229,17 @@ def test_follow_up_draft_switch_and_failure(windows, monkeypatch):
     window.submit()
     wait_for(lambda: window.thread is None)
     assert editor.placeholderText() == original and editor.isEnabled()
-    assert window.service.store.messages()[-1]["content"] == "Reply"
+    assert window.service.store.messages()[-1]["content"] == CODE_REPLY
 
 
-def test_general_follow_up_toggle_persists_without_changing_other_preferences(windows, tmp_path):
+def test_general_follow_up_toggle_persists_without_changing_other_preferences(windows, tmp_path, monkeypatch):
     window = windows()
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CODE_REPLY)
     store = JsonStore(tmp_path / "ui.json")
     store.save({"unrelated": "keep"})
     window._preferences_store = store
     original = window.input.placeholderText()
-    window.input.suggest_follow_up("code", False)
+    window.input.suggest_follow_up(CODE_REPLY, False)
     wait_for(lambda: window.input.placeholderText() != original)
     window.settings_button.click()
     window.settings_panel.show_section("General")

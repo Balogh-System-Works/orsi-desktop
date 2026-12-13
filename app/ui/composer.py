@@ -8,6 +8,7 @@ from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF,
 from PySide6.QtGui import (QColor, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath,
                            QPalette, QPen, QPolygonF, QTextCursor)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QSizePolicy, QStyle, QStyledItemDelegate
+from app.conversation.questions import is_social_turn
 from app.ui.inputs import ScrollSafeComboBox
 from app.ui.motion import OpeningFade
 from app.ui.motion_runtime import MotionVariantAnimation
@@ -165,25 +166,39 @@ class MessageInput(QTextEdit):
 _BULLET = re.compile(r"[ \t]*- ")
 
 
-def _follow_up(reply, has_images):
-    """Choose a local prompt without turning model-provided text into instructions."""
+def _follow_up(reply, has_images, request=""):
+    """Offer a next step only when the completed turn provides evidence for it."""
+    if is_social_turn(request) or re.fullmatch(
+            r"(?:(?:ok(?:ay)?|yes|no|sure|cool|great|nice|perfect|awesome|got it|sounds good|"
+            r"thanks|thank you|much appreciated|bye|goodbye|good night|you too|all good)\W*)+",
+            request.strip(), re.I):
+        return None
     if has_images:
         return ui_extra("How could we refine the composition?")
-    if re.search(r"\b(error|exception|failed|traceback|bug)\b", reply, re.I):
-        return ui_extra("How can I verify the fix?")
-    if "```" in reply or re.search(r"\b(function|implementation|code)\b", reply, re.I):
+    if reply.rstrip().endswith("?") or is_social_turn(reply):
+        return None
+    context = request + "\n" + reply
+    fence = re.search(r"(?m)^[ \t]*```([^\n]*)\n[ \t]*([^\n]+)", reply)
+    if fence and (fence[1].strip().lower() in {
+            "py", "python", "js", "javascript", "ts", "typescript", "java", "rust", "cpp", "go", "sql"}
+            or re.search(r"\b(function|implementation|code|script)\b", request, re.I)):
         return ui_extra("What edge cases should I test?")
-    if re.search(r"\b(versus|vs|compared|options|trade-offs|alternatives)\b", reply, re.I):
+    items = re.findall(r"(?m)^[ \t]*(?:[-*]|\d+[.)])[ \t]+\S", reply)
+    if len(reply.split()) < 8 and len(items) < 2:
+        return None
+    if re.search(r"\b(fixed|resolved|patched)\b", reply, re.I) and re.search(
+            r"\b(error|exception|failure|crash|bug)\b", context, re.I):
+        return ui_extra("How can I verify the fix?")
+    if len(items) >= 2 and re.search(r"\b(compare|options|trade-offs|alternatives)\b", context, re.I):
         return ui_extra("Which option would you recommend and why?")
-    if re.search(r"\b(recipe|ingredients|bake|cook)\b", reply, re.I):
+    if len(items) >= 2 and re.search(r"\bingredients\b", reply, re.I):
         return ui_extra("What substitutions would work well?")
-    if re.search(r"\b(itinerary|trip|travel|sightseeing)\b", reply, re.I):
+    if (len(re.findall(r"\bday \d+\b", reply, re.I)) >= 2 and "budget" not in context.lower()
+            and re.search(r"\b(itinerary|trip|travel|sightseeing)\b", context, re.I)):
         return ui_extra("What should I budget for this trip?")
-    if re.search(r"(?m)^[ \t]*(?:[-*]|\d+[.)]) ", reply):
-        return ui_extra("Can you expand on the first point?")
-    if re.search(r"\d(?:%|\.\d)|\b(data|estimated|average|total)\b", reply, re.I):
+    if len(re.findall(r"\b\d+(?:\.\d+)?", reply)) >= 2 and re.search(r"\b(estimated|average|total)\b", reply, re.I):
         return ui_extra("How did you arrive at those numbers?")
-    return ui_extra("Can you give me a concrete example?")
+    return None
 
 
 class ChatInput(MessageInput):
@@ -199,10 +214,10 @@ class ChatInput(MessageInput):
         self._suggestion = None
         self.textChanged.connect(self.dismiss_suggestion)
 
-    def suggest_follow_up(self, reply, has_images):
+    def suggest_follow_up(self, reply, has_images, request=""):
         self.dismiss_suggestion()
         if self.document().isEmpty() and not self.isReadOnly():
-            self._pending_reply = (reply[:2048], has_images)
+            self._pending_reply = (reply[:2048], has_images, request[:512])
             self._suggestion_timer.start(0)
 
     def _show_suggestion(self):
@@ -210,7 +225,8 @@ class ChatInput(MessageInput):
         if pending and self.document().isEmpty() and not self.isReadOnly():
             try:
                 self._suggestion = _follow_up(*pending)
-                self.setPlaceholderText(self._suggestion)
+                if self._suggestion:
+                    self.setPlaceholderText(self._suggestion)
             except Exception:
                 # Optional hints must never prevent editing or submitting.
                 self._suggestion = None
@@ -282,7 +298,8 @@ class ChatInput(MessageInput):
         if self.isReadOnly() or event.key() == self.cancelled_ptt_key:
             return super().keyPressEvent(event)
         key, modifiers = event.key(), event.modifiers()
-        plain = modifiers in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier)
+        modifiers &= ~Qt.KeyboardModifier.KeypadModifier
+        plain = modifiers == Qt.KeyboardModifier.NoModifier
         if plain and key == Qt.Key.Key_Escape and (self._suggestion or self._pending_reply):
             self.dismiss_suggestion()
             return
@@ -296,7 +313,8 @@ class ChatInput(MessageInput):
         line = cursor.block().text()
         marker = _BULLET.match(line)
         enter = key in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
-        if plain and marker and (enter or key == Qt.Key.Key_Backspace):
+        newline = enter and modifiers == Qt.KeyboardModifier.ShiftModifier
+        if marker and (newline or plain and (enter or key == Qt.Key.Key_Backspace)):
             empty = not line[marker.end():].strip()
             remove = key == Qt.Key.Key_Backspace and cursor.positionInBlock() == marker.end()
             if not cursor.hasSelection() and (enter and empty or remove):
@@ -314,7 +332,7 @@ class ChatInput(MessageInput):
                     self.setTextCursor(cursor)
                 self.insertPlainText("\n" + marker[0])
                 return
-        if enter and modifiers == Qt.KeyboardModifier.ShiftModifier:
+        if newline:
             # Use a paragraph boundary so the next line can start its own list.
             self.insertPlainText("\n")
             return

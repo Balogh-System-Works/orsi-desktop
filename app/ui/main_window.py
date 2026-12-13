@@ -16,6 +16,7 @@ from PySide6.QtCore import (
     QPoint,
     QRect,
     QRectF,
+    QSignalBlocker,
     QSize,
     Qt,
     QThread,
@@ -803,6 +804,10 @@ class MainWindow(QMainWindow):
 
         self.input = ChatInput()
         configure_input(self.input)
+        self._draft_animation = QVariantAnimation(self)
+        self._draft_animation.setDuration(_APPROVAL_TRANSITION_MS)
+        self._draft_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._draft_animation.valueChanged.connect(self._resize_draft)
 
         self.action_slot = QWidget()
         self.action_slot.setObjectName("composerActionSlot")
@@ -1013,6 +1018,7 @@ class MainWindow(QMainWindow):
         if (self._voice_view_active or not self._voice_available() or self.thread is not None
                 or self._settings_busy or self._approval_panel is not None or getattr(self, "_closing", False)):
             return
+        self._draft_animation.stop()
         self._voice_view_active = True
         self.chat.set_user_messages_visible(False)
         self._voice_exit_fade.stop()
@@ -2294,15 +2300,40 @@ class MainWindow(QMainWindow):
         document = self.input.document()
         single_line = document.blockCount() == 1 and document.firstBlock().layout().lineCount() <= 1
         extra = 0 if single_line else min(_COMPOSER_HEIGHT, max(0, round(size.height()) + padding - INPUT_HEIGHT))
-        if self.input.height() == INPUT_HEIGHT + extra:
+        animation = self._draft_animation
+        if animation.state() == animation.State.Running and animation.endValue() == extra:
             return
+        animation.stop()
+        current = self.input.height() - INPUT_HEIGHT
+        if current == extra:
+            return
+        if (not self.isVisible() or self.motion_controller.reduced_motion or self._approval_panel
+                or self._questions_visible() or self._question_exit):
+            self._resize_draft(extra)
+            return
+        # Retarget from the visible frame, even when typing reverses direction.
+        with QSignalBlocker(animation):
+            animation.setStartValue(current)
+            animation.setEndValue(extra)
+            animation.setCurrentTime(0)
+        animation.start()
+
+    def _resize_draft(self, extra):
         self.input.setFixedHeight(INPUT_HEIGHT + extra)
         self._composer_row.setFixedHeight(_COMPOSER_HEIGHT + extra)
         self.input.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded if extra == _COMPOSER_HEIGHT
             else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        if self._approval_panel is None and not self._questions_visible() and not self._question_exit:
-            self._animate_composer_height(self._message_composer_height(), animated=False)
+        if self._approval_panel is not None or self._questions_visible() or self._question_exit:
+            return
+        self.composer.setFixedHeight(self._message_composer_height())
+        target = self._position_composer()
+        if self._intro_transition is not None:
+            # The first send can move the composer while the draft collapses.
+            self._intro_transition.animationAt(0).setEndValue(target)
+        if self._intro_active:
+            self._position_startup_greeting(target)
+        self.skill_picker.reposition()
 
     def _message_composer_height(self):
         return (self._composer_row.height() + (76 if self.attachment_tray.count else 0)
@@ -3033,7 +3064,7 @@ class MainWindow(QMainWindow):
                 and not getattr(getattr(text, "completion", None), "incomplete", False)
                 and getattr(text, "question_batch", None) is None and not self.attachment_tray.count
                 and self.follow_up_toggle.isChecked() and (display or images)):
-            self.input.suggest_follow_up(display, bool(images))
+            self.input.suggest_follow_up(display, bool(images), getattr(self.worker, "message", "") or "")
             if self.isActiveWindow() and self.focusWidget() is None and not self.settings_panel.isVisible():
                 self.input.setFocus()
 
