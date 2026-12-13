@@ -19,6 +19,7 @@ from app.agent.contracts import AgentRunResult, AgentRunStatus, SettledCall
 from app.agent.edit_progress import EditProgressTracker
 from app.agent.feedback import call_fingerprint, constrained_fallback_messages, failure_result, json_size, protocol_feedback
 from app.agent.progress import RECOVERY_STOP_STATUSES, recorded_tool_results, recovery_stop_progress
+from app.agent.verification_summary import verification_summary
 from app.agent.inspection_images import (inspection_guidance, inspection_image_message,
                                          submitted_inspections, without_inspection_pixels)
 from app.capabilities.contracts import PermissionClass, CapabilityErrorCode, CapabilityFailure
@@ -417,9 +418,14 @@ class AgentRuntime(ToolHost):
             value = RunContinuation(**values, boundary_revision="pending")
             return value.model_copy(update={"boundary_revision": context_digest(value.model_dump(mode="json", exclude={"boundary_revision"}))})
 
-        def result(status, message=None, text=None, *, partial_text=None, fulfillment=None):
+        def result(status, message=None, text=None, *, partial_text=None, fulfillment=None, receipts=None):
             from app.agent.contracts import CompactionReading
             final = completion
+            if receipts is not None:
+                # Qualify the accepted reply only. No new transcript item,
+                # provider request, stream event or fulfillment decision.
+                summary = verification_summary(receipts, evidence_messages, coverage, admitted, inspection_deliveries)
+                final = completion.model_copy(update={"verification": summary})
             if status != AgentRunStatus.COMPLETED and fulfillment != "unfinished" and not completion.failure_reason:
                 final = completion.model_copy(update={"local_stop_reason": status.value})
             outcome = AgentRunResult(status=status, fulfillment=fulfillment,
@@ -678,6 +684,7 @@ class AgentRuntime(ToolHost):
                     report_activity(activity_observer, "Working on your request…")
                     provider_messages = tool_paths.messages(transcript) if tool_paths is not None else transcript
                     # Text fallback serializes these same results as literal JSON.
+                    evidence_messages = provider_messages
                     admitted = tuple(coverage.admitted(provider_messages)) if coverage is not None else ()
                     if text_fallback:
                         if has_attachments(provider_messages) or has_image_inputs(provider_messages):
@@ -865,13 +872,13 @@ class AgentRuntime(ToolHost):
                     answer = response.assistant_text
                     if unresolved_denied_reversal(evidence):
                         return result(AgentRunStatus.INCOMPLETE, "Approval to restore the prior file revision was denied.",
-                            partial_text=answer, fulfillment="unfinished")
+                            partial_text=answer, fulfillment="unfinished", receipts=evidence)
                     stopped = check()
                     if stopped is not None:
                         return stopped
                     if response_observer is not None and response.openai_response is not None:
                         response_observer(message_id, response.openai_response)
-                    return result(AgentRunStatus.COMPLETED, text=answer, fulfillment="unknown")
+                    return result(AgentRunStatus.COMPLETED, text=answer, fulfillment="unknown", receipts=evidence)
                 accepted_bounded_generation = bounded_level > 0
                 call_ids=[c.provider_call_id for c in response.capability_calls]
                 if len(set(call_ids))!=len(call_ids):

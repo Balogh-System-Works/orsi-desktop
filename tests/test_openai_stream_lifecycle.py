@@ -67,7 +67,11 @@ def test_queued_function_call_executes_exactly_once_after_terminal(make_engine, 
     try:
         result = run(runtime, tmp_path)
         assert result.status == AgentRunStatus.COMPLETED
-        assert capability.values == ["once"] and len(journal.records) == 1
+        # A read-only echo settles in the run without a crash-journal write.
+        settled, = result.settled_calls
+        assert settled.result.success and settled.call.capability == "test.echo"
+        assert capability.values == ["once"] and not journal.records
+        assert result.assistant_text == "Done" and result.inference_requests == 2
         assert len(requests) == 2 and not payloads
         assert all(stream.closed.is_set() for stream in streams)
     finally:

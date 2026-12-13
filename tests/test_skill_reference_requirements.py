@@ -346,6 +346,9 @@ def test_projected_coverage_and_applicability_across_compaction_and_recovery(tmp
         else:
             assert service.run("Review with motion and check the folder.") == "Partial."
             assert service.store.turns()[0].outcome.context_compactions == 1
+            summary = service.store.turns()[0].outcome.completion.verification
+            core = summary.references[0]
+            assert summary.has_limitations and core.covered_bytes == 256 and core.final_context_bytes == 0
             check_request(model.requests[-1], expected, MOTION)
             assert not reader_pairs(model.requests[-1][0]) and "CORE-" not in json.dumps(model.requests[-1][0])
         assert reader_pairs(model.requests[1][0])[-1]["result"]["output"]["bytes_returned"] == 256
@@ -366,5 +369,13 @@ def test_projected_coverage_and_applicability_across_compaction_and_recovery(tmp
             assert resumed.run("Resume the review.") == "reply"
             assert len(model.requests) == 1
             check_request(model.requests[0], [None] * 5 if isolated else expected, UNKNOWN)
+            summary = resumed.store.turns()[-1].outcome.completion.verification
+            # The prior delivery was 256 bytes. A reopened conversation can
+            # submit the original 4096-byte receipt to this fresh request.
+            pages = reader_pairs(model.requests[0][0])
+            assert [p["result"]["output"]["bytes_returned"] for p in pages] == ([] if isolated else [4096])
+            core = summary.references[0]
+            assert core.covered_bytes == core.final_context_bytes == (0 if isolated else 4096)
+            assert summary.references[3].applicability == "unresolved" and summary.has_limitations
         finally:
             resumed.shutdown()

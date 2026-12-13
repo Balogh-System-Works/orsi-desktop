@@ -56,13 +56,7 @@ Do not capture screenshots or perform visual assessment.
 Report what the automated checks establish, what remains visually unverified, and finish without performing additional verification."""
 
 
-def test_automated_only_managed_inspection(inspector, monkeypatch, tmp_path):
-    from app.agent.goals import TaskGoal, observe_goal
-    from app.security.host_access import HostAccessPolicy
-
-    runtime, model, tool, args, _, approvals, _, _, app, project = inspector(real=True)
-    (project / "index.html").write_text(BROKEN)
-    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(project / "empty-cache"))
+def guard_against_screenshots(monkeypatch, app):
     worker = verification.run_worker
 
     def forbid_screenshots(command, **kwargs):
@@ -85,6 +79,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         return worker([*command[:-2], "-c", probe, *command[-2:]], **kwargs)
 
     monkeypatch.setattr(verification, "run_worker", forbid_screenshots)
+
+
+def test_automated_only_managed_inspection(inspector, monkeypatch, tmp_path):
+    from app.agent.goals import TaskGoal, observe_goal
+    from app.security.host_access import HostAccessPolicy
+
+    runtime, model, tool, args, _, approvals, _, _, app, project = inspector(real=True)
+    (project / "index.html").write_text(BROKEN)
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(project / "empty-cache"))
+    guard_against_screenshots(monkeypatch, app)
     args = dict(preview(args), capture_screenshots=False, steps=[
         dict(action="text", target="h1", value="Oak lounge chair"),
         dict(action="checkpoint", target="button", label="order", expectation="visible")])
@@ -113,6 +117,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     goal = TaskGoal(goal_id="turn-1", objective=AUTOMATED_ONLY, evidence_version=2)
     check, = observe_goal(goal, settled).verification
     assert len(check.interaction_assertions) == 2 and not check.visual_observations and check.screenshot_path is None
+    summary = result.completion.verification
+    automated, = summary.inspections
+    assert automated.automated == "passed" and automated.passed_assertions == 2
+    assert summary.has_unresolved_findings  # Structural warnings survive a successful run.
+    assert all(not r.captured and not r.delivered and r.model_assessment is None for r in automated.regions)
 
 
 def test_automated_only_missing_browser_can_finish(inspector, monkeypatch):
@@ -127,6 +136,9 @@ def test_automated_only_missing_browser_can_finish(inspector, monkeypatch):
     assert receipt["failure_kind"] == "browser_executable_missing"
     assert receipt["verification_status"] == "unavailable" and not receipt["preview_server_started"]
     assert not receipt["inspection_complete"] and not result.inspection_evidence
+    summary = result.completion.verification
+    check, = summary.inspections
+    assert summary.has_limitations and check.automated == "unavailable" and not check.regions
 
 
 def test_screenshot_flag_is_strict_and_browser_only(tmp_path):
@@ -201,6 +213,12 @@ def test_furniture_preview_edit_reinspect_and_mobile(inspector, monkeypatch):
     assert result.status == AgentRunStatus.COMPLETED and len(model.requests) == 8
     assert all(item.result.success for item in result.settled_calls)
     before, after, mobile = result.inspection_evidence.values()
+    old, fresh, narrow = result.completion.verification.inspections
+    assert old.stale and not fresh.stale and not narrow.stale
+    assert old.regions[0].model_assessment == "no_defect_seen" and old.regions[0].advisory_count == 3
+    assert fresh.regions[0].model_assessment == "uncertain" and fresh.regions[0].advisory_count == 0
+    assert narrow.regions[0].region == (0, 0, 360, 800) and narrow.regions[0].model_assessment is None
+    assert not result.completion.verification.has_unresolved_findings
     assert before["assessment_scope"] == "visible_region" and before["assessment"] == "no_defect_seen"
     assert before["stale"] and before["invalidated_by_save"] and before["invalidated_by"] == result.settled_calls[3].result.call_id
     hints = before["layout_diagnostics"]

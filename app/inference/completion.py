@@ -3,6 +3,7 @@ from typing import Annotated, Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
+from app.agent.verification_summary import VerificationSummary
 from app.capabilities.contracts import CapabilityErrorCode
 from app.inference.diagnostics import completion_diagnostics
 from app.inference.openai_metrics import OpenAIRequestMetrics
@@ -102,6 +103,9 @@ class CompletionMetadata(BaseModel):
     # Missing in older histories: absence is not proof a function call existed.
     request_phase: Literal['reply', 'completion_review', 'image_generation', 'context_compaction'] | None = None
     observed_function_call: bool | None = None
+    # Runtime-only qualification of the final response, independent of provider
+    # finish_reason, task fulfillment, and the original request history.
+    verification: VerificationSummary | None = Field(default=None, exclude_if=lambda value: value is None)
     # Saved diagnostic metadata has no role in selecting, authorizing or replaying tools.
     failed_tools: tuple[_HistoricalToolFailure, ...] = Field(default=(), max_length=MAX_AGENT_CAPABILITY_CALLS)
     blocked_pdf_previews: tuple[_HistoricalPreviewBlock, ...] = Field(default=(), max_length=MAX_AGENT_CAPABILITY_CALLS)

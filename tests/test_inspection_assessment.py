@@ -76,6 +76,11 @@ def test_browser_defect_edit_and_reinspection(inspector):
     assert path.read_text() == fixed and len(model.requests) == 7
     assert all(s.result.success for s in result.settled_calls)
     before, after = result.inspection_evidence.values()
+    summary = result.completion.verification
+    original, corrected = summary.inspections
+    assert original.stale and not corrected.stale and not summary.has_unresolved_findings
+    assert corrected.regions[0].region == (0, 0, 1280, 800)
+    assert corrected.regions[0].model_assessment == "no_defect_seen"
     assert before["assessment"] == "defect" and before["stale"]
     assert before["invalidated_by"] == result.settled_calls[3].result.call_id
     assert before["invalidated_by_save"] and after["reinspection_of"] == next(iter(result.inspection_evidence))
@@ -225,3 +230,7 @@ def test_compaction_restart_does_not_restore_pixels(inspector, monkeypatch, drop
     assert image["delivered"] is not drop
     assert image["assessment"] == (None if drop else "defect")
     assert image["layout_diagnostics"] == hints and image["source_fingerprint"] == "a"*64
+    summary = result.completion.verification
+    region, = summary.inspections[0].regions
+    assert region.delivered is not drop and region.model_assessment == image["assessment"]
+    assert region.advisory_count == 1 and summary.has_unresolved_findings

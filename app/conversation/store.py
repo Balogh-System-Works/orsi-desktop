@@ -691,11 +691,10 @@ class ConversationStore:
                 completion=outcome.completion if outcome.completion != CompletionMetadata() else None,
                 completion_history=list(outcome.completion_history) if outcome.completion_history else None))
             proposed.auxiliary_completions.extend(auxiliary_completions)
-            replay_tail = (turn, replay_start) if len(turn.provider_responses) > replay_start else None
-            if replay_tail is None:
-                self._commit(proposed)
+            if len(turn.provider_responses) > replay_start or outcome.completion.verification is not None:
+                self._commit(proposed, optional_replay_tail=(turn, replay_start))
             else:
-                self._commit(proposed, optional_replay_tail=replay_tail)
+                self._commit(proposed)
             if turn_id == self._staged_turn_id:
                 self._discard_staged_evidence()
             self.attachment_store.retain_drafts(images)
@@ -1076,11 +1075,20 @@ class ConversationStore:
         encoded = proposed.model_dump_json(exclude_none=True)
         size = len(encoded.encode("utf-8"))
         if optional_replay_tail is not None and size > _MAX_CONVERSATION_BYTES:
-            # The completed answer and neutral tool receipts take priority over opaque replay.
+            # A derived summary must never displace a reply or its original
+            # evidence. Only omit this new turn's summary under size pressure.
             turn, start = optional_replay_tail
-            del turn.provider_responses[start:]
-            encoded = proposed.model_dump_json(exclude_none=True)
-            size = len(encoded.encode("utf-8"))
+            if turn.outcome.completion.verification is not None:
+                completion = turn.outcome.completion.model_copy(update={"verification": None})
+                turn.outcome = turn.outcome.model_copy(update={"completion": completion})
+                proposed.messages[turn.assistant_index].completion = completion if completion != CompletionMetadata() else None
+                encoded = proposed.model_dump_json(exclude_none=True)
+                size = len(encoded.encode("utf-8"))
+            if size > _MAX_CONVERSATION_BYTES and len(turn.provider_responses) > start:
+                # The completed answer and neutral tool receipts take priority over opaque replay.
+                del turn.provider_responses[start:]
+                encoded = proposed.model_dump_json(exclude_none=True)
+                size = len(encoded.encode("utf-8"))
         if size > _MAX_CONVERSATION_BYTES:
             raise TurnHistoryError("Conversation outcomes exceed the safe storage limit. Start a new session after review.")
         # Validate and save before adopting the new state.
