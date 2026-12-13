@@ -3014,16 +3014,26 @@ class MainWindow(QMainWindow):
         duration_seconds = self.chat.response_duration()
         display = question_chat_text(text) if not error else CompletionText(text)
         message_key = None
+        recent = ()
         image_ready = False
         visible = getattr(getattr(self.service, "store", None), "visible_messages", None)
         if not error and callable(visible):
             try:
-                saved = visible()
+                saved = visible(current_workspace_only=True)
             except Exception:
                 log.exception("The saved message could not be linked to the reply view.")
                 saved = ()
             if saved and saved[-1].role == "assistant" and saved[-1].content == str(text):
                 message_key = (saved[-1].timestamp, saved[-1].turn_id)
+                # Reuse the matched transcript. Never retain a separate history
+                # in the editor or carry context across a workspace boundary.
+                if self.follow_up_toggle.isChecked() and len(saved) >= 4 and saved[-2].role == "user":
+                    prior = saved[-6:-2] if len(saved) >= 6 else saved[-4:-2]
+                    recent = tuple(
+                        (ask.content[:512], answer.content[:2048])
+                        for ask, answer in zip(prior[::2], prior[1::2])
+                        if ask.role == "user" and answer.role == "assistant" and not answer.stopped
+                    )
                 image_ready = bool(images and getattr(saved[-1], "generated_images", ()) == images)
                 # Replace the optimistic click time with the admitted send
                 # time so the live bubble and reopened history agree.
@@ -3064,7 +3074,8 @@ class MainWindow(QMainWindow):
                 and not getattr(getattr(text, "completion", None), "incomplete", False)
                 and getattr(text, "question_batch", None) is None and not self.attachment_tray.count
                 and self.follow_up_toggle.isChecked() and (display or images)):
-            self.input.suggest_follow_up(display, bool(images), getattr(self.worker, "message", "") or "")
+            request = getattr(self.worker, "message", "") or ""
+            self.input.suggest_follow_up(display, bool(images), request, () if request.startswith("/sources") else recent)
             if self.isActiveWindow() and self.focusWidget() is None and not self.settings_panel.isVisible():
                 self.input.setFocus()
 

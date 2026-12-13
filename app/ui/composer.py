@@ -172,7 +172,19 @@ _EXPLANATION = re.compile(
 )
 
 
-def _follow_up(reply, has_images, request=""):
+def _follow_up(reply, has_images, request="", recent=()):
+    prompt = _next_prompt(reply, has_images, request, recent)
+    if prompt:
+        # Tab accepts editable text. Ignore punctuation and small additions
+        # when checking whether this prompt was already submitted.
+        key = " ".join(re.findall(r"\w+", prompt.casefold()))
+        requests = [request] + [ask for ask, _ in recent]
+        if any(key in " ".join(re.findall(r"\w+", ask.casefold())) for ask in requests):
+            return None
+    return prompt
+
+
+def _next_prompt(reply, has_images, request, recent):
     """Offer a next step only when the completed turn provides evidence for it."""
     if is_social_turn(request) or re.fullmatch(
             r"(?:(?:ok(?:ay)?|yes|no|sure|cool|great|nice|perfect|awesome|got it|sounds good|"
@@ -190,6 +202,26 @@ def _follow_up(reply, has_images, request=""):
     if not reply or is_social_turn(reply):
         return None
     context = request + "\n" + reply
+    previous_request, previous_reply = recent[-1] if recent else ("", "")
+    choosing = re.search(r"\b(recommend|which (?:one|option)|pick one|choose)\b", request, re.I)
+    recommendation = re.search(r"\b(i(?:'d|’d| would)? (?:recommend|choose|pick|use|go with)|best choice)\b", reply, re.I)
+    if recommendation and len(reply.split()) >= 10:
+        # A recommendation settles the comparison. Look for an outstanding
+        # design decision first, then for a way to try the selected approach.
+        if re.search(r"\b(decide|settle|open question|depends on|whether)\b", reply, re.I):
+            if re.search(r"\b(encryption|encrypted)\b", reply, re.I):
+                return ui_extra("How should I decide whether to include encryption in the first version?")
+            return ui_extra("What criteria should I use to make that decision?")
+        if choosing and re.search(r"\b(compare|options|alternatives|versus|vs)\b",
+                                  previous_request + "\n" + previous_reply, re.I):
+            if not re.search(r"(?m)^\s*1[.)] |\b(first step|start by)\b", reply, re.I):
+                return ui_extra("How can I try the recommended option on a small scale?")
+
+    if previous_request and re.search(r"\b(example|illustrate)\b", request, re.I):
+        earlier = _EXPLANATION.search(previous_request.strip())
+        if (earlier and earlier["topic"].casefold() in request.casefold()
+                and len(reply.split()) >= 10 and re.search(r"\d|\b(suppose|imagine|example)\b", reply, re.I)):
+            return ui_extra("What do people often misunderstand about {topic}?", topic=earlier["topic"])
     fence = re.search(r"(?m)^[ \t]*```([^\n]*)\n[ \t]*([^\n]+)", reply)
     if fence and (fence[1].strip().lower() in {
             "py", "python", "js", "javascript", "ts", "typescript", "java", "rust", "cpp", "go", "sql"}
@@ -202,7 +234,7 @@ def _follow_up(reply, has_images, request=""):
             r"\b(error|exception|failure|crash|bug)\b", context, re.I):
         return ui_extra("How can I verify the fix?")
     contrast = re.search(r"\b(while|whereas|unlike|but|instead|compared to)\b", reply, re.I)
-    if (len(items) >= 2 or contrast or reply.count(". ") >= 1) and re.search(
+    if not (choosing or recommendation) and (len(items) >= 2 or contrast or reply.count(". ") >= 1) and re.search(
             r"\b(compare|comparison|difference between|versus|vs|options|trade-offs|alternatives)\b", context, re.I):
         return ui_extra("Which option would you recommend and why?")
     if len(items) >= 2 and re.search(r"\bingredients\b", reply, re.I):
@@ -249,10 +281,10 @@ class ChatInput(MessageInput):
         self._suggestion = None
         self.textChanged.connect(self.dismiss_suggestion)
 
-    def suggest_follow_up(self, reply, has_images, request=""):
+    def suggest_follow_up(self, reply, has_images, request="", recent=()):
         self.dismiss_suggestion()
         if self.document().isEmpty() and not self.isReadOnly():
-            self._pending_reply = (reply[:2048], has_images, request[:512])
+            self._pending_reply = (reply[:2048], has_images, request[:512], recent)
             self._suggestion_timer.start(0)
 
     def _show_suggestion(self):

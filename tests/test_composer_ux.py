@@ -182,6 +182,11 @@ def test_explanation_offers_editable_topic_follow_up_after_worker_finishes(windo
     assert not editor.toPlainText()
     QTest.keyClick(editor, Qt.Key.Key_Tab)
     assert editor.toPlainText() == suggestion and window.thread is None
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: (
+        "Suppose you deposit 100 at 5 percent. You have 105 after a year."))
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    wait_for(lambda: window.thread is None)
+    assert "misunderstand" in editor.placeholderText() and "compound interest" in editor.placeholderText()
 
 
 def test_follow_ups_use_prose_and_steps_without_picking_up_empty_offers():
@@ -197,6 +202,49 @@ def test_follow_ups_use_prose_and_steps_without_picking_up_empty_offers():
     assert _follow_up("What kind of setup do you have in mind?", False, "Help with setup") is None
     assert _follow_up("Paris is the capital of France.", False, "What is the capital of France?") is None
     assert _follow_up("Of course! Would you like an example?", False, "Can you explain interest?") is None
+
+
+def test_accepted_suggestion_progresses_from_comparison_to_recommendation(windows, monkeypatch):
+    window = windows()
+    editor = window.input
+    original = editor.placeholderText()
+    replies = iter((
+        "Two options:\n- A desktop app runs offline.\n- A web app works across devices.",
+        "I'd recommend a desktop app with Markdown files and a rebuildable SQLite index. "
+        "Before building storage, decide whether encryption is required. "
+        "An encrypted vault makes search and backups more complex.",
+        "Start by testing search, then restore a backup with the vault locked.",
+    ))
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: next(replies))
+    editor.setPlainText("Compare two approaches for my notes app.")
+    window.submit()
+    wait_for(lambda: window.thread is None)
+    first = editor.placeholderText()
+    assert "recommend" in first
+    QTest.keyClick(editor, Qt.Key.Key_Tab)
+    assert editor.toPlainText() == first
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    wait_for(lambda: window.thread is None)
+    second = editor.placeholderText()
+    assert window.service.store.messages()[-2]["content"] == first
+    assert second not in (original, first) and "encryption" in second.lower()
+    QTest.keyClick(editor, Qt.Key.Key_Tab)
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    wait_for(lambda: window.thread is None)
+    assert editor.placeholderText() == original
+
+
+def test_recent_turns_advance_topic_and_prevent_repeat_prompts():
+    request = "Explain compound interest"
+    reply = "Compound interest means you earn interest on both your savings and prior interest."
+    example = _follow_up(reply, False, request)
+    history = ((request, reply),)
+    worked = "Suppose you deposit 100 at 5 percent. You have 105 after a year."
+    assert "misunderstand" in _follow_up(worked, False, example, history)
+    assert _follow_up(worked, False, example) is None
+    assert _follow_up(reply, False, request, history + ((example, worked),)) is None
+    assert _follow_up(CODE_REPLY, False, "What edge cases should I test?") is None
+    assert _follow_up(reply, False, "Thanks!", history) is None
 
 
 def test_follow_up_after_reply_is_placeholder_until_tab(windows, monkeypatch):
