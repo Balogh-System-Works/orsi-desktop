@@ -13,7 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.inference.completion import CompletionText
 
 
-QUESTION_MARKER = "```orsi_questions"
+_QUESTION_LANGUAGE = "orsi_questions"
+QUESTION_MARKER = "```" + _QUESTION_LANGUAGE
 MAX_QUESTION_BYTES = 32768
 QUESTION_GUIDANCE = (
     '\nUse prose in casual chat. For task blockers or requested interviews, ask readable questions, '
@@ -130,17 +131,24 @@ class QuestionBatch(BaseModel):
         return "\n".join(lines)
 
 
+def _is_question_label(language: str, *, partial: bool = False) -> bool:
+    """Ignore whitespace only within the dedicated question fence label."""
+    compact = "".join(language.split())
+    return _QUESTION_LANGUAGE.startswith(compact) if partial else compact == _QUESTION_LANGUAGE
+
+
 def question_preview(text: str, *, hold_questions: bool = True) -> str:
     """Buffer potential control JSON; never stream a questionnaire's payload."""
+    last_line = text.rfind("\n") + 1
     for start, end, language, payload, complete in _fences(text):
-        if language == "orsi_questions" or language in {"json", ""} and (
+        if _is_question_label(language, partial=start == last_line) or language in {"json", ""} and (
                 not complete or _parse_batch(payload) is not None):
             text = text[:start].rstrip()
             break
     start = text.rfind("\n") + 1
     tail = text[start:]
     closing = any(complete and first <= start < end for first, end, _, _, complete in _fences(text))
-    if tail and not closing and any(marker.startswith(tail) for marker in (QUESTION_MARKER, "```json")):
+    if tail and not closing and "```json".startswith(tail):
         text = text[:start].rstrip()
     if not hold_questions:
         return text
@@ -227,7 +235,7 @@ def present_questions(answer: str, *, allow_forms=True, request: str | None = No
     removed = False
     for start, end, language, payload, complete in reversed(list(_fences(str(value)))):
         parsed = _parse_batch(payload) if complete else None
-        dedicated = language == "orsi_questions"
+        dedicated = _is_question_label(language)
         generic = language in {"json", ""} and (
             parsed is not None and _question_prose(str(value)[:start])
             or batch is not None and _looks_like_batch(payload))

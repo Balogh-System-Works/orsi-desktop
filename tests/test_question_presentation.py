@@ -116,7 +116,7 @@ def test_larger_question_text_wraps_and_stays_reachable_across_themes(app, size)
         app.processEvents()
 
 
-@pytest.mark.parametrize("language", ["json", "orsi_questions", ""])
+@pytest.mark.parametrize("language", ["json", "orsi_questions", "", "ors i_questions", " ORSI \t_ qu es\u00a0tions "])
 def test_reported_question_payload_is_hidden_and_only_remark_is_displayed(language):
     result = present_questions(reply(language))
     assert result.question_batch == batch()
@@ -126,9 +126,10 @@ def test_reported_question_payload_is_hidden_and_only_remark_is_displayed(langua
 
 
 @pytest.mark.parametrize("hold_questions", [True, False])
-def test_control_json_never_flashes_at_any_stream_boundary(hold_questions):
-    raw = reply()
-    fence_start = raw.index("```json")
+@pytest.mark.parametrize("language", ["json", "ors i_questions", " ORSI \t_ qu es\u00a0tions "])
+def test_control_json_never_flashes_at_any_stream_boundary(hold_questions, language):
+    raw = reply(language)
+    fence_start = raw.index("```")
     expected = INTRO if hold_questions else raw[:fence_start].strip()
     for index in range(fence_start, len(raw) + 1):
         preview = question_preview(raw[:index], hold_questions=hold_questions)
@@ -136,10 +137,26 @@ def test_control_json_never_flashes_at_any_stream_boundary(hold_questions):
         assert preview.strip() == expected
 
 
+def test_spaced_question_marker_still_requires_valid_final_metadata_and_form_eligibility():
+    raw = reply("ors i_questions")
+    prose = INTRO + "\n\n" + PROSE
+    invalid = raw.replace('"kind": "multi"', '"kind": "approval"')
+    for source, expected in ((invalid, prose), (raw.removesuffix("```"), prose),
+                             (raw + "\nMore text.", prose + "\n\nMore text.")):
+        result = present_questions(source)
+        assert result.question_batch is None and result == expected
+    disabled = present_questions(raw, allow_forms=False)
+    assert disabled.question_batch is None and disabled == prose
+
+
 @pytest.mark.parametrize("text", [
     'A normal example:\n```json\n{"color":"blue","count":3}\n```',
     'Question format example:\n```json\n' + json.dumps(FORM) + '\n```',
     'Quoted example:\n````text\n' + reply() + '\n````',
+    'Quoted example:\n````text\n' + reply("ors i_questions") + '\n````',
+    reply("ors i_questions example"),
+    reply("orsi questions"),
+    reply("j son"),
     '> ' + reply().replace('\n', '\n> '),
 ])
 def test_normal_json_and_quoted_examples_keep_their_original_contents(text):
@@ -166,9 +183,10 @@ def test_projected_form_hides_invalid_control_shape_without_hiding_normal_code()
     assert question_chat_text(value) == INTRO
 
 
-@pytest.mark.parametrize("remark", [True, False])
-def test_ui_and_restored_history_show_remark_only_but_preserve_question_context(app, tmp_path, monkeypatch, remark):
-    source = reply() if remark else "```orsi_questions\n" + json.dumps(FORM) + "\n```"
+@pytest.mark.parametrize("language", ["json", "ors i_questions", None])
+def test_ui_and_restored_history_show_remark_only_but_preserve_question_context(app, tmp_path, monkeypatch, language):
+    remark = language is not None
+    source = reply(language) if remark else "```orsi_questions\n" + json.dumps(FORM) + "\n```"
     service = ConversationService(Replies([source, "Done."]), ConversationStore(tmp_path / "chat.json"))
     window = MainWindow(service, "SYNTHETIC")
     monkeypatch.setattr(window.notifications, "notify", lambda *_: None)
