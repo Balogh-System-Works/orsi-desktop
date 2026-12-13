@@ -57,14 +57,15 @@ def create_directory_dialog(parent, directory=None):
 
 
 class SmoothScroll(QObject):
-    """Ease wheel detents; keep pixel/trackpad motion and manual dragging direct."""
+    """Optionally ease wheel detents. Pixel input and dragging stay direct."""
 
     started = Signal()
     finished = Signal()
 
-    def __init__(self, area):
+    def __init__(self, area, *, animate_wheel=True):
         super().__init__(area)
         self.area = area
+        self.animate_wheel = animate_wheel
         self._animations = {}
         self._targets = {}
         if isinstance(area, QAbstractItemView):
@@ -129,7 +130,7 @@ class SmoothScroll(QObject):
         self.started.emit()
         animation.stop()
         self._targets[bar] = target
-        if not pixel.isNull():
+        if not pixel.isNull() or not self.animate_wheel:
             bar.setValue(round(target))
             self.finished.emit()
         else:
@@ -140,8 +141,8 @@ class SmoothScroll(QObject):
         return True
 
 
-def install_smooth_scroll(area):
+def install_smooth_scroll(area, *, animate_wheel=True):
     existing = getattr(area, "smooth_scroll", None)
     if existing is None:
-        existing = area.smooth_scroll = SmoothScroll(area)
+        existing = area.smooth_scroll = SmoothScroll(area, animate_wheel=animate_wheel)
     return existing

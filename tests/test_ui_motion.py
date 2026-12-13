@@ -42,6 +42,28 @@ def test_wheel_accumulation_and_trackpad_interrupt_preserve_exact_position(windo
     area.close()
 
 
+def test_chat_wheel_applies_each_notch_and_reversal_before_returning(windows):
+    chat = windows().chat
+    chat.add_message("Agent", "A long reply.\n\n" * 100)
+    bar = chat.verticalScrollBar()
+    bar.setSingleStep(20)
+    step = bar.singleStep() * QApplication.wheelScrollLines()
+    wait_for(lambda: bar.value() == bar.maximum() > 5 * step)
+    start = bar.value()
+    for angle, offset in ((120, 1), (120, 2), (120, 3), (-120, 2), (120, 3)):
+        wheel(chat, angle)
+        assert bar.value() == start - offset * step
+        assert not chat._follow_tail
+    for _ in range(8):
+        wheel(chat, 15)
+    assert bar.value() == start - 4 * step
+    assert all(a.state() == a.State.Stopped for a in chat.smooth_scroll._animations.values())
+    wheel(chat, pixel=-17)
+    assert bar.value() == start - 4 * step + 17
+    wheel(chat, -480)
+    assert bar.value() == start and chat._follow_tail
+
+
 def test_scrolling_up_during_streaming_is_not_overridden_by_queued_tail_follow(windows):
     window = windows()
     chat = window.chat

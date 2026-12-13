@@ -715,7 +715,9 @@ class ChatView(QScrollArea):
         scroll_bar.actionTriggered.connect(self._on_user_scroll_action)
         scroll_bar.sliderMoved.connect(self._on_user_slider_moved)
         scroll_bar.valueChanged.connect(self._sync_generation_visibility)
-        scrolling = install_smooth_scroll(self)
+        # Apply each wheel delta immediately so a burst or direction change
+        # never has to catch up with an earlier animation target.
+        scrolling = install_smooth_scroll(self, animate_wheel=False)
         scrolling.started.connect(self._begin_smooth_scroll)
         scrolling.finished.connect(self._refresh_follow_tail_from_position)
 
