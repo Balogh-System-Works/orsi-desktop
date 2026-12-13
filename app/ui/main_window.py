@@ -4088,7 +4088,7 @@ QMainWindow#mainWindow, QWidget#root {
     font-family: Saira;
     font-weight: 400;
 }
-QWidget#mainContent, QWidget#chatContent { background: transparent; }
+QWidget#chatContent { background: transparent; }
 QWidget#appControls { background: transparent; border: none; }
 QFrame#appControlsSeparator { background: rgba(203, 208, 218, 42); border: none; }
 QPushButton#topBarButton {

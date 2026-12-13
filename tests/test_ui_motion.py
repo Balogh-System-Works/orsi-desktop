@@ -43,31 +43,62 @@ def test_wheel_accumulation_and_trackpad_interrupt_preserve_exact_position(windo
     area.close()
 
 
-def test_chat_wheel_starts_immediately_and_spreads_notches_across_frames(windows):
+def test_chat_wheel_starts_immediately_and_spreads_notches_across_frames(windows, monkeypatch):
+    monkeypatch.setattr(QApplication, "wheelScrollLines", lambda: 3)
     window = windows()
     chat = window.chat
     chat.add_message("Agent", "A long reply.\n\n" * 100)
     bar = chat.verticalScrollBar()
-    bar.setSingleStep(20)
-    step = bar.singleStep() * QApplication.wheelScrollLines()
+    step = 100
     wait_for(lambda: bar.value() == bar.maximum() > 5 * step)
     start = bar.value()
     positions = []
     bar.valueChanged.connect(positions.append)
     wheel(chat, 120)
     assert start - step < bar.value() < start and not chat._follow_tail
-    wait_for(lambda: bar.value() == start - step)
+    wait_for(lambda: not chat.smooth_scroll._timer.isActive())
+    assert bar.value() == start - step
     assert len(positions) >= 2
     assert all(0 < previous - current < step for previous, current in zip(positions, positions[1:]))
     wheel(chat, 120)
     wheel(chat, 120)
-    wait_for(lambda: bar.value() == start - 3 * step)
+    wait_for(lambda: not chat.smooth_scroll._timer.isActive())
+    assert bar.value() == start - 3 * step
     for _ in range(8):
         wheel(chat, 15)
     assert bar.value() == start - 4 * step
     window.motion_controller.use_policy(MotionPolicy(reduced_motion=True))
     wheel(chat, -480)
     assert bar.value() == start and chat._follow_tail
+
+
+def test_chat_wheel_carries_speed_across_notches_and_skips_late_frames(windows, monkeypatch):
+    from app.ui import motion
+
+    window = windows()
+    chat = window.chat
+    chat.add_message("Agent", "A long reply.\n\n" * 100)
+    bar = chat.verticalScrollBar()
+    wait_for(lambda: bar.value() == bar.maximum() > 1000)
+    assert window._content.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    monkeypatch.setattr(QApplication, "wheelScrollLines", lambda: 3)
+    now = 0.
+    monkeypatch.setattr(motion, "perf_counter", lambda: now)
+    start = bar.value()
+    wheel(chat, 120)
+    scroll = chat.smooth_scroll
+    now = .09
+    scroll._advance()
+    middle = bar.value()
+    assert 40 < start - middle < 65
+    wheel(chat, 120)
+    assert bar.value() == middle
+    now += .01
+    scroll._advance()
+    assert 5 <= middle - bar.value() <= 12
+    now += .3
+    scroll._advance()
+    assert bar.value() == start - 200 and not scroll._timer.isActive()
 
 
 def test_chat_wheel_yields_to_reversal_trackpad_and_scrollbar(windows):

@@ -18,7 +18,7 @@ from app.ui.code_highlighting import CodeHighlighter
 from app.ui.copy_button import CopyButton
 from app.ui.markdown import MarkdownLabel
 from app.ui.message_images import MessageImageLoader, MessageImageStrip
-from app.ui.motion import install_smooth_scroll
+from app.ui.motion import ConversationScroll, install_smooth_scroll
 from app.inference.completion import CompletionMetadata, CompletionText
 from app.inference.request_report import request_evidence, request_report
 from app.inference.attachments import attachment_references
@@ -715,9 +715,9 @@ class ChatView(QScrollArea):
         scroll_bar.actionTriggered.connect(self._on_user_scroll_action)
         scroll_bar.sliderMoved.connect(self._on_user_slider_moved)
         scroll_bar.valueChanged.connect(self._sync_generation_visibility)
-        scrolling = install_smooth_scroll(self, pace_wheel=True)
-        scrolling.started.connect(self._begin_smooth_scroll)
-        scrolling.finished.connect(self._refresh_follow_tail_from_position)
+        self.smooth_scroll = ConversationScroll(self)
+        self.smooth_scroll.started.connect(self._begin_smooth_scroll)
+        self.smooth_scroll.finished.connect(self._refresh_follow_tail_from_position)
 
     def _create_activity_row(self):
         """One compact task header, retained with its answer after completion."""
@@ -1250,6 +1250,10 @@ class ChatView(QScrollArea):
         except RuntimeError:
             return
         self._follow_tail = bar.maximum() - bar.value() <= 12
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt API name
+        self.smooth_scroll.stop()
+        super().hideEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt API name
         if self.smooth_scroll.wheel(event):
