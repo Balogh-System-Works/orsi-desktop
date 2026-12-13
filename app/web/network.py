@@ -1,6 +1,7 @@
 """Public HTTP only, with DNS pinned through connection and every redirect."""
 import http.client
 import ipaddress
+import re
 import socket
 import zlib
 from time import monotonic
@@ -96,6 +97,12 @@ def public_addresses(host, port):
     return addresses
 
 
+def is_json_media_type(content_type):
+    # The caller strips parameters and lowercases the media type.
+    return content_type == "application/json" or bool(
+        re.fullmatch(r"application/[a-z0-9][a-z0-9!#$&^_.+-]{0,121}\+json", content_type))
+
+
 def fetch(url, *, timeout=20, search_params=None, allow_redirects=True):
     deadline = monotonic() + timeout
     url = public_read_url(url)
@@ -117,6 +124,8 @@ def fetch(url, *, timeout=20, search_params=None, allow_redirects=True):
         try:
             headers = {"User-Agent": "ORSI/0.1 (public web reader)",
                 "Accept": "text/html,application/xhtml+xml,text/plain", "Accept-Encoding": "gzip, deflate"}
+            if search_params is None:
+                headers["Accept"] += ",application/json"
             # Search arguments are separately bounded. Encode them after URL
             # validation so multibyte terms do not count against the link limit.
             query = urlencode(search_params) if hop == 0 and search_params is not None else parts.query
@@ -144,10 +153,13 @@ def fetch(url, *, timeout=20, search_params=None, allow_redirects=True):
                 raise WebError("rate_limited")
             if response.status in {202, 401, 403}:
                 raise WebError("blocked")
+            if response.status == 206 or response.getheader("Content-Range") is not None:
+                raise WebError("incomplete_download")
             if response.status != 200:
                 raise WebError("http_error")
             content_type = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
-            if content_type not in {"text/html", "application/xhtml+xml", "text/plain"}:
+            if (content_type not in {"text/html", "application/xhtml+xml", "text/plain"}
+                    and (search_params is not None or not is_json_media_type(content_type))):
                 raise WebError("unsupported_content")
             encoding = response.getheader("Content-Encoding", "identity").lower()
             if encoding not in {"identity", "", "gzip", "deflate"}:
@@ -155,8 +167,13 @@ def fetch(url, *, timeout=20, search_params=None, allow_redirects=True):
             decoder = (zlib.decompressobj(16 + zlib.MAX_WBITS if encoding == "gzip" else zlib.MAX_WBITS)
                 if encoding in {"gzip", "deflate"} else None)
             length = response.getheader("Content-Length")
-            if length is not None and (not length.isdecimal() or int(length) > MAX_DOWNLOAD):
-                raise WebError("download_limit")
+            if length is not None:
+                # Bound conversion even for a very long decimal header.
+                if not length.isdecimal() or len(length.lstrip("0")) > len(str(MAX_DOWNLOAD)):
+                    raise WebError("download_limit")
+                length = int(length.lstrip("0") or "0")
+                if length > MAX_DOWNLOAD:
+                    raise WebError("download_limit")
             data = bytearray()
             downloaded = 0
             while True:
@@ -167,13 +184,20 @@ def fetch(url, *, timeout=20, search_params=None, allow_redirects=True):
                     connection.sock.settimeout(remaining)
                 chunk = response.read1(min(65536, MAX_DOWNLOAD + 1 - downloaded))
                 if not chunk:
-                    if decoder is not None and (not decoder.eof or decoder.unused_data):
+                    # read1() can return EOF without raising on a short Content-Length.
+                    if length is not None and downloaded != length:
+                        raise WebError("incomplete_download")
+                    if decoder is not None and not decoder.eof:
+                        raise WebError("incomplete_download")
+                    if decoder is not None and decoder.unused_data:
                         raise WebError("unsupported_encoding")
                     return url, bytes(data), content_type
                 downloaded += len(chunk)
                 data.extend(decoder.decompress(chunk, MAX_DOWNLOAD + 1 - len(data)) if decoder else chunk)
                 if len(data) > MAX_DOWNLOAD or downloaded > MAX_DOWNLOAD:
                     raise WebError("download_limit")
+        except http.client.IncompleteRead:
+            raise WebError("incomplete_download") from None
         except zlib.error:
             raise WebError("unsupported_encoding") from None
         except (TimeoutError, socket.timeout):
