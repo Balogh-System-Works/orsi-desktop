@@ -170,6 +170,12 @@ _EXPLANATION = re.compile(
     r"(?P<topic>[\w-]+(?: +[\w-]+){0,5}?)(?: work(?:s)?| to me| in simple terms)?[.?! ]*$",
     re.I,
 )
+_CLARIFICATION = re.compile(
+    r"^(?:I (?:still )?need (?:a few |some |more |a little |one )?(?:details?|information|context|clarification)|"
+    r"(?:please |could you |can you )?(?:clarify|tell me)|"
+    r"(?:please |could you |can you )(?:share|provide|specify))\b",
+    re.I,
+)
 
 
 def _follow_up(reply, has_images, request="", recent=()):
@@ -195,17 +201,21 @@ def _next_prompt(reply, has_images, request, recent):
         return ui_extra("How could we refine the composition?")
     # A closing offer can follow a complete answer. Evaluate the answer on
     # its own, without treating a standalone clarification as an answer.
-    reply = reply.strip()
+    reply = reply.strip().rstrip("*_")
     if reply.endswith(("?", "？")):
         boundary = max(reply.rfind(mark) for mark in (". ", "! ", "\n"))
+        question = reply[boundary + 1:].lstrip(" \t*_")
+        if not re.match(r"(?:would you like|do you want|want|shall I|should I)\b", question, re.I):
+            return None
         reply = reply[:boundary + 1].strip()
-    if not reply or is_social_turn(reply):
+    if not reply or is_social_turn(reply) or _CLARIFICATION.match(reply):
         return None
+    word_count = len(reply.split())
     context = request + "\n" + reply
     previous_request, previous_reply = recent[-1] if recent else ("", "")
     choosing = re.search(r"\b(recommend|which (?:one|option)|pick one|choose)\b", request, re.I)
     recommendation = re.search(r"\b(i(?:'d|’d| would)? (?:recommend|choose|pick|use|go with)|best choice)\b", reply, re.I)
-    if recommendation and len(reply.split()) >= 10:
+    if recommendation and word_count >= 10:
         # A recommendation settles the comparison. Look for an outstanding
         # design decision first, then for a way to try the selected approach.
         if re.search(r"\b(decide|settle|open question|depends on|whether)\b", reply, re.I):
@@ -220,7 +230,7 @@ def _next_prompt(reply, has_images, request, recent):
     if previous_request and re.search(r"\b(example|illustrate)\b", request, re.I):
         earlier = _EXPLANATION.search(previous_request.strip())
         if (earlier and earlier["topic"].casefold() in request.casefold()
-                and len(reply.split()) >= 10 and re.search(r"\d|\b(suppose|imagine|example)\b", reply, re.I)):
+                and word_count >= 10 and re.search(r"\d|\b(suppose|imagine|example)\b", reply, re.I)):
             return ui_extra("What do people often misunderstand about {topic}?", topic=earlier["topic"])
     fence = re.search(r"(?m)^[ \t]*```([^\n]*)\n[ \t]*([^\n]+)", reply)
     if fence and (fence[1].strip().lower() in {
@@ -228,7 +238,7 @@ def _next_prompt(reply, has_images, request, recent):
             or re.search(r"\b(function|implementation|code|script)\b", request, re.I)):
         return ui_extra("What edge cases should I test?")
     items = re.findall(r"(?m)^[ \t]*(?:[-*]|\d+[.)])[ \t]+\S", reply)
-    if len(reply.split()) < 6 and len(items) < 2:
+    if word_count < 6 and len(items) < 2:
         return None
     if re.search(r"\b(fixed|resolved|patched)\b", reply, re.I) and re.search(
             r"\b(error|exception|failure|crash|bug)\b", context, re.I):
@@ -251,20 +261,34 @@ def _next_prompt(reply, has_images, request, recent):
             return ui_extra("How can I check that each step worked?")
         if re.search(r"\b(plan|roadmap|schedule)\b", context, re.I):
             return ui_extra("Which part of the plan should I start with?")
-    if re.search(r"\b(error|crash|bug|fails?|failing|broken)\b", request, re.I) and re.search(
-            r"\b(cause|caused|because|likely|try|check|change|replace)\b", reply, re.I):
+    if (re.search(r"\b(error|crash|bug|fails?|failed|failing|broken|not working|doesn['’]t work)\b", request, re.I)
+            and re.search(r"\b(cause|caused|because|likely|try|check|change|replace)\b", reply, re.I)):
         return ui_extra("How can I confirm the cause before changing anything?")
 
     # Only reuse a short subject from the user's own question, corroborated
     # by the answer. Never paste assistant-provided instructions into a draft.
     explanation = _EXPLANATION.search(request.strip())
-    if explanation and len(reply.split()) >= 10:
+    has_example = re.search(r"\b(example|for instance)\b", reply, re.I)
+    if explanation and word_count >= 10:
         topic = explanation["topic"]
         if (3 <= len(topic) <= 40 and topic.casefold() in reply.casefold()
                 and topic.casefold() not in {"this", "that", "you", "the", "yourself"}):
-            if re.search(r"\b(for example|for instance|example)\b", reply, re.I):
+            if has_example:
                 return ui_extra("What do people often misunderstand about {topic}?", topic=topic)
             return ui_extra("Show me a practical example of {topic}.", topic=topic)
+
+    # Keep specific prompts above. Ordinary lists and substantial prose can
+    # still support a follow-up without quoting any of the reply into a draft.
+    if len(items) >= 2:
+        return ui_extra("Can you expand on the first point?")
+    if word_count < 10:
+        return None
+    if re.search(r"\bhow (?:do I|can I|to)\b", request, re.I):
+        return ui_extra("How can I check that this worked?")
+    if recommendation or has_example:
+        return ui_extra("What should I watch out for?")
+    if word_count >= 16 or re.search(r"\b(why|explain)\b", request, re.I):
+        return ui_extra("Can you give me a concrete example?")
     return None
 
 

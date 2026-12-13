@@ -204,6 +204,60 @@ def test_follow_ups_use_prose_and_steps_without_picking_up_empty_offers():
     assert _follow_up("Of course! Would you like an example?", False, "Can you explain interest?") is None
 
 
+def test_follow_up_after_ordinary_prose_in_cloud_mode(windows, monkeypatch):
+    window = windows(mode="cloud")
+    editor = window.input
+    original = editor.placeholderText()
+    reply = ("Air molecules scatter shorter wavelengths of sunlight more strongly than longer ones. "
+             "More blue light reaches your eyes from every direction.")
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: reply)
+    editor.setPlainText("Why is the sky blue?")
+    window.submit()
+    wait_for(lambda: window.thread is None)
+    QApplication.processEvents()
+    prompt = editor.placeholderText()
+    assert prompt != original and "example" in prompt
+    assert not editor.toPlainText()
+    QTest.keyClick(editor, Qt.Key.Key_Tab)
+    assert editor.toPlainText() == prompt and window.thread is None
+    assert _follow_up(reply, False, prompt) is None
+
+
+def test_follow_up_for_diagnosis_prose_instructions_and_unlabelled_lists():
+    assert "cause" in _follow_up(
+        "I found the cause. The editor only suggests a follow-up when the reply matches one of a few patterns.",
+        False, "Check why suggestions are not working")
+    assert "check" in _follow_up(
+        "Open Settings, select your profile and turn on automatic backups. You can choose a destination folder there.",
+        False, "How can I enable backups?")
+    assert "first" in _follow_up(
+        "Keep the scope small.\n- One character\n- One short level\n- One goal",
+        False, "What should my first game include?")
+
+
+def test_follow_up_skips_social_turns_and_requests_for_clarification():
+    reply = ("Your operating system determines which settings menu you need to open and where "
+             "the backup controls appear.")
+    assert _follow_up(reply, False, "Hello!") is None
+    assert _follow_up(reply + " Which operating system are you using?", False, "How do I enable backups?") is None
+    assert _follow_up("I need a few details before I can suggest a solution.\n"
+                      "- Your operating system\n- The error message", False, "Fix the backup error") is None
+    assert _follow_up(reply + " Would you like an example?", False, "Tell me more about backups")
+
+
+def test_follow_up_for_short_answers_needs_a_clear_next_step():
+    assert "example" in _follow_up(
+        "Water expands when freezing because ice crystals form an open structure.",
+        False, "Why does ice float?")
+    assert "check" in _follow_up(
+        "Share the folder with your team using the Share button.",
+        False, "How do I share a folder?")
+    assert "watch out" in _follow_up(
+        "I recommend starting with a small prototype to validate your approach.",
+        False, "Where should I begin?")
+    assert _follow_up("The first public release took place on a Friday in April.", False, "When was it released?") is None
+
+
 def test_accepted_suggestion_progresses_from_comparison_to_recommendation(windows, monkeypatch):
     window = windows()
     editor = window.input
