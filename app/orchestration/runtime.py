@@ -497,10 +497,12 @@ class AgentRuntime(ToolHost):
                 stopped = check()
                 if stopped is not None:
                     return stopped
-                if coverage is not None and coverage.ranges:
+                if coverage is not None:
                     # Include prior delivery before budgeting. Keep the source
                     # snapshot independent of the protected compaction prompt.
-                    transcript = [{"role": "system", "content": system_text + coverage.guidance()}, *transcript[1:]]
+                    guidance_text = coverage.guidance(settled)
+                    if guidance_text:
+                        transcript = [{"role": "system", "content": system_text + guidance_text}, *transcript[1:]]
                 # This is a private request copy. Durable receipts and provider
                 # call/reasoning replay remain exact in the conversation store.
                 if compactor is None:

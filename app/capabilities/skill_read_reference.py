@@ -1,4 +1,6 @@
-"""Opt-in scoped adapter. Conversation/catalog wiring belongs to Phase 4."""
+"""Opt-in scoped adapter for progressive skill reference reads."""
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.capabilities.contracts import (Capability, CapabilityExecutionError, CapabilityErrorCode,
@@ -8,6 +10,7 @@ from app.runtime.skills.reference_reader import (
     ReferenceErrorCode, ReferenceReadError, SkillReferenceReader, ReferenceBinding,
 )
 from app.runtime.cancellation import TaskCancelled
+from app.runtime.skills.package_format import MAX_REFERENCE_FILES
 
 
 class SkillReadReferenceArguments(BaseModel):
@@ -17,6 +20,12 @@ class SkillReadReferenceArguments(BaseModel):
     offset: int = Field(default=0, ge=0, le=16 * 1024, description="Start at zero; for continuation copy next_offset from the previous result.")
     max_bytes: int = Field(default=DEFAULT_EXCERPT_BYTES, ge=4, le=MAX_EXCERPT_BYTES)
     max_lines: int = Field(default=DEFAULT_EXCERPT_LINES, ge=1, le=MAX_EXCERPT_LINES)
+
+
+class ConditionalReadArguments(SkillReadReferenceArguments):
+    applicability: list[Literal["applicable", "not_applicable", "unresolved"]] = Field(
+        default_factory=list, max_length=MAX_REFERENCE_FILES,
+        description="Optional assessment for this turn. Give one status per conditional path in inventory order.")
 
 
 class SkillReadReferenceCapability(Capability[SkillReadReferenceArguments]):
@@ -30,11 +39,17 @@ class SkillReadReferenceCapability(Capability[SkillReadReferenceArguments]):
     def __init__(self, reader: SkillReferenceReader, binding: ReferenceBinding, *, session_id: str, turn_id: str):
         self._reader, self._binding = reader, binding
         self._session_id, self._turn_id = session_id, turn_id
+        if binding.conditional_paths:
+            self.arguments_model = ConditionalReadArguments
 
     def execute(self, arguments, context) -> dict:
         if (context.session_id, context.turn_id) != (self._session_id, self._turn_id):
             raise CapabilityExecutionError(CapabilityErrorCode.PERMISSION_DENIED,
                                            "Skill reference authority does not belong to this conversation turn.")
+        if (isinstance(arguments, ConditionalReadArguments) and arguments.applicability
+                and len(arguments.applicability) != len(self._binding.conditional_paths)):
+            raise CapabilityExecutionError(CapabilityErrorCode.INVALID_ARGUMENTS,
+                                           "Supply one assessment per conditional path or omit applicability.")
         try:
             return self._reader.read(self._binding, arguments.path, version=arguments.version,
                                      offset=arguments.offset, max_bytes=arguments.max_bytes,

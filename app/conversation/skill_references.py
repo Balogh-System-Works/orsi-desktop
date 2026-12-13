@@ -5,7 +5,7 @@ import json
 
 from app.capabilities.contracts import PermissionClass
 from app.capabilities.registry import CapabilityRegistration
-from app.capabilities.skill_read_reference import SkillReadReferenceCapability
+from app.capabilities.skill_read_reference import ConditionalReadArguments, SkillReadReferenceCapability
 from app.runtime.skills.reference_reader import SkillReferenceReader, ReferenceReadError
 from app.runtime.skills.reference_storage import FilesystemReferenceStorage
 from app.security.permissions import PermissionGate, PermissionRule, PermissionDecision
@@ -96,8 +96,30 @@ class ReferenceCoverage:
                 key = self.keys[path]
                 self.changes[key] = _merge([*self.changes.get(key, ()), *_added(merged, previous)])
 
-    def guidance(self):
-        if not self.ranges:
+    def applicability(self, settled):
+        """Only this run's latest successful, explicit assessment. Never infer from reads or history."""
+        paths = self.binding.conditional_paths
+        if not paths:
+            return {}
+        for item in reversed(settled):
+            if (item.call.capability != "skill.read_reference" or not item.result.success
+                    or not item.call.arguments.get("applicability")):
+                continue
+            output = item.result.output
+            if not isinstance(output, dict) or (output.get("package_id"), output.get("version")) != (
+                    self.binding.package_id, self.binding.version):
+                continue
+            # Revalidate before including any settled model arguments in system guidance.
+            try:
+                report = ConditionalReadArguments.model_validate(item.call.arguments).applicability
+            except ValueError:
+                continue
+            if len(report) == len(paths):
+                return dict(zip(paths, report))
+        return dict.fromkeys(paths, "unresolved")
+
+    def guidance(self, settled=()):
+        if not self.ranges and not any(r.requirement for r in self.resources.values()):
             return ""
         # Bound prompt cost by the inventory size, even for fragmented reads.
         progress = []
@@ -110,8 +132,13 @@ class ReferenceCoverage:
             else:
                 gap = ranges[0][1] if ranges[0][0] == 0 else 0
                 progress.append([sum(end - start for start, end in ranges), gap])
-        return ("\nPrior reference delivery in inventory order uses UTF-8 [covered bytes, first gap offset], "
-                "null for none, or complete. " + json.dumps(progress, separators=(",", ":")))
+        guidance = ("\nPrior reference delivery in inventory order uses UTF-8 [covered bytes, first gap offset], "
+                    "null for none, or complete. " + json.dumps(progress, separators=(",", ":")))
+        applicability = self.applicability(settled)
+        if applicability:
+            guidance += ("\nModel-reported applicability this turn, conditional paths only in inventory order "
+                         + json.dumps(list(applicability.values()), separators=(",", ":")))
+        return guidance
 
 
 class ConversationSkillReferences:
@@ -144,10 +171,10 @@ class ConversationSkillReferences:
             return
         key = (skill.name, skill.root_path)
         known = self._expected is not None and self._expected[0] == key and self._expected[3]
-        required = "references/" in skill.instructions or known
+        expects_inventory = "reference_requirements" in skill.metadata or "references/" in skill.instructions or known
         if not tools_enabled or not self.enabled:
             self.reset()
-            self.status = "tools_disabled" if required else None
+            self.status = "tools_disabled" if expects_inventory else None
             return
         if self._blocked_key == key:
             self.status = "stale"
@@ -170,7 +197,7 @@ class ConversationSkillReferences:
             self.binding = binding
         else:
             self.reader.deactivate()
-            self.status = "missing" if required else None
+            self.status = "missing" if expects_inventory else None
 
     @property
     def scope(self):
@@ -178,8 +205,13 @@ class ConversationSkillReferences:
 
     def prompt_payload(self, *, available):
         if available and self.binding is not None:
-            return {"available": True, "package_id": self.binding.package_id,
-                    "version": self.binding.version, "paths": [r.path for r in self.binding.resources]}
+            payload = {"available": True, "package_id": self.binding.package_id,
+                       "version": self.binding.version, "paths": [r.path for r in self.binding.resources]}
+            declarations = [r.requirement for r in self.binding.resources]
+            if any(declarations):
+                payload["requirements"] = [
+                    ({"conditional": d.when} if d.when else d.category) if d else None for d in declarations]
+            return payload
         if self.binding is not None or self.status is not None:
             return {"available": False, "reason": self.status or "tools_disabled"}
         return None

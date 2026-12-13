@@ -8,6 +8,7 @@ import yaml
 from yaml.events import AliasEvent
 from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
+from app.runtime.skills.package_format import reference_requirements
 from app.runtime.skills.contracts import (
     SkillDefinition,
     SkillParseError,
@@ -141,6 +142,13 @@ def parse_skill(
             raise SkillParseError(SkillParseErrorCode.INVALID_FIELD,
                                   f'Skill field "{name}" must be a non-empty string.',
                                   source_path=source_path, field=name)
+
+    try:
+        reference_requirements(metadata)
+    except ValueError:
+        raise SkillParseError(SkillParseErrorCode.INVALID_METADATA,
+                              "Invalid skill reference requirements.", source_path=source_path,
+                              field="reference_requirements") from None
 
     instructions = "".join(lines[closing + 1:])
     if not instructions.strip():

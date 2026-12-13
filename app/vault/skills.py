@@ -10,7 +10,7 @@ from app.runtime.skills.contracts import SkillDiscoveryReport
 from app.runtime.skills.parser import parse_skill
 from app.runtime.skills.installer import (_Package, _validate_packages, SkillInstallResult,
                                          SkillInstallError, SkillInstallErrorCode, SkillInstaller)
-from app.runtime.skills.package_format import ReferenceFile, validate_references
+from app.runtime.skills.package_format import ReferenceFile, reference_requirements, validate_references
 from app.runtime.skills.reference_reader import PackageSnapshot, ReferenceReadError, ReferenceErrorCode
 from app.vault.types import RecordWrite, VaultError
 
@@ -44,6 +44,7 @@ class VaultSkillRegistry(SkillRegistry):
             raise ValueError("Personal skill exceeds the configured limit.")
         root = self.global_root / key.split("/")[-1].removesuffix(".json")
         skill = parse_skill(main.decode("utf-8"), root_path=root, source_path=root / "SKILL.md")
+        reference_requirements(skill.metadata, refs)
         if key != self._record(skill.name):
             raise ValueError("Invalid personal skill identity.")
         return skill, main, refs

@@ -151,6 +151,8 @@ def prepare_import(source: str, *, max_bytes: int = MAX_SKILL_SIZE) -> SkillImpo
     except UnicodeDecodeError:
         raise SkillImportError("The skill file must use UTF-8 text.") from None
     definition = parse_skill(text, root_path=root, source_path=path)
+    if "reference_requirements" in definition.metadata:
+        raise SkillImportError("Import the complete skill folder or repository with its declared references.")
     return SkillImport(definition, data, source)
 
 

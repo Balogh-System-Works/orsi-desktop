@@ -21,7 +21,7 @@ from app.runtime.skills.registry import SkillRegistry
 from app.runtime.skills.package_format import (
     ReferenceFile, MANIFEST_NAME, MAX_MANIFEST_BYTES, MAX_REFERENCE_BYTES,
     MAX_REFERENCE_FILES, MAX_REFERENCE_DEPTH, MAX_TOTAL_REFERENCE_BYTES,
-    validate_references, validate_reference_path,
+    validate_references, validate_reference_path, reference_requirements,
 )
 
 
@@ -292,6 +292,7 @@ def _inspect_package(source, registry) -> tuple[_Package, ...]:
                                                 "Source contains duplicate skill names; nothing was installed.")
                     seen.add(skill.name)
                     references = _reference_snapshots(folder)
+                    reference_requirements(skill.metadata, references)
                     package = _Package(skill, data, references)
                     total += package.total_bytes
                     if len(packages) >= MAX_INSTALL_SKILLS or total > MAX_INSTALL_BYTES:
@@ -343,6 +344,7 @@ def _validate_packages(packages, registry):
             if definition != package.skill:
                 raise ValueError
             validate_references(package.references)
+            reference_requirements(definition.metadata, package.references)
             if definition.name in names:
                 raise SkillInstallError(SkillInstallErrorCode.DUPLICATE_NAME, "Source contains duplicate skill names.")
             names.add(definition.name)

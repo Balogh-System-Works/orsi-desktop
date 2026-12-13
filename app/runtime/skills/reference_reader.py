@@ -13,6 +13,7 @@ from app.runtime.cancellation import CancellationToken
 from app.runtime.skills.contracts import SkillDefinition
 from app.runtime.skills.loader import MAX_SKILL_SIZE
 from app.runtime.skills.package_format import (ReferenceFile, validate_references, validate_reference_path,
+                                               ReferenceRequirement, reference_requirements,
                                                MAX_REFERENCE_FILES, MAX_REFERENCE_BYTES, MAX_TOTAL_REFERENCE_BYTES)
 from app.runtime.skills.parser import parse_skill
 
@@ -75,6 +76,7 @@ class ReferenceInfo:
     size_bytes: int
     sha256: str
     total_text_bytes: int
+    requirement: ReferenceRequirement | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +86,10 @@ class ReferenceBinding:
     version: str
     resources: tuple[ReferenceInfo, ...]
     _authority: str = field(repr=False)
+
+    @property
+    def conditional_paths(self) -> tuple[str, ...]:
+        return tuple(r.path for r in self.resources if r.requirement and r.requirement.category == "conditional")
 
     def inventory(self) -> dict:
         return {"skill": self.skill_name, "package_id": self.package_id, "version": self.version,
@@ -183,9 +189,15 @@ class SkillReferenceReader:
             skill = deepcopy(skill)
             snapshot = self._storage.snapshot(skill, cancellation)
             version = _validated_version(snapshot, skill)
+            # The version pins both the validated declarations and exact inventory.
+            try:
+                requirements = reference_requirements(skill.metadata, snapshot.references)
+            except ValueError:
+                raise ReferenceReadError(ReferenceErrorCode.INVALID_PACKAGE) from None
             cancellation.raise_if_cancelled()
             resources = tuple(ReferenceInfo(r.path, len(r.data), sha256(r.data).hexdigest(),
-                                            len(r.data) - (3 if r.data.startswith(b"\xef\xbb\xbf") else 0))
+                                            len(r.data) - (3 if r.data.startswith(b"\xef\xbb\xbf") else 0),
+                                            requirements.get(r.path))
                               for r in sorted(snapshot.references, key=lambda r: r.path))
             binding = ReferenceBinding(skill.name, sha256(snapshot.identity.encode("utf-8")).hexdigest(),
                                        version, resources, uuid4().hex)

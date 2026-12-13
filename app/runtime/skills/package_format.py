@@ -8,6 +8,8 @@ MAX_REFERENCE_FILES = 32
 MAX_REFERENCE_BYTES = 16 * 1024
 MAX_TOTAL_REFERENCE_BYTES = 64 * 1024
 MAX_REFERENCE_DEPTH = 4
+MAX_CONDITION_CHARS = 160
+MAX_CONDITION_BYTES = 2048
 MANIFEST_NAME = ".orsi-package.json"
 MAX_MANIFEST_BYTES = 16 * 1024
 _COMPONENT = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
@@ -17,6 +19,46 @@ _COMPONENT = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
 class ReferenceFile:
     path: str
     data: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceRequirement:
+    category: str
+    when: str | None = None
+
+
+def reference_requirements(metadata: dict, references: tuple[ReferenceFile, ...] | None = None
+                           ) -> dict[str, ReferenceRequirement]:
+    """Validate frontmatter alone, then require exact membership once a snapshot exists."""
+    if "reference_requirements" not in metadata:
+        return {}
+    groups = metadata["reference_requirements"]
+    if not isinstance(groups, dict) or not groups or groups.keys() - {"required", "conditional", "optional"}:
+        raise ValueError("Invalid reference requirement categories.")
+    declared = {}
+    condition_bytes = 0
+    for category, entries in groups.items():
+        if not isinstance(entries, list) or not entries or len(entries) + len(declared) > MAX_REFERENCE_FILES:
+            raise ValueError("Invalid reference requirement list.")
+        for entry in entries:
+            path, when = entry, None
+            if category == "conditional":
+                if not isinstance(entry, dict) or set(entry) != {"path", "when"}:
+                    raise ValueError("Invalid conditional reference.")
+                path, when = entry["path"], entry["when"]
+                if (not isinstance(when, str) or not when.strip() or len(when) > MAX_CONDITION_CHARS
+                        or not when.isprintable()):
+                    raise ValueError("Invalid reference condition.")
+                condition_bytes += len(when.encode("utf-8"))
+                if condition_bytes > MAX_CONDITION_BYTES:
+                    raise ValueError("Reference conditions exceed the size limit.")
+            validate_reference_path(path)
+            if path in declared:
+                raise ValueError("Duplicate reference requirement.")
+            declared[path] = ReferenceRequirement(category, when)
+    if references is not None and declared.keys() - {r.path for r in references}:
+        raise ValueError("Declared reference is absent from the package.")
+    return declared
 
 
 def validate_reference_path(path: str) -> None:
