@@ -1,8 +1,10 @@
 """Small presentation animations that leave layout and input ownership intact."""
+from math import ceil
+
 from app.ui.localization import ui_text, QPlainTextEdit
 
-from PySide6.QtCore import QEasingCurve, QEvent, QObject, Qt, Signal
-from app.ui.motion_runtime import MotionPropertyAnimation as QPropertyAnimation
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, Qt, QTimer, Signal
+from app.ui.motion_runtime import MotionPropertyAnimation as QPropertyAnimation, motion_policy
 from PySide6.QtWidgets import (QApplication, QAbstractItemView, QFileDialog)
 
 
@@ -57,41 +59,87 @@ def create_directory_dialog(parent, directory=None):
 
 
 class SmoothScroll(QObject):
-    """Optionally ease wheel detents. Pixel input and dragging stay direct."""
+    """Ease wheel detents or spread them over a few frames in the transcript."""
 
     started = Signal()
     finished = Signal()
 
-    def __init__(self, area, *, animate_wheel=True):
+    def __init__(self, area, *, pace_wheel=False):
         super().__init__(area)
         self.area = area
-        self.animate_wheel = animate_wheel
+        self._paced_bar = area.verticalScrollBar() if pace_wheel else None
+        if pace_wheel:
+            self._frames = []
+            self._timer = QTimer(self)
+            self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+            self._timer.timeout.connect(self._advance)
         self._animations = {}
         self._targets = {}
         if isinstance(area, QAbstractItemView):
             area.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
             area.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         for bar in (area.verticalScrollBar(), area.horizontalScrollBar()):
+            bar.sliderPressed.connect(self.stop)
+            bar.actionTriggered.connect(self.stop)
+            bar.rangeChanged.connect(lambda low, high, current=bar: self._range_changed(current, low, high))
+            if bar is self._paced_bar:
+                continue
             animation = QPropertyAnimation(bar, b"value", self)
             animation.setDuration(150)
             animation.setEasingCurve(QEasingCurve.Type.OutCubic)
             animation.finished.connect(self.finished)
             self._animations[bar] = animation
-            bar.sliderPressed.connect(self.stop)
-            bar.actionTriggered.connect(self.stop)
-            bar.rangeChanged.connect(lambda low, high, current=bar: self._range_changed(current, low, high))
         area.viewport().installEventFilter(self)
 
     def stop(self, *_):
+        if self._paced_bar is not None:
+            self._timer.stop()
+            self._frames.clear()
         for animation in self._animations.values():
             animation.stop()
         self._targets.clear()
 
+    def _pace(self, distance, duration):
+        # Approximate whole display intervals, targeting at most 120 Hz.
+        # Add each notch to the next few frames without restarting the clock
+        # or delaying the distance already scheduled by previous notches.
+        if not self._timer.isActive():
+            hz = self.area.screen().refreshRate() or 60
+            self._timer.setInterval(round(1000 * ceil(hz / 120) / hz))
+        # About four frames at 60 Hz. Keep at least one intermediate step
+        # even at faster motion settings. Reduced motion bypasses this path.
+        count = max(2, round(duration / self._timer.interval()))
+        self._frames.extend([0.] * max(0, count - len(self._frames)))
+        for index in range(count):
+            self._frames[index] += distance / count
+        if not self._timer.isActive():
+            self._timer.start()
+            self._advance()
+
+    def _advance(self):
+        bar = self._paced_bar
+        self._frames.pop(0)
+        if motion_policy(self).reduced_motion:
+            self._frames.clear()
+        # Round only the displayed position. The final step lands exactly on
+        # the accumulated target, even when the frame distances are fractional.
+        bar.setValue(round(self._targets[bar] - sum(self._frames)))
+        if not self._frames:
+            self._timer.stop()
+            self.finished.emit()
+
     def _range_changed(self, bar, low, high):
-        if bar in self._targets:
-            target = max(low, min(high, self._targets[bar]))
-            self._targets[bar] = target
+        if bar not in self._targets:
+            return
+        previous = self._targets[bar]
+        target = max(low, min(high, previous))
+        self._targets[bar] = target
+        if bar is not self._paced_bar:
             self._animations[bar].setEndValue(round(target))
+        elif self._frames and target != previous:
+            # A shrinking composer can shorten the remaining distance.
+            remaining = target - max(low, min(high, bar.value()))
+            self._frames = [remaining / len(self._frames)] * len(self._frames)
 
     def eventFilter(self, watched, event):  # noqa: N802
         if event.type() == QEvent.Type.Hide:
@@ -119,18 +167,39 @@ class SmoothScroll(QObject):
             angle.x() if horizontal and angle.x() else angle.y())
         if not delta:
             return False
-        animation = self._animations[bar]
-        running = animation.state() == QPropertyAnimation.State.Running
+        paced = bar is self._paced_bar
+        if paced:
+            # Wheel deltas have the opposite sign to scrollbar movement.
+            # Reverse from the visible position, discarding unpainted steps.
+            if self._frames and (not pixel.isNull() or delta * self._frames[0] > 0):
+                self.stop()
+            running = self._timer.isActive()
+        else:
+            animation = self._animations[bar]
+            running = animation.state() == QPropertyAnimation.State.Running
         saved = self._targets.get(bar, bar.value())
         current = saved if pixel.isNull() and (running or round(saved) == bar.value()) else bar.value()
         distance = delta if not pixel.isNull() else delta / 120 * bar.singleStep() * QApplication.wheelScrollLines()
         target = max(bar.minimum(), min(bar.maximum(), current - distance))
         if target == bar.value() and not running:
             return False
+        if paced and running and target == current:
+            event.accept()  # Already heading to the edge. Don't extend the timer.
+            return True
         self.started.emit()
-        animation.stop()
         self._targets[bar] = target
-        if not pixel.isNull() or not self.animate_wheel:
+        if paced:
+            duration = motion_policy(self).duration(66)
+            if duration and pixel.isNull() and (abs(delta) >= 120 or running):
+                self._pace(target - current, duration)
+                event.accept()
+                return True
+            if running:
+                self._timer.stop()
+                self._frames.clear()
+        else:
+            animation.stop()
+        if not pixel.isNull() or paced:
             bar.setValue(round(target))
             self.finished.emit()
         else:
@@ -141,8 +210,8 @@ class SmoothScroll(QObject):
         return True
 
 
-def install_smooth_scroll(area, *, animate_wheel=True):
+def install_smooth_scroll(area, *, pace_wheel=False):
     existing = getattr(area, "smooth_scroll", None)
     if existing is None:
-        existing = area.smooth_scroll = SmoothScroll(area, animate_wheel=animate_wheel)
+        existing = area.smooth_scroll = SmoothScroll(area, pace_wheel=pace_wheel)
     return existing

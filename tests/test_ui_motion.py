@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor, QImage, QWheelEvent
 from PySide6.QtWidgets import QApplication, QScrollArea, QWidget
 
 from app.ui.motion import install_smooth_scroll
+from app.ui.motion_runtime import MotionPolicy
 from tests.test_attachment_composer import windows, wait_for, text_file
 
 
@@ -42,26 +43,72 @@ def test_wheel_accumulation_and_trackpad_interrupt_preserve_exact_position(windo
     area.close()
 
 
-def test_chat_wheel_applies_each_notch_and_reversal_before_returning(windows):
-    chat = windows().chat
+def test_chat_wheel_starts_immediately_and_spreads_notches_across_frames(windows):
+    window = windows()
+    chat = window.chat
     chat.add_message("Agent", "A long reply.\n\n" * 100)
     bar = chat.verticalScrollBar()
     bar.setSingleStep(20)
     step = bar.singleStep() * QApplication.wheelScrollLines()
     wait_for(lambda: bar.value() == bar.maximum() > 5 * step)
     start = bar.value()
-    for angle, offset in ((120, 1), (120, 2), (120, 3), (-120, 2), (120, 3)):
-        wheel(chat, angle)
-        assert bar.value() == start - offset * step
-        assert not chat._follow_tail
+    positions = []
+    bar.valueChanged.connect(positions.append)
+    wheel(chat, 120)
+    assert start - step < bar.value() < start and not chat._follow_tail
+    wait_for(lambda: bar.value() == start - step)
+    assert len(positions) >= 2
+    assert all(0 < previous - current < step for previous, current in zip(positions, positions[1:]))
+    wheel(chat, 120)
+    wheel(chat, 120)
+    wait_for(lambda: bar.value() == start - 3 * step)
     for _ in range(8):
         wheel(chat, 15)
     assert bar.value() == start - 4 * step
-    assert all(a.state() == a.State.Stopped for a in chat.smooth_scroll._animations.values())
-    wheel(chat, pixel=-17)
-    assert bar.value() == start - 4 * step + 17
+    window.motion_controller.use_policy(MotionPolicy(reduced_motion=True))
     wheel(chat, -480)
     assert bar.value() == start and chat._follow_tail
+
+
+def test_chat_wheel_yields_to_reversal_trackpad_and_scrollbar(windows):
+    chat = windows().chat
+    chat.add_message("Agent", "A long reply.\n\n" * 100)
+    bar = chat.verticalScrollBar()
+    wait_for(lambda: bar.maximum() > 1000)
+    bar.setValue(bar.maximum() // 2)
+    wheel(chat, 120)
+    wheel(chat, 120)
+    before = bar.value()
+    wheel(chat, -120)
+    assert bar.value() > before
+    before = bar.value()
+    wheel(chat, pixel=-17)
+    assert bar.value() == before + 17 and not chat.smooth_scroll._timer.isActive()
+    wheel(chat, 120)
+    bar.setSliderDown(True)
+    bar.setSliderPosition(200)
+    bar.setSliderDown(False)
+    QApplication.processEvents()
+    assert bar.value() == 200 and not chat.smooth_scroll._timer.isActive()
+
+
+def test_chat_wheel_clamps_to_changing_range_and_resumes_tail_follow(windows):
+    chat = windows().chat
+    chat.add_message("Agent", "A long reply.\n\n" * 100)
+    bar = chat.verticalScrollBar()
+    wait_for(lambda: bar.value() == bar.maximum() > 1000)
+    chat.set_composer_clearance(300)
+    previous = bar.maximum()
+    wait_for(lambda: bar.maximum() > previous)
+    wheel(chat, pixel=400)
+    wheel(chat, -12000)
+    chat.set_composer_clearance(170)
+    wait_for(lambda: not chat.smooth_scroll._timer.isActive())
+    assert bar.value() == bar.maximum() and chat._follow_tail
+    chat.set_thinking(True)
+    chat.set_stream_preview("Another streamed line.\n" * 20)
+    wait_for(lambda: bar.value() == bar.maximum() > previous)
+    chat.set_thinking(False)
 
 
 def test_scrolling_up_during_streaming_is_not_overridden_by_queued_tail_follow(windows):
@@ -76,7 +123,7 @@ def test_scrolling_up_during_streaming_is_not_overridden_by_queued_tail_follow(w
     start = bar.value()
     wheel(chat, 120)
     chat.set_stream_preview("New streamed text " * 20)
-    wait_for(lambda: all(a.state() == a.State.Stopped for a in chat.smooth_scroll._animations.values()))
+    wait_for(lambda: not chat.smooth_scroll._timer.isActive())
     assert bar.value() < start and not chat._follow_tail
     settled = bar.value()
     chat.set_stream_preview("More streamed text " * 40)
