@@ -139,6 +139,9 @@ class AgentRunResult(BaseModel):
     completion_review_current: bool | None = None
     completion_review_receipt_count: int | None = Field(default=None, ge=0, le=MAX_AGENT_CAPABILITY_CALLS)
     delivered_visuals: tuple[str, ...] = Field(default=())
+    # Per-turn additions only, keyed by the exact reference revision.
+    delivered_references: dict[str, list[tuple[int, int]]] = Field(
+        default_factory=dict, max_length=32, repr=False, exclude_if=lambda value: not value)
     review_failures: tuple[ReviewFailure, ...] = Field(default=(), max_length=MAX_AGENT_STEPS)
 
     @property

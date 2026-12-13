@@ -199,7 +199,7 @@ def test_switch_deactivation_reactivation_and_other_reader_never_reuse_bindings(
     rejected(ReferenceErrorCode.DISABLED, lambda: read(reader, current))
 
 
-@pytest.mark.parametrize("data,code", [(b"\xff", ReferenceErrorCode.INVALID_PACKAGE),
+@pytest.mark.parametrize("data,code", [(b"", ReferenceErrorCode.INVALID_PACKAGE), (b"\xff", ReferenceErrorCode.INVALID_PACKAGE),
     (b"\x00secret", ReferenceErrorCode.INVALID_PACKAGE), (b" ", ReferenceErrorCode.INVALID_PACKAGE),
     (b"x" * (MAX_REFERENCE_BYTES + 1), ReferenceErrorCode.LIMIT_EXCEEDED)])
 def test_invalid_references_fail_without_leaking_contents_or_retaining_authority(memory, data, code):

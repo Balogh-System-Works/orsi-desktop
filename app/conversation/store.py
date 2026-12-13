@@ -500,6 +500,15 @@ class ConversationStore:
             turn.reference_scope = value
             self._commit(proposed)
 
+    def reference_deliveries(self, scope):
+        """Only committed delivery evidence from this workspace and package."""
+        with self._lock:
+            start = self._conversation.workspace_context_start or 0
+            return [deepcopy(turn.outcome.delivered_references) for turn in self._conversation.turns
+                    if turn.user_index >= start and (ref := turn.reference_scope) is not None
+                    and (ref.package_id, ref.version) == scope and turn.outcome is not None
+                    and turn.outcome.delivered_references]
+
     def start_goal(self, turn_id: str) -> None:
         with self._lock:
             proposed = self._conversation.model_copy(deep=True)

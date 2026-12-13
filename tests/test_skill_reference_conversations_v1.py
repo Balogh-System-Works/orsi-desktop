@@ -21,6 +21,7 @@ from app.runtime.skills.selection import SELECTOR_SYSTEM_PROMPT
 from tests.test_skill_activation import Recorder, skill_payload
 from tests.test_skill_package_format_v1 import FIXTURE
 from app.settings.agent import AgentFeatureConfig
+from app.settings.compaction import CompactionConfig
 
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Native Windows skill package conversations")
@@ -122,8 +123,9 @@ def test_fixed_tasks_use_one_relevant_document_and_existing_executor(tmp_path, c
         first, definitions = model.requests[0]
         refs = skill_payload(first)["references"]
         assert refs["paths"] == ["references/behavior.md", "references/checks.md"]
-        assert "lower exceeds upper" not in first[0]["content"] and "assert clamp" not in first[0]["content"]
-        assert str(root) not in first[0]["content"]
+        system = "\n".join(m["content"] for m in first if m["role"] == "system")
+        assert "lower exceeds upper" not in system and "assert clamp" not in system
+        assert str(root) not in system and "Prior reference delivery" not in system
         assert "skill.read_reference" in {d.name for d in definitions}
         result = reader_pairs(model.requests[1][0])[-1]["result"]
         assert result["success"] and result["output"]["text"] == (root / path).read_bytes().decode("utf-8-sig")
@@ -139,7 +141,8 @@ def test_fixed_tasks_use_one_relevant_document_and_existing_executor(tmp_path, c
             assert calculate_context_budget(model, messages,
                 reserved_tokens=capability_schema_reserve(tools, inference=model)).fits
         assert "lower exceeds upper" not in caplog.text
-        assert "lower exceeds upper" not in (tmp_path / "portable/state/capability_journal_v1.json").read_text()
+        # A read-only turn no longer creates a write-ahead journal.
+        assert not (tmp_path / "portable/state/capability_journal_v1.json").exists()
 
 
 def test_followup_can_reuse_only_verified_same_package_history(tmp_path):
@@ -160,7 +163,7 @@ def test_unrelated_fixed_task_does_not_read_documents_or_add_selector_calls(tmp_
         service.activate_skill("python-clamp")
         assert service.run(PROMPTS["unrelated"]) == "12"
         assert len(model.requests) == 1 and not service.store.turns()[0].settled_calls
-        assert "lower exceeds upper" not in model.requests[0][0][0]["content"]
+        assert "lower exceeds upper" not in json.dumps(model.requests[0][0])
 
 
 @pytest.mark.parametrize("tools,references", [(False, True), (True, False)])
@@ -190,6 +193,7 @@ def test_scope_end_never_replays_old_reference_bodies(tmp_path, operation):
         service.run("Next task")
         messages, _ = model.requests[-1]
         assert not reader_pairs(messages) and "lower exceeds upper" not in json.dumps(messages)
+        assert "Prior reference delivery" not in json.dumps(messages)
         assert service._reference_runtime is None and service._references.binding is None
         assert service.agent_runtime.registry.model_visible_names == ("filesystem.stat",)
 
@@ -232,10 +236,11 @@ def test_package_change_midturn_stops_without_publishing_stale_answer(tmp_path, 
             service.run(PROMPTS["function"])
         assert len(model.requests) == (1 if when == "before-read" else 2)
         turn = service.store.turns()[0]
-        assert turn.outcome.status == AgentRunStatus.INTERNAL_FAILURE and turn.outcome.partial_text is None
+        assert turn.outcome.status == AgentRunStatus.INCOMPLETE and turn.outcome.partial_text is None
+        assert not turn.outcome.delivered_references
         assert "must not be" not in service.store.messages()[-1]["content"]
         assert "Refresh the skill" in service.store.messages()[-1]["content"]
-        assert len(turn.settled_calls) == 1
+        assert len(turn.settled_calls) == int(when == "before-answer")
         assert service._references.binding is None and service._reference_runtime is None
 
 
@@ -257,7 +262,7 @@ def test_automatic_skill_rejected_by_context_removes_its_tool_and_inventory(tmp_
         assert service.run(PROMPTS["function"]) == "reply"
         messages, schemas = model.requests[-1]
         assert service.skill_selection.reason == "skill_context_limit" and len(model.router_requests) == 1
-        assert "ACTIVE SKILL" not in messages[0]["content"] and "skill.read_reference" not in {s.name for s in schemas}
+        assert "ACTIVE SKILL" not in json.dumps(messages) and "skill.read_reference" not in {s.name for s in schemas}
         assert messages[-1]["content"] == PROMPTS["function"]
 
 
@@ -389,28 +394,34 @@ def test_local_text_fallback_can_request_reference_with_same_inventory(tmp_path)
         assert service.run(PROMPTS["function"]) == "fallback answer"
         assert len(model.requests) == 3 and len(service.store.turns()[0].settled_calls) == 1
         assert "lower exceeds upper" in json.dumps(model.requests[-1][0])
+        assert service.store.turns()[0].outcome.delivered_references
 
 
 @pytest.mark.parametrize("recovery", [False, True])
 def test_continuation_stops_if_output_cannot_fit_without_altering_user_or_model_limits(tmp_path, recovery):
     with conversation(tmp_path, recovery=recovery) as (service, model, root):
+        # T3 applies continuation admission in the auto-compaction path. A
+        # non-fitting summary must not accidentally rescue this fixture.
+        service.agent_runtime.auto_compaction = CompactionConfig(enabled=True)
         (root / "references/behavior.md").write_bytes(b"x" * 16000)
         original_count = model.count_message_tokens
         def count(messages):
             # Simulate an expensive tokenizer for structured results; every
             # pressure path remains unfit, including the smallest projection.
-            if any('"capability":"skill.read_reference"' in m["content"] for m in messages):
+            if any('"capability":"skill.read_reference"' in m["content"] or
+                   '"summary_token_limit"' in m["content"] for m in messages):
                 return model.context_length + 100
             return original_count(messages)
         model.count_message_tokens = count
         model.context_length = 8192
         model.actions = iter([request_reference(max_bytes=4096), ModelResponse.text("must not be requested")])
         service.activate_skill("python-clamp")
-        with pytest.raises(RuntimeError, match="context window"):
+        with pytest.raises(RuntimeError, match="context cannot fit"):
             service.run(PROMPTS["function"])
         assert len(model.requests) == 1 and model.context_length == 8192 and model.max_response_tokens == 128
         turn = service.store.turns()[0]
         assert turn.outcome.status == AgentRunStatus.CONTEXT_LIMIT and turn.settled_calls[0].result.success
+        assert not turn.outcome.delivered_references
         assert service.store.messages()[0]["content"] == PROMPTS["function"]
 
 
@@ -423,6 +434,7 @@ def test_cancelled_turn_preserves_settled_read_and_revokes_scope(tmp_path):
         service.activate_skill("python-clamp")
         assert service.run(PROMPTS["function"]) == "The response was stopped."
         assert service.store.turns()[0].outcome.status == AgentRunStatus.CANCELLED
+        assert not service.store.turns()[0].outcome.delivered_references
         assert len(service.store.turns()[0].settled_calls) == 1
         assert service._references.binding is None and service._reference_runtime is None
 
@@ -437,7 +449,8 @@ def test_invalid_tool_paths_fail_without_host_fallback(tmp_path):
         assert service.run(PROMPTS["function"]) == "unavailable"
         result = service.store.turns()[0].settled_calls[0].result
         assert result.error.code == CapabilityErrorCode.PERMISSION_DENIED and result.output is None
-        assert len(service.agent_runtime.executor.journal.records) == 1
+        assert not service.agent_runtime.executor.journal.records
+        assert not service.store.turns()[0].outcome.delivered_references
 
 
 def test_scope_metadata_failure_blocks_inference_and_leaves_no_authority(tmp_path, monkeypatch):
@@ -508,13 +521,15 @@ def test_failed_history_save_expires_references_but_retains_completed_write(tmp_
                 return request_reference()(messages, definitions)
             return ModelResponse.calls((ModelCapabilityCall(provider_call_id="write", capability="filesystem.write_text",
                 arguments={"path": str(target), "text": "approved"}),))
-        model.actions = iter([request, ModelResponse.text("must not continue")])
+        model.actions = iter([request, ModelResponse.text("terminal reply")])
         service.set_approval_requester(lambda record: service.resolve_approval(record.approval_id, True))
         service.activate_skill("python-clamp")
         try:
-            with pytest.raises(RuntimeError, match="retained durably"):
+            # Settlements are staged until the terminal conversation commit.
+            with pytest.raises(TurnHistoryError, match="history could not be saved"):
                 service.run(PROMPTS["function"])
-            assert len(model.requests) == 1 and service._turn_result.settled_calls[0].result.success
+            assert len(model.requests) == 2 and service._turn_result.settled_calls[0].result.success
+            assert service.store.turns()[0].outcome is None
             assert service._references.binding is None and service._reference_runtime is None
             assert not reader_pairs(service._agent_history)
             assert "lower exceeds upper" not in json.dumps(service._agent_history)
@@ -523,7 +538,7 @@ def test_failed_history_save_expires_references_but_retains_completed_write(tmp_
                 assert any(item.get("result", {}).get("success") for item in service._agent_history)
             with pytest.raises(TurnHistoryError, match="retained safely"):
                 service.run("Try again")
-            assert len(model.requests) == 1
+            assert len(model.requests) == 2
         finally:
             monkeypatch.setattr(service.store, "_save_document", original_save)
 

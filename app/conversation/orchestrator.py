@@ -325,9 +325,17 @@ class ConversationService:
             answer = terminal.assistant_text if terminal.status == AgentRunStatus.COMPLETED else _settled_partial_text(terminal)
             self.store.finish_turn(turn.turn_id, terminal, answer)
             return
+        # A skill turn cannot resume its authority. Retain only acknowledged
+        # ranges from a verified checkpoint, never infer them from settlements.
+        delivered = {}
+        if turn.reference_scope is not None and self.agent_runtime is not None:
+            checkpoint = self.agent_runtime.recoverable_context(self._session_id, turn.turn_id)
+            if checkpoint is not None:
+                delivered = {key: [tuple(pair) for pair in ranges]
+                             for key, ranges in checkpoint.progress.get("delivered_references", {}).items()}
         self.store.finish_turn(turn.turn_id, AgentRunResult(status=AgentRunStatus.INCOMPLETE,
             message=message, steps=0, capability_calls=max(len(turn.settled_calls), len(settled)),
-            protocol_failures=0, settled_calls=settled))
+            protocol_failures=0, settled_calls=settled, delivered_references=delivered))
 
     def resume_pending_task(self, activity=None, **observers):
         """Continue the original tool loop without admitting a duplicate user turn."""
@@ -842,7 +850,8 @@ class ConversationService:
                         report_activity(activity, "Reading skill guidance…")
                     self._references.prepare(self.active_skill, tools_enabled=self.agent_enabled, cancellation=source.token)
                     self._reference_runtime = self._references.scoped_runtime(self.agent_runtime,
-                        session_id=self._session_id, turn_id=turn_id)
+                        session_id=self._session_id, turn_id=turn_id,
+                        history=self.store.reference_deliveries(self._references.scope) if self._references.scope else ())
                     if self._references.scope is not None:
                         self.store.record_reference_scope(turn_id, self._references.scope)
                 self._agent_history = self._stored_agent_history()
@@ -1154,7 +1163,7 @@ class ConversationService:
             settled_batch_observer=retain_settled_batch,
             response_observer=self._stage_provider_response,
             retain_settled_evidence=True,
-            continuation_guard=(lambda: self._references.continuation_error(source.token))
+            continuation_guard=(lambda excerpts=(): self._references.continuation_error(source.token, excerpts))
                 if self._reference_runtime is not None else None,
             capability_names=capabilities,
             activity_observer=activity,

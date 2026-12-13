@@ -74,6 +74,7 @@ class ReferenceInfo:
     path: str
     size_bytes: int
     sha256: str
+    total_text_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,10 +139,20 @@ class SkillReferenceReader:
         with self._lock:
             self._active = None
 
-    def validate(self, binding: ReferenceBinding, cancellation: CancellationToken) -> None:
-        """Recheck authority/version without returning or caching document text."""
+    def validate(self, binding: ReferenceBinding, cancellation: CancellationToken, *, excerpts=()):
+        """Check authority and confirm delivered slices against the same snapshot."""
         with self._lock:
-            self._current_snapshot(binding, binding.version, cancellation)
+            snapshot = self._current_snapshot(binding, binding.version, cancellation)
+            if not excerpts:
+                return
+            data = {r.path: r.data for r in snapshot.references}
+            verified = []
+            for path, start, end, text in excerpts:
+                raw = data[path]
+                base = 3 if raw.startswith(b"\xef\xbb\xbf") else 0
+                if raw[base + start:base + end] == text.encode("utf-8"):
+                    verified.append((path, start, end))
+            return verified
 
     def _current_snapshot(self, binding, version, cancellation):
         cancellation.raise_if_cancelled()
@@ -173,10 +184,11 @@ class SkillReferenceReader:
             snapshot = self._storage.snapshot(skill, cancellation)
             version = _validated_version(snapshot, skill)
             cancellation.raise_if_cancelled()
+            resources = tuple(ReferenceInfo(r.path, len(r.data), sha256(r.data).hexdigest(),
+                                            len(r.data) - (3 if r.data.startswith(b"\xef\xbb\xbf") else 0))
+                              for r in sorted(snapshot.references, key=lambda r: r.path))
             binding = ReferenceBinding(skill.name, sha256(snapshot.identity.encode("utf-8")).hexdigest(),
-                                       version, tuple(ReferenceInfo(r.path, len(r.data), sha256(r.data).hexdigest())
-                                                      for r in sorted(snapshot.references, key=lambda r: r.path)),
-                                       uuid4().hex)
+                                       version, resources, uuid4().hex)
             self._active = (binding, skill)
             return binding
 

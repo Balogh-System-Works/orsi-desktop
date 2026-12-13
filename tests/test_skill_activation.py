@@ -39,6 +39,12 @@ class Recorder(InferenceEngine):
         self.responses = iter(responses)
         self.requests = []
 
+    def set_request_cancellation(self, token=None):
+        self.token = token
+
+    def cancel_current_request(self):
+        pass
+
     def respond(self, messages):
         self.requests.append((deepcopy(messages), ()))
         return "reply"
@@ -75,7 +81,7 @@ def make_service(tmp_path, *, model=None, agent=False, recovery=False, write=Fal
 
 
 def skill_payload(messages):
-    system = messages[0]["content"]
+    system = "\n".join(m["content"] for m in messages if m["role"] == "system")
     assert system.count("\nACTIVE SKILL\n") == 1
     assert system.count("\nEND ACTIVE SKILL\n") == 1
     return json.loads(system.split("\nACTIVE SKILL\n", 1)[1].split("\nEND ACTIVE SKILL\n", 1)[0])
@@ -152,11 +158,12 @@ def test_prompt_contains_one_skill_after_core_with_complete_task_and_same_tools(
         else:
             service.run(user)
         messages, tools = model.requests[-1]
-        assert messages[0]["content"].startswith(baseline + "\n\nSKILL INSTRUCTION PRIORITY")
+        system = next(m["content"] for m in messages if m["role"] == "system" and "\nACTIVE SKILL\n" in m["content"])
+        assert system.startswith(baseline + "\n\nSKILL INSTRUCTION PRIORITY")
         assert skill_payload(messages) == {"name": "style", "instructions": BODY}
         assert messages[-1] == {"role": "user", "content": user}
-        assert "Follow user instructions, then applicable project instructions" in messages[0]["content"]
-        assert "runtime" not in skill_payload(messages) and str(tmp_path) not in messages[0]["content"]
+        assert "Follow user instructions, then applicable project instructions" in system
+        assert "runtime" not in skill_payload(messages) and str(tmp_path) not in system
         assert tuple(c.name for c in tools) == (() if mode in {"chat", "conversation"} else ("filesystem.stat",))
         assert service._model_request(capability_turn=mode != "conversation").budget.fits
         assert all("ACTIVE SKILL" not in m.get("content", "") for m in service.store.agent_messages(capability_names=service.agent_capabilities))

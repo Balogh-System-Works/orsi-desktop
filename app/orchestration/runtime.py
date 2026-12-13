@@ -75,6 +75,7 @@ class AgentRuntime(ToolHost):
         super().__init__(**options)
         self._run_store_factory = run_store_factory or (lambda identity: RunStore())
         self._decision = ProviderTurn(self.model)
+        self.reference_coverage = None
         self._run_gate, self._closed = Lock(), Event()
         self._shutdown_lock, self._shutdown_done = Lock(), Event()
         self._lifetime_cancellation = CancellationSource()
@@ -264,7 +265,9 @@ class AgentRuntime(ToolHost):
             locations = {}
             if "python_executable" in self._host_environment:
                 locations["python_executable"] = "python"
-        transcript.insert(0, {"role":"system", "content":guidance + "\nHost locations: " + json.dumps(locations)})
+        system_text = guidance + "\nHost locations: " + json.dumps(locations)
+        transcript.insert(0, {"role":"system", "content":system_text})
+        coverage = self.reference_coverage if "skill.read_reference" in advertised else None
         # The first recovery pass makes a private projection before any append.
         # Retain this already-owned source snapshot without another normal-path
         # transcript copy; it is serialized only when a checkpoint is needed.
@@ -326,6 +329,8 @@ class AgentRuntime(ToolHost):
                 tool_paths.retire_prior_recall(transcript)
             source_messages = deepcopy(continuation.source_messages)
             p = continuation.progress
+            if coverage is not None:
+                coverage.restore(p.get("delivered_references", {}))
             compaction_failures = p.get("compaction_failures", 0)
             requests = max(p["requests"], store.record.model_requests)
             protocols, calls_count, output_repairs = p["protocols"], len(store.record.nodes), p["output_repairs"]
@@ -398,6 +403,8 @@ class AgentRuntime(ToolHost):
 
         def boundary(active, chain):
             saved_progress = progress()
+            if coverage is not None and coverage.changes:
+                saved_progress["delivered_references"] = deepcopy(coverage.changes)
             saved_progress["pending_visuals"] = []
             values = dict(conversation_id=session_id, turn_id=turn_id,
                 source_messages=without_inspection_pixels(source_messages),
@@ -425,6 +432,7 @@ class AgentRuntime(ToolHost):
                 consecutive_format_failures=consecutive_format_failures,
                 semantic_corrections=semantic_corrections + catalog_corrections,
                 settled_calls=tuple(settled),
+                delivered_references=coverage.changes if coverage is not None else {},
                 delivered_visuals=tuple(delivered_visuals),
                 completion=final, completion_history=tuple(completions), engine_schema=self.engine_schema)
             if status in RECOVERY_STOP_STATUSES and partial_text is None:
@@ -445,14 +453,14 @@ class AgentRuntime(ToolHost):
                 return True
             return False
 
-        def check():
+        def check(excerpts=()):
             stop = self._stop_status(started, user, deadline)
             if stop is not None:
                 return result(*stop)
             if self._closed.is_set():
                 return result(AgentRunStatus.CANCELLED, "The task runtime was closed.")
             if continuation_guard is not None:
-                blocked = continuation_guard()
+                blocked = continuation_guard(excerpts) if excerpts else continuation_guard()
                 if blocked:
                     return result(AgentRunStatus.INCOMPLETE, blocked)
             return None
@@ -489,6 +497,10 @@ class AgentRuntime(ToolHost):
                 stopped = check()
                 if stopped is not None:
                     return stopped
+                if coverage is not None and coverage.ranges:
+                    # Include prior delivery before budgeting. Keep the source
+                    # snapshot independent of the protected compaction prompt.
+                    transcript = [{"role": "system", "content": system_text + coverage.guidance()}, *transcript[1:]]
                 # This is a private request copy. Durable receipts and provider
                 # call/reasoning replay remain exact in the conversation store.
                 if compactor is None:
@@ -660,6 +672,8 @@ class AgentRuntime(ToolHost):
                 try:
                     report_activity(activity_observer, "Working on your request…")
                     provider_messages = tool_paths.messages(transcript) if tool_paths is not None else transcript
+                    # Text fallback serializes these same results as literal JSON.
+                    admitted = tuple(coverage.admitted(provider_messages)) if coverage is not None else ()
                     if text_fallback:
                         if has_attachments(provider_messages) or has_image_inputs(provider_messages):
                             return result(AgentRunStatus.MODEL_UNAVAILABLE, "This model cannot safely continue with attachments in text fallback.")
@@ -733,7 +747,9 @@ class AgentRuntime(ToolHost):
                         native_calls.update(call_ids)
                     if response_observer is not None and not redelivered and response.kind != ModelResponseKind.ASSISTANT_TEXT:
                         response_observer(message_id, replay)
-                stopped = check()
+                # Only a successful reply acknowledges the submitted pages.
+                acknowledged = not (redelivered or completion.incomplete or response.kind == ModelResponseKind.PROTOCOL_FAILURE)
+                stopped = check(admitted if acknowledged else ())
                 if stopped is not None:
                     if completion.incomplete and stopped.status in {AgentRunStatus.CANCELLED, AgentRunStatus.TIMED_OUT}:
                         stopped = stopped.model_copy(update={"partial_text": response.partial_text})
