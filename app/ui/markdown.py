@@ -32,6 +32,8 @@ class MarkdownLabel(QTextBrowser):
         self.document = _TextDocument(self)
         self.document.setDocumentMargin(5)
         self.setDocument(self.document)
+        self._decorations = None
+        self.document.documentLayout().update.connect(self._invalidate_decorations)
         self.setReadOnly(True)
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
@@ -214,15 +216,33 @@ class MarkdownLabel(QTextBrowser):
                     metrics.capHeight() + metrics.descent() + 8))
         return rectangles
 
+    def _invalidate_decorations(self):
+        self._decorations = None
+
+    def _decoration_geometry(self):
+        # Moving the outer transcript repaints the label (including in the
+        # glass capture) without changing its local text layout.
+        key = (self.document.revision(), self.viewport().size(),
+               self.horizontalScrollBar().value(), self.verticalScrollBar().value())
+        if self._decorations is None or self._decorations[0] != key:
+            self._decorations = (key, self._inline_backgrounds(), self._bullet_markers())
+        return self._decorations[1:]
+
     def paintEvent(self, event) -> None:  # noqa: N802
+        backgrounds, markers = self._decoration_geometry()
+        # Include the outline and antialiasing at the edge of a partial repaint.
+        dirty = QRectF(event.rect()).adjusted(-2, -2, 2, 2)
         painter = QPainter(self.viewport())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(theme_color(self, "#3b3c40", "inline_reference"))
-        for rectangle in self._inline_backgrounds():
-            painter.drawRoundedRect(rectangle, 6, 6)
-        for rectangle, style in self._bullet_markers():
-            color = self.palette().color(self.foregroundRole())
+        for rectangle in backgrounds:
+            if dirty.intersects(rectangle):
+                painter.drawRoundedRect(rectangle, 6, 6)
+        color = self.palette().color(self.foregroundRole())
+        for rectangle, style in markers:
+            if not dirty.intersects(rectangle):
+                continue
             painter.setBrush(color)
             painter.setPen(Qt.PenStyle.NoPen)
             if style == QTextListFormat.Style.ListCircle:

@@ -3,8 +3,8 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPoint, QPointF, Qt
-from PySide6.QtGui import QColor, QImage, QWheelEvent
-from PySide6.QtWidgets import QApplication, QScrollArea, QWidget
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QWheelEvent
+from PySide6.QtWidgets import QApplication, QGraphicsPixmapItem, QScrollArea, QWidget
 
 from app.ui.motion import install_smooth_scroll
 from tests.test_attachment_composer import windows, wait_for, text_file
@@ -89,6 +89,49 @@ def test_scrolling_and_streaming_reuse_one_backdrop_until_reply_finishes(windows
     bar.setValue(bar.maximum() // 2)
     glass._blurred_backdrop()
     assert blur_calls
+
+
+def test_transcript_blur_skips_transparent_margins_without_moving_the_halo(windows, monkeypatch):
+    from app.ui import main_window
+
+    glass = windows().bottom_glass
+    for scale in (1, 2):
+        source = QPixmap(640 * scale, 180 * scale)
+        source.setDevicePixelRatio(scale)
+        source.fill(Qt.GlobalColor.transparent)
+        assert main_window.TranscriptFragment(source).boundingRect().isEmpty()
+        with QPainter(source) as painter:
+            painter.fillRect(391, 51, 101, 57, QColor(100, 150, 200, 190))
+        bounds = main_window.TranscriptFragment(source).boundingRect()
+        assert bounds.contains(QPointF(391, 51)) and bounds.width() < 110
+        actual = glass._soften(source).toImage()
+        with monkeypatch.context() as patch:
+            patch.setattr(main_window, "TranscriptFragment", QGraphicsPixmapItem)
+            assert actual == glass._soften(source).toImage()
+
+
+def test_scroll_reuses_markdown_geometry_until_reflow(windows, monkeypatch):
+    window = windows()
+    window._leave_intro_mode()
+    chat = window.chat
+    text = "\n".join(f"- Check `item_{i}` and its result. " + "Detail " * 12 for i in range(24))
+    label = chat.add_message("Agent", text).message.label
+    bar = chat.verticalScrollBar()
+    wait_for(lambda: window._intro_transition is None and bar.value() == bar.maximum() > 200)
+    label.setSelection(0, 5)
+    selected = label.selectedText()
+    label.viewport().repaint()
+    original = label._inline_backgrounds
+    calls = []
+    monkeypatch.setattr(label, "_inline_backgrounds", lambda: calls.append(label.width()) or original())
+    for _ in range(3):
+        wheel(chat, pixel=40)
+        QApplication.processEvents()
+    assert not calls and bar.value() == bar.maximum() - 120
+    window.resize(760, 600)
+    wait_for(lambda: bool(calls))
+    assert label._decoration_geometry() == (original(), label._bullet_markers())
+    assert label.selectedText() == selected
 
 
 def test_picker_cancel_and_repeated_open_leave_existing_draft_untouched(windows, tmp_path):

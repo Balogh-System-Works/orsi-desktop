@@ -37,7 +37,7 @@ from PySide6.QtGui import (
     QTextCursor,
 )
 from PySide6.QtWidgets import QWidget as QtWidget
-from PySide6.QtWidgets import (QApplication, QBoxLayout, QGraphicsBlurEffect, QGraphicsOpacityEffect, QGraphicsPixmapItem, QGraphicsScene, QGridLayout, QHBoxLayout, QMenu, QStackedLayout, QToolButton, QVBoxLayout)
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QGraphicsBlurEffect, QGraphicsOpacityEffect, QGraphicsScene, QGridLayout, QHBoxLayout, QMenu, QStackedLayout, QToolButton, QVBoxLayout)
 
 from app.security.host_access import HostReadScope
 from app.inference.engine import InferenceUnavailable
@@ -50,7 +50,7 @@ from app.conversation.context import ContextBudget, estimate_composer_draft
 from app.conversation.compaction import trigger_reason
 from app.conversation.questions import question_chat_text
 from app.ui.operation_review import OperationReviewDialog
-from app.ui.backdrop_blur import gaussian_backdrop, uses_smooth_backdrop
+from app.ui.backdrop_blur import TranscriptFragment, gaussian_backdrop, uses_smooth_backdrop
 from app.ui.chat import ChatView
 from app.ui.conversation_history import ConversationHistoryDock, ConversationViewport
 from app.ui.context_window import ContextGauge
@@ -350,7 +350,9 @@ class BottomGlassPane(QWidget):
         scene = QGraphicsScene()
         scene.setSceneRect(QRectF(pixmap.rect()))
 
-        item = QGraphicsPixmapItem(pixmap)
+        item = TranscriptFragment(pixmap)
+        if item.boundingRect().isEmpty():
+            return pixmap
         blur = QGraphicsBlurEffect()
         blur.setBlurRadius(_BOTTOM_GLASS_BLUR_RADIUS)
         blur.setBlurHints(QGraphicsBlurEffect.BlurHint.QualityHint)
