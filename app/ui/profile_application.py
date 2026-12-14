@@ -165,13 +165,13 @@ class ProfileApplication(QObject):
         if window is self.window and not getattr(window, "_closing", False):
             self.transition(action, renew=renew, success=success)
 
-    def _unlock_from(self, window, action, dots=0):
+    def _unlock_from(self, window, action, masks=()):
         if (window is not self.window or self._transitioning or self._shutting_down
                 or window._closing or not getattr(window, "_profile_locked", False)):
             return
         self._transitioning = True
         self.idle_timer.stop()
-        window.login_panel.prepare_unlock(dots)
+        window.login_panel.prepare_unlock(masks)
         worker = self._unlock_worker = ProfileUnlockWorker(action, self)
         worker.authenticated.connect(self._show_unlock_progress)
         worker.finished.connect(self._unlock_finished)
@@ -348,7 +348,7 @@ class ProfileApplication(QObject):
         page.transition_requested.connect(lambda action, window=self.window: self._transition_from(window, action))
         page.rotation_requested.connect(lambda action, window=self.window: self._transition_from(
             window, action, success=ui_text('Vault keys rotated. Sign in with your new password.')))
-        page.unlock_requested.connect(lambda action, dots, window=self.window: self._unlock_from(window, action, dots))
+        page.unlock_requested.connect(lambda action, masks, window=self.window: self._unlock_from(window, action, masks))
         page.reload_requested.connect(lambda action, window=self.window: self._transition_from(window, action, renew=True))
         if locked:
             self.window.login_panel = ProfileLoginPanel(page, self.window)

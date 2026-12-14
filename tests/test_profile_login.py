@@ -31,7 +31,7 @@ def owner(tmp_path):
 @pytest.mark.parametrize("theme,speed", [
     ("original", 1.), ("ocean", .5), ("conformist", 2.), ("cyber2077", 4.), ("an-idea", 1.5),
 ])
-def test_shutter_geometry_and_muted_line(qt, tmp_path, theme, speed):
+def test_shutter_geometry_and_muted_line(qt, tmp_path, monkeypatch, theme, speed):
     manager = owner(tmp_path)
     manager.lock()
     controller = ProfileApplication(qt, manager.application_root, build_synthetic, manager=manager)
@@ -40,12 +40,22 @@ def test_shutter_geometry_and_muted_line(qt, tmp_path, theme, speed):
         window = controller.window
         window.theme_controller.select(theme, persist=False)
         window.motion_controller.use_policy(MotionPolicy(speed=speed))
-        qt.processEvents()
+        window.activateWindow()
         panel = window.login_panel
+        panel.page.password.setText("synthetic mask")
+        panel.page.password.setFocus()
+        qt.processEvents()
         before = panel.geometry()
-        panel.prepare_unlock(9)
+        original = window.grab(before).toImage()
+        # Stop at the worker boundary so the pending state lasts until we advance it.
+        monkeypatch.setattr(controller, "_unlock_from", lambda w, action, masks: w.login_panel.prepare_unlock(masks))
+        QTest.keyClick(panel.page.password, Qt.Key.Key_Return)
+        qt.processEvents()
+        assert not panel.page.password.text()
+        assert window.grab(before).toImage() == original
         shutter = panel.shutter
         shutter.start()
+        assert window.grab(before).toImage() == original
         assert shutter.duration() == round(352 / speed)
         shutter.setCurrentTime(round(235 / speed))
         panel.grab()
@@ -352,8 +362,12 @@ def test_more_is_keyboard_accessible_and_recovery_still_unlocks(qt, tmp_path):
         QTest.keyClick(page.more_button, Qt.Key.Key_Tab)
         assert page.recovery.hasFocus() and page.recovery.isVisible()
         page.recovery.setText(recovery.hex())
+        qt.processEvents()
+        bounds = controller.window.login_panel.geometry()
+        original = controller.window.grab(bounds).toImage()
         QTest.keyClick(page.recovery, Qt.Key.Key_Return)
         assert not page.password.text() and not page.recovery.text()
+        assert controller.window.grab(bounds).toImage() == original
         wait_for_unlock(controller)
         assert manager.active and not hasattr(controller.window, "login_panel")
     finally:

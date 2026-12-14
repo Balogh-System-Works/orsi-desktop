@@ -2,8 +2,8 @@
 
 from math import pi, sin
 
-from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QPainter, QPainterPath, QPalette, QPixmap
+from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QRectF, QSignalBlocker, Qt
+from PySide6.QtGui import QPainter, QPainterPath, QPixmap, QRegion
 
 from app.ui.motion_runtime import MotionVariantAnimation
 
@@ -24,8 +24,31 @@ _INK = QEasingCurve(QEasingCurve.Type.OutCubic)
 _DURATION = 352
 
 
+def _render_form(panel, masks):
+    """Keep the original panel pixels in memory, after both credentials have been cleared."""
+    page = panel.page
+    with QSignalBlocker(page.password), QSignalBlocker(page.recovery):
+        try:
+            # Let the original edits paint their own mask glyphs, focus, selection
+            # and scrolling. Only inert stand-ins exist during this synchronous render.
+            for edit, (length, cursor, start, selected) in zip((page.password, page.recovery), masks):
+                edit.setText("•" * length)
+                if selected and cursor == start:
+                    edit.setSelection(start + selected, -selected)
+                elif selected:
+                    edit.setSelection(start, selected)
+                else:
+                    edit.setCursorPosition(cursor)
+            # Capture only the login rectangle. Qt composites the caret and
+            # antialiased glyphs against their actual backgrounds here.
+            return panel.window().grab(panel.geometry())
+        finally:
+            page.password.setText("")
+            page.recovery.setText("")
+
+
 class LoginShutter(MotionVariantAnimation):
-    def __init__(self, panel, dots):
+    def __init__(self, panel, masks):
         super().__init__(panel)
         self.setStartValue(0.)
         self.setEndValue(float(_DURATION))
@@ -33,41 +56,42 @@ class LoginShutter(MotionVariantAnimation):
         self.valueChanged.connect(panel.update)
 
         page = panel.page
-        # Both secret edits have already been cleared. Never grab the page,
-        # recovery options, or a populated edit. Paint synthetic dots separately.
-        field = page.password
-        field.setPlaceholderText("")
-        field.setReadOnly(True)
-        self.dots = dots
-        self.ink = field.palette().color(QPalette.ColorRole.Text)
+        self.form = _render_form(panel, masks)
+        scale = self.form.devicePixelRatio()
+        self.layer = QPixmap(self.form.size())
+        self.layer.setDevicePixelRatio(scale)
         viewport = panel.scroll.viewport()
         self.viewport = QRectF(viewport.mapTo(panel, QPoint()), viewport.size())
 
-        def capture(widget):
-            return QRectF(widget.mapTo(panel, QPoint()), widget.size()), widget.grab()
+        def bounds(widget):
+            return QRectF(widget.mapTo(panel, QPoint()), widget.size())
 
-        self.heading = capture(panel.heading)
-        self.more = capture(page.more_button)
-        self.action = capture(page.unlock_button)
-        self.field = capture(field)
-        self.extras = [(widget, widget.mapTo(panel, QPoint()))
-                       for widget in (page.status, page.more_options) if widget.isVisible()]
+        self.heading = bounds(panel.heading)
+        self.more = bounds(page.more_button)
+        self.action = bounds(page.unlock_button)
+        self.field = bounds(page.password)
+        self.extras = QRegion(panel.scroll.geometry())
+        for rect in (self.heading, self.more, self.action, self.field):
+            self.extras -= QRegion(rect.toRect())
         self.tint = panel.surface_color()
-        self.accent = self._fill(self.action[1])
-        self.field_color = self._fill(self.field[1])
-        contrast = max(abs(a - b) for a, b in zip(self.accent.getRgb()[:3], self.tint.getRgb()[:3]))
-        self.accent_opacity = min(.14, 12 / max(1, contrast))
-        scale = panel.devicePixelRatioF()
-        self.layer = QPixmap(panel.size() * scale)
-        self.layer.setDevicePixelRatio(scale)
+        image = self.form.toImage()
 
-    @staticmethod
-    def _fill(pixmap):
-        return pixmap.toImage().pixelColor(round(12 * pixmap.devicePixelRatio()), pixmap.height() // 2)
+        def fill(rect):
+            point = ((rect.topLeft() + QPointF(12, 6)) * scale).toPoint()
+            return image.pixelColor(point) if self.viewport.contains(point / scale) else self.tint
+
+        self.accent = fill(self.action)
+        self.field_color = fill(self.field)
+        background = image.pixelColor(round(24 * scale), image.height() // 2)
+        contrast = max(abs(a - b) for a, b in zip(self.accent.getRgb()[:3], background.getRgb()[:3]))
+        self.accent_opacity = min(.14, 12 / max(1, contrast))
 
     def paint(self, painter, bounds):
         # The motion runtime scales the clock once. All tracks use preview milliseconds.
         elapsed = self.currentValue()
+        if not elapsed:
+            painter.drawPixmap(0, 0, self.form)
+            return
 
         def track(start, end, curve=_SINE):
             return curve.valueForProgress(max(0., min(1., (elapsed - start) / (end - start))))
@@ -95,23 +119,27 @@ class LoginShutter(MotionVariantAnimation):
         painter.drawPixmap(0, 0, self.layer)
 
     def _paint_controls(self, g, track, center):
-        def piece(control, opacity, dy):
+        def piece(rect, opacity, dy):
             if opacity > 0:
-                rect, pixmap = control
+                g.save()
+                g.setClipRect(rect.translated(0, dy), Qt.ClipOperation.IntersectClip)
                 g.setOpacity(opacity)
-                g.drawPixmap(rect.topLeft() + QPointF(0, dy), pixmap)
+                g.drawPixmap(QPointF(0, dy), self.form)
+                g.restore()
 
         gather = track(0, 182, _GATHER)
         text = 1 - track(8, 111)
         action = 1 - track(12, 99)
-        field = self.field[0]
+        field = self.field
         dy = (center.y() - field.center().y()) * track(68, 154)
         g.save()
-        g.setClipRect(self.viewport, Qt.ClipOperation.IntersectClip)
-        if text and self.extras:
+        if text:
+            g.save()
+            g.setClipRegion(self.extras, Qt.ClipOperation.IntersectClip)
             g.setOpacity(text)
-            for widget, pos in self.extras:
-                widget.render(g, pos)
+            g.drawPixmap(0, 0, self.form)
+            g.restore()
+        g.setClipRect(self.viewport, Qt.ClipOperation.IntersectClip)
         outside = QPainterPath()
         outside.addRect(self.viewport)
         outside.addRect(QRectF(self.viewport.left(), field.top() + dy, self.viewport.width(), field.height()))
@@ -122,7 +150,7 @@ class LoginShutter(MotionVariantAnimation):
         g.setOpacity(.13 * sin(pi * track(0, 94, _PRESS)) * action)
         g.setPen(Qt.PenStyle.NoPen)
         g.setBrush(Qt.GlobalColor.black)
-        g.drawRoundedRect(self.action[0].adjusted(1, 1, -1, -1).translated(0, -3 * gather), 7, 7)
+        g.drawRoundedRect(self.action.adjusted(1, 1, -1, -1).translated(0, -3 * gather), 7, 7)
         g.restore()
 
         # The field widens to a 12 px inset, then meets the shutter at 4 px.
@@ -134,12 +162,7 @@ class LoginShutter(MotionVariantAnimation):
         g.setClipPath(path, Qt.ClipOperation.IntersectClip)
         g.setOpacity(1 - .76 * close)
         g.fillRect(band, self.field_color)
-        piece(self.field, 1 - track(56, 110), dy)
-        g.setPen(Qt.PenStyle.NoPen)
-        g.setBrush(self.ink)
-        g.setOpacity(1 - track(0, 70, _INK))
-        for i in range(self.dots):
-            g.drawEllipse(QPointF(field.x() + 16 + 10 * i, band.center().y()), 3, 3)
+        piece(field, 1 - track(0, 70, _INK), dy)
         g.restore()
         g.setOpacity(self.accent_opacity * close ** 2)
         g.fillRect(g.clipBoundingRect(), self.accent)

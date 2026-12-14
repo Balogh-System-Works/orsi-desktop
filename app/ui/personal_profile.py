@@ -256,7 +256,7 @@ class StorageInventoryWorker(QThread):
 class PersonalProfilePage(QWidget):
     transition_requested = Signal(object)
     rotation_requested = Signal(object)
-    unlock_requested = Signal(object, int)
+    unlock_requested = Signal(object, object)
     reload_requested = Signal(object)
     login_layout_changed = Signal()
 
@@ -671,7 +671,9 @@ class PersonalProfilePage(QWidget):
             self.transition_requested.emit(lambda: self.manager.select(**selection))
 
     def _unlock(self):
-        dots = min(len(self.password.displayText()), max(0, (self.password.width() - 20) // 10))
+        # Preserve only the native mask geometry, never display text or credentials.
+        masks = tuple((len(edit.displayText()), edit.cursorPosition(), edit.selectionStart(), edit.selectionLength())
+                      for edit in (self.password, self.recovery))
         password, key = self.password.text().encode(), self.recovery.text().strip()
         manager = self.manager
         self.password.clear()
@@ -679,7 +681,7 @@ class PersonalProfilePage(QWidget):
         def unlock(on_authenticated, check_cancelled):
             manager.unlock(password if not key else None, recovery_key=bytes.fromhex(key) if key else None,
                            on_authenticated=on_authenticated, check_cancelled=check_cancelled)
-        self.unlock_requested.emit(unlock, dots)
+        self.unlock_requested.emit(unlock, masks)
 
     def _legacy(self):
         if confirm(self, ui_text('Use unencrypted storage'), ui_text('Open the existing unencrypted personal storage? No data will be copied or merged.')):

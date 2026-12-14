@@ -180,10 +180,10 @@ class ProfileLoginPanel(QFrame):
             self.page.create_profile.setFocus()
             self.scroll.ensureWidgetVisible(self.page.create_profile)
 
-    def prepare_unlock(self, dots):
+    def prepare_unlock(self, masks):
         self.setAccessibleDescription(ui_text('Opening personal profile'))
         if self.page.compact_login and self.page.manager.encrypted:
-            self.shutter = LoginShutter(self, dots)
+            self.shutter = LoginShutter(self, masks)
             self.scroll.hide()
         self.setEnabled(False)
 
