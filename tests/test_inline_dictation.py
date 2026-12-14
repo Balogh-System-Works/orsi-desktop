@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QPoint
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from app.ui.motion_runtime import MotionPolicy
@@ -74,6 +75,7 @@ def test_stop_preserves_composer_and_appends_editable_text(dictation, draft):
     button.click()
     QApplication.processEvents()
     assert geometry(window) == before and button._theme_icon_action == "stop"
+    assert editor.waveform.reveal.state() == editor.waveform.reveal.State.Stopped
     assert window.input is editor and editor.isReadOnly() and editor.toPlainText() == draft
     assert not window._voice_view_active and window._live_voice is None
     assert not window._voice_row.isVisible() and not window.voice_exit.isVisible()
@@ -94,6 +96,56 @@ def test_stop_preserves_composer_and_appends_editable_text(dictation, draft):
     assert not window.service.inference.requests
     editor.undo()
     assert editor.toPlainText() == draft
+
+
+def test_stop_hover_matches_attachment_button(dictation):
+    window, _, _ = dictation
+    stop = window.microphone_placeholder
+    stop.click()
+    add = window.add_placeholder
+
+    def background(button):
+        return button.grab().toImage().pixelColor(button.width() // 2, 4)
+
+    QTest.mouseMove(add, add.rect().center())
+    hover, normal = background(add), background(stop)
+    assert hover != normal
+    QTest.mouseMove(stop, stop.rect().center())
+    assert background(stop) == hover and background(add) == normal
+
+
+def test_dots_reveal_from_right_while_first_audio_is_captured(dictation):
+    window, mic, api = dictation
+    window.motion_controller.use_policy(MotionPolicy(speed=0.5))
+    button = window.microphone_placeholder
+    button.click()
+    wave = window.input.waveform
+    reveal = wave.reveal
+    assert reveal.duration() == 560 and reveal.state() == reveal.State.Running
+    reveal.pause()
+    viewport = window.input.viewport()
+    blank = viewport.grab().toImage()
+    mic.audio.emit(PCM)
+    wave.advance()
+    bar = wave.samples[-1]
+    assert bar > 0 and not api.uploads
+    reveal.setCurrentTime(reveal.duration() // 2)
+    halfway = viewport.grab().toImage()
+    reveal.setCurrentTime(reveal.duration())
+    full = viewport.grab().toImage()
+    third = blank.width() // 3
+    left = (0, 0, third, blank.height())
+    right = (2 * third, 0, third - 2 * wave.spacing, blank.height())
+    assert blank.copy(*left) == halfway.copy(*left) != full.copy(*left)
+    assert blank.copy(*right) != halfway.copy(*right) == full.copy(*right)
+    assert wave.samples[-1] == bar and wave.timer.isActive()
+    button.click()
+    wait_for(lambda: not window.input.isReadOnly())
+    assert len(api.uploads) == 1 and window.input.toPlainText() == api.result
+    button.click()
+    assert reveal.state() == reveal.State.Running
+    button.click()
+    assert reveal.state() == reveal.State.Stopped and not wave.timer.isActive()
 
 
 def test_fixed_samples_scroll_left_through_silence(dictation):

@@ -2,6 +2,7 @@
 from app.ui.localization import ui_text, QFrame, QLabel, QPushButton, QTextEdit, QWidget
 
 from collections import deque
+from itertools import repeat
 import re
 from pathlib import Path
 
@@ -175,6 +176,12 @@ class DictationWaveform:
         self.editor = editor
         self.timer = QTimer(editor)
         self.timer.timeout.connect(self.advance)
+        self.reveal = MotionVariantAnimation(editor)
+        self.reveal.setDuration(280)
+        self.reveal.setStartValue(0.0)
+        self.reveal.setEndValue(1.0)
+        self.reveal.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self.reveal.valueChanged.connect(lambda _: editor.viewport().update())
         self.samples = None
         self.peak = 0.0
 
@@ -186,6 +193,7 @@ class DictationWaveform:
         self.samples = deque([0.0] * count, maxlen=count)
         self.peak = 0.0
         self.timer.start(self._interval())
+        self.reveal.start()
         self.editor.viewport().update()
 
     def _interval(self):
@@ -212,11 +220,15 @@ class DictationWaveform:
             self.timer.setInterval(interval)
         self.editor.viewport().update()
 
-    def clear(self):
+    def freeze(self):
         self.timer.stop()
+        self.reveal.stop()
+        self.editor.viewport().update()
+
+    def clear(self):
+        self.freeze()
         self.samples = None
         self.peak = 0.0
-        self.editor.viewport().update()
 
     def paint(self):
         viewport = self.editor.viewport()
@@ -227,7 +239,11 @@ class DictationWaveform:
         painter.setPen(QPen(ink, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         y = viewport.height() / 2
         x = viewport.width() - self.spacing / 2
-        for level in reversed(self.samples):
+        # Reveal dots from the right while the first real samples accumulate.
+        levels = reversed(self.samples)
+        if self.reveal.state() != self.reveal.State.Stopped:
+            levels = repeat(0.0, round(len(self.samples) * self.reveal.currentValue()))
+        for level in levels:
             if level:
                 extent = level * min(12, y - 1)
                 painter.drawLine(QPointF(x, y - extent), QPointF(x, y + extent))
@@ -672,7 +688,6 @@ QPushButton#composerDirectoryClear {
 QPushButton#composerDirectoryClear:hover, QPushButton#composerDirectoryClear:focus {
     background: rgba(255, 255, 255, 14); color: #dedee0;
 }
-QPushButton#composerMicrophone { background: transparent; border: none; padding: 0; }
 QPushButton#reasoningSelector {
     background: transparent; color: #dedee0; border: none; border-radius: 17px;
     padding: 3px 22px 3px 8px; font-family: Saira; font-size: 13px;
@@ -686,7 +701,7 @@ QComboBox#composerSelector {
 QComboBox#composerSelector:hover, QComboBox#composerSelector:focus { background: rgba(255, 255, 255, 14); }
 QComboBox#composerSelector:disabled { color: #777d8b; }
 QComboBox#composerSelector::drop-down { border: none; width: 18px; }
-QPushButton#composerAddPlaceholder, QPushButton#composerFolderPlaceholder,
+QPushButton#composerAddPlaceholder, QPushButton#composerFolderPlaceholder, QPushButton#composerMicrophone,
 QPushButton#sendButton, QPushButton#stopButton, QPushButton#voiceExitButton, QPushButton#voiceModelButton {
     background: transparent; border: none; border-radius: 17px; padding: 0;
 }
@@ -699,14 +714,14 @@ QToolButton#liveVoiceOptions {
 }
 QToolButton#liveVoiceOptions:hover, QToolButton#liveVoiceOptions:focus { background: rgba(255, 255, 255, 14); }
 QToolButton#liveVoiceOptions:pressed { background: rgba(255, 255, 255, 22); }
-QPushButton#composerAddPlaceholder:hover, QPushButton#composerFolderPlaceholder:hover,
+QPushButton#composerAddPlaceholder:hover, QPushButton#composerFolderPlaceholder:hover, QPushButton#composerMicrophone:hover,
 QPushButton#sendButton:hover, QPushButton#stopButton:hover,
 QPushButton#voiceExitButton:hover, QPushButton#voiceExitButton:focus,
 QPushButton#voiceModelButton:hover, QPushButton#voiceModelButton:focus { background: rgba(255, 255, 255, 14); }
-QPushButton#composerAddPlaceholder:pressed, QPushButton#composerFolderPlaceholder:pressed,
+QPushButton#composerAddPlaceholder:pressed, QPushButton#composerFolderPlaceholder:pressed, QPushButton#composerMicrophone:pressed,
 QPushButton#sendButton:pressed, QPushButton#stopButton:pressed,
 QPushButton#voiceExitButton:pressed, QPushButton#voiceModelButton:pressed { background: rgba(255, 255, 255, 8); }
-QPushButton#composerAddPlaceholder:disabled, QPushButton#composerFolderPlaceholder:disabled,
+QPushButton#composerAddPlaceholder:disabled, QPushButton#composerFolderPlaceholder:disabled, QPushButton#composerMicrophone:disabled,
 QPushButton#sendButton:disabled, QPushButton#stopButton:disabled, QPushButton#voiceModelButton:disabled { background: transparent; }
 QFrame#voiceModelPanel { background: #202328; border: 1px solid #35393f; border-radius: 14px; }
 QTextEdit#messageInput {

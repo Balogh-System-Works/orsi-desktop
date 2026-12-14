@@ -1035,7 +1035,7 @@ class MainWindow(QMainWindow):
             self._attachment_notice("The conversation or OpenAI connection changed. Record again.")
             return
         self._dictation.send = send
-        self.input.waveform.timer.stop()
+        self.input.waveform.freeze()
         self._ptt.release()
 
     def _restore_dictation(self):
