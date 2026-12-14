@@ -4,7 +4,7 @@ from app.ui.localization import ui_extra, ui_text, QComboBox, QDialog, QFrame, Q
 
 import logging
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Thread
 from time import monotonic
@@ -312,6 +312,15 @@ class ChatSurface(QWidget):
         self.paint_background_region(painter, QRectF(self.rect()), QRectF(self.rect()))
 
 
+@dataclass
+class _Dictation:
+    conversation: tuple[str | None, str | None]
+    cloud: object
+    recipient: tuple | None
+    send: bool = False
+    pending_text: str | None = None
+
+
 class MainWindow(QMainWindow):
     _follow_up_ready = Signal(object, object)
     approval_requested = Signal(object)
@@ -376,6 +385,7 @@ class MainWindow(QMainWindow):
         self._live_selected = False
         self._live_voice = None
         self._voice_draft = ""
+        self._dictation = None
         self._ptt_held = None
         self._image_viewer = None
         self._attachment_picker = None
@@ -769,10 +779,9 @@ class MainWindow(QMainWindow):
         self.microphone_placeholder.setToolTip("Enter voice mode")
         self.microphone_placeholder.setAccessibleName("Enter voice mode")
         self.microphone_placeholder.clicked.connect(self._toggle_voice)
-        self._ptt = PushToTalk(self, self._submit_transcript, recognizer_factory=self._voice_recognizer)
+        self._ptt = PushToTalk(self, self._submit_transcript)
         self._ptt.changed.connect(self._update_voice_transcript)
-        self._ptt.input_level.connect(self.voice_orb.set_input_level)
-        self._ptt.input_level.connect(self._fade_voice_hint_on_speech)
+        self._ptt.input_level.connect(self._voice_input_level)
         self.voice_settings_page.changed.connect(self._reload_voice_preferences)
         self.composer_model_selector = composer_selector(composer_row, "Model", 190)
         self.composer_model_selector.setToolTip(ui_text('Model for your next message'))
@@ -879,14 +888,21 @@ class MainWindow(QMainWindow):
         return getattr(self.service, "voice_settings", None) is not None and not self.startup_error
 
     def _toggle_voice(self):
-        if self._voice_view_active:
+        if self._dictation is not None:
+            self._finish_dictation(send=False)
+        elif self._voice_view_active:
             self._close_voice_view()
         else:
             self._open_voice()
 
     def _open_voice(self):
         if (self._voice_view_active or not self._voice_available() or self.thread is not None
-                or self._settings_busy or self._approval_panel is not None or getattr(self, "_closing", False)):
+                or self._settings_busy or self._approval_panel is not None or self._dictation is not None
+                or getattr(self, "_closing", False)):
+            return
+        prefs = self.service.voice_settings.current
+        if prefs.model == GPT_TRANSCRIBE:
+            self._start_dictation(prefs)
             return
         self._draft_animation.stop()
         self._voice_view_active = True
@@ -966,27 +982,86 @@ class MainWindow(QMainWindow):
             layout.insertWidget(position, self.directory_badge, 1, Qt.AlignmentFlag.AlignVCenter)
             self.directory_badge.setVisible(visible)
 
-    def _voice_recognizer(self, model):
-        if model == GPT_TRANSCRIBE:
-            from app.security.confidentiality import bind_recipient, capture_recipient
-            from app.voice.gpt_transcribe import GptTranscribeRecognizer
-            cloud = getattr(self.inference, "cloud", None)
-            transcribe = getattr(cloud, "transcribe_voice", None)
-            self._transcription_recipient = capture_recipient(cloud)
-            if not self._voice_cloud_ready or not callable(transcribe):
-                return GptTranscribeRecognizer(None)
-            recipient = self._transcription_recipient
+    def _dictation_conversation(self):
+        return self._attachment_conversation_id(), getattr(self.service.store, "session_id", None)
 
-            def transcribe_recording(wav, *, cancellation=None):
-                with bind_recipient(recipient):
-                    return transcribe(wav, cancellation=cancellation)
+    def _dictation_current(self):
+        from app.security.confidentiality import capture_recipient
+        recording = self._dictation
+        cloud = getattr(self.inference, "cloud", None)
+        return (recording.conversation == self._dictation_conversation()
+                and recording.cloud is cloud and recording.recipient == capture_recipient(cloud))
 
-            return GptTranscribeRecognizer(transcribe_recording)
-        self._transcription_recipient = None
-        from app.voice.recognizer import VoskRecognizer
-        return VoskRecognizer(model)
+    def _start_dictation(self, prefs):
+        from app.security.confidentiality import bind_recipient, capture_recipient, restricted_local
+        if restricted_local():
+            self._attachment_notice("GPT Transcribe is disabled in Restricted Local mode.")
+            return
+        cloud = getattr(self.inference, "cloud", None)
+        transcribe = getattr(cloud, "transcribe_voice", None)
+        prepare = getattr(self.inference, "prepare_cloud_credentials", None)
+        if callable(prepare) and not getattr(self.inference, "cloud_has_api_key", False):
+            try:
+                prepare()
+            except Exception:
+                self._attachment_notice("OpenAI credentials are unavailable. Check your connection in Settings.")
+                return
+        if not callable(transcribe) or not getattr(self.inference, "cloud_has_api_key", False):
+            self._attachment_notice("Connect OpenAI in Settings to use GPT Transcribe.")
+            return
+        recipient = capture_recipient(cloud)
+        self._dictation = _Dictation(self._dictation_conversation(), cloud, recipient)
+
+        def transcribe_recording(wav, *, cancellation=None):
+            with bind_recipient(recipient):
+                return transcribe(wav, cancellation=cancellation)
+
+        self._draft_animation.stop()
+        self.input.dismiss_suggestion()
+        self.skill_picker.popup.hide()
+        self.input.setReadOnly(True)
+        self.input.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.input.waveform.start()
+        set_theme_icon(self.microphone_placeholder, "stop")
+        self.microphone_placeholder.setAccessibleName("Stop dictation")
+        self.microphone_placeholder.setToolTip("Stop dictation")
+        self._ptt.start_dictation(prefs, transcribe_recording)
+
+    def _finish_dictation(self, *, send):
+        if self._ptt.state is not PttState.RECORDING:
+            return
+        if not self._dictation_current():
+            self._restore_dictation()
+            self._attachment_notice("The conversation or OpenAI connection changed. Record again.")
+            return
+        self._dictation.send = send
+        self.input.waveform.timer.stop()
+        self._ptt.release()
+
+    def _restore_dictation(self):
+        if self._dictation is None:
+            return
+        self._dictation = None
+        self._ptt.disable()
+        self.input.waveform.clear()
+        self.input.setReadOnly(False)
+        set_theme_icon(self.microphone_placeholder, "microphone")
+        self.microphone_placeholder.setAccessibleName("Enter voice mode")
+        self.microphone_placeholder.setToolTip("Enter voice mode")
+        self._fit_draft(self.input.document().size())
+        if self.input.height() == INPUT_HEIGHT + _COMPOSER_HEIGHT:
+            self.input.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.input.setFocus()
+
+    def _voice_input_level(self, level):
+        if self._dictation is not None:
+            self.input.waveform.accept_level(level)
+        else:
+            self.voice_orb.set_input_level(level)
+            self._fade_voice_hint_on_speech(level)
 
     def _reload_voice_preferences(self):
+        self._restore_dictation()
         if self._voice_view_active:
             self._ptt_held = None
             prefs = self.service.voice_settings.current
@@ -997,14 +1072,10 @@ class MainWindow(QMainWindow):
             if prefs.model in LIVE_MODELS:
                 self._start_live_voice(prefs)
                 return
+            if prefs.model == GPT_TRANSCRIBE:
+                self._close_voice_view()
+                return
             self._leave_live_voice()
-            self._voice_cloud_ready = False
-            if prefs.model == GPT_TRANSCRIBE and callable(
-                getattr(getattr(self.inference, "cloud", None), "transcribe_voice", None)
-            ):
-                self._ptt.disable()
-                self._update_voice_transcript(PttState.LOADING, "")
-                self._voice_cloud_ready = self._ensure_cloud_ready()
             if self._voice_view_active and not getattr(self, "_closing", False):
                 self._ptt.enable(prefs)
 
@@ -1163,6 +1234,8 @@ class MainWindow(QMainWindow):
     def _voice_application_state(self, state):
         if state != Qt.ApplicationState.ApplicationActive:
             self._cancel_voice_capture()
+        if state == Qt.ApplicationState.ApplicationSuspended:
+            self._restore_dictation()
         if (state == Qt.ApplicationState.ApplicationSuspended and self._live_selected
                 and self._live_voice.transport is not None):
             self._live_voice.unavailable("Live disconnected while the system was suspended. Reconnect to keep talking.")
@@ -1256,6 +1329,12 @@ class MainWindow(QMainWindow):
             self._voice_hint_fade.start()
 
     def _update_voice_transcript(self, state, transcript):
+        if self._dictation is not None:
+            if state is PttState.ERROR or (state is PttState.IDLE and self._ptt.error):
+                error = self._ptt.error
+                self._restore_dictation()
+                self._attachment_notice(error)
+            return
         if not self._voice_view_active or self._live_selected:
             return
         if state is not PttState.RECORDING:
@@ -1294,12 +1373,30 @@ class MainWindow(QMainWindow):
         self._schedule_context_draft()
 
     def _submit_transcript(self, transcript):
-        from app.security.confidentiality import capture_recipient
-        recipient = getattr(self, "_transcription_recipient", None)
-        if recipient is not None and recipient != capture_recipient(recipient[0]):
-            self._attachment_notice("The OpenAI connection changed. Reopen voice to record again.")
-            return False
-        return bool(self.submit(transcript=transcript))
+        if self._dictation is None:
+            return bool(self.submit(transcript=transcript))
+        if not self._dictation_current():
+            self._restore_dictation()
+            self._attachment_notice("The conversation or OpenAI connection changed. Record again.")
+            return True
+        send = self._dictation.send
+        transcript = transcript.strip()
+        if send and transcript and self.attachment_tray.is_processing:
+            # Resume on the tray's idle signal, checking the conversation again.
+            self._dictation.pending_text = transcript
+            return True
+        self._restore_dictation()
+        if not transcript:
+            self._attachment_notice("No speech recognized.")
+            return True
+        draft = self.input.toPlainText()
+        separator = " " if draft and not draft[-1].isspace() else ""
+        self.input.moveCursor(QTextCursor.MoveOperation.End)
+        self.input.insertPlainText(separator + transcript)
+        self.input.ensureCursorVisible()
+        if send:
+            self.submit()
+        return True
 
     def _voice_key_event(self, watched, event):
         if not self._voice_view_active:
@@ -1438,6 +1535,7 @@ class MainWindow(QMainWindow):
         if QThread.currentThread() != QWidget.thread(self):
             raise RuntimeError("Close the personal profile on the interface thread.")
         self._closing = True
+        self._restore_dictation()
         self._profile_view_stopped = True
         self.input.dismiss_suggestion()
         self._context_draft_timer.stop()
@@ -1570,6 +1668,7 @@ class MainWindow(QMainWindow):
             self.window_controls.refresh()
             if self.isMinimized():
                 self._cancel_voice_capture()
+                self._restore_dictation()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt API name
         if self._voice_key_event(watched, event):
@@ -1956,6 +2055,8 @@ class MainWindow(QMainWindow):
             login.focus_password()
             return
         visible = not self.settings_panel.isVisible()
+        if visible:
+            self._restore_dictation()
         if visible and self._live_selected:
             self._close_voice_view()
         self.settings_panel.setVisible(visible)
@@ -2152,7 +2253,7 @@ class MainWindow(QMainWindow):
         if self.thread is not None or self.attachment_tray.is_processing:
             viewer.status.setText(ui_text('Wait for the current operation to finish.'))
             return
-        if self.input.toPlainText().strip() or self.attachment_tray.count:
+        if self._dictation is not None or self.input.toPlainText().strip() or self.attachment_tray.count:
             viewer.status.setText(ui_text('Your main composer has a draft. Close this viewer to finish it, or clear it before sending.'))
             return
         viewer.set_preparing()
@@ -2164,7 +2265,7 @@ class MainWindow(QMainWindow):
             self._attachment_idle()
 
     def _fit_draft(self, size):
-        if self._voice_view_active:
+        if self._voice_view_active or self._dictation is not None:
             return
         # Document height includes the text margins but excludes the frame
         # and stylesheet padding. Keep room for the original toolbar below.
@@ -2239,6 +2340,9 @@ class MainWindow(QMainWindow):
         if getattr(self, "_closing", False):
             self.close()
             return
+        if self._dictation is not None and self._dictation.pending_text is not None:
+            self._submit_transcript(self._dictation.pending_text)
+            return
         viewer = self._pending_image_reply
         if viewer is not None:
             self._pending_image_reply = None
@@ -2270,6 +2374,9 @@ class MainWindow(QMainWindow):
         self._update_context_window()
 
     def submit(self, *, question_answer=None, first_send=False, transcript=None, live_task_id=None):
+        if self._dictation is not None:
+            self._finish_dictation(send=True)
+            return
         voice_submission = transcript is not None
         if live_task_id is not None and (self._live_voice.tasks.active_id != live_task_id or self._live_backend() is None):
             return
@@ -3034,6 +3141,7 @@ class MainWindow(QMainWindow):
 
     def _set_busy(self, busy: bool, *, thinking=True, refresh_controls=True) -> float | None:
         if busy:
+            self._restore_dictation()
             self.input.dismiss_suggestion()
             self._cancel_voice_capture()
             self._context_draft_timer.stop()
@@ -3201,12 +3309,17 @@ class MainWindow(QMainWindow):
 
     def _show_new_scope(self, notice=None, *, keep_ptt=False):
         # Use the ordinary new-chat UI, then adopt the already created session.
-        preserve_ptt = keep_ptt and self._voice_view_active and not self._live_selected
+        # A folder picked during capture can start a fresh workspace. Only
+        # unfinished audio can follow this explicit selection, never an upload.
+        recording = self._dictation is not None and self._ptt.state is PttState.RECORDING
+        preserve_ptt = keep_ptt and (recording or self._voice_view_active and not self._live_selected)
         if not preserve_ptt:
             self._close_voice_view()
         self.create_new_session(preserve_ptt=preserve_ptt)
         self._pending_new_chat = False
         self._view_session_id = self.service.store.session_id
+        if preserve_ptt and recording:
+            self._dictation.conversation = self._dictation_conversation()
         self._refresh_directory_composer()
         if notice:
             self._attachment_notice(notice)
@@ -3225,6 +3338,7 @@ class MainWindow(QMainWindow):
         if preserve_ptt:
             self._cancel_voice_capture()
         else:
+            self._restore_dictation()
             self._close_voice_view()
         if self._live_voice is not None:
             self._live_voice.reset_chat()
@@ -3916,6 +4030,7 @@ class MainWindow(QMainWindow):
         self.input.dismiss_suggestion()
         self._close_started = monotonic()
         self._closing = True
+        self._restore_dictation()
         self.setEnabled(False)
         self._context_draft_timer.stop()
         self._progress_timer.stop()

@@ -242,7 +242,16 @@ def test_folder_label_elides_and_coexists_with_attachments(windows, tmp_path, mo
     window._settings_worker_busy(True)
     assert not window.folder_placeholder.isEnabled() and not badge.clear_button.isEnabled()
     window._settings_worker_busy(False)
+    # Draft attachments keep their conversation and workspace until removed.
     window.create_new_session()
+    assert not window._pending_new_chat and window.attachment_tray.count == 1
+    assert window.service.selected_directory == path and not badge.isHidden()
+    window.attachment_tray.clear()
+    window.create_new_session()
+    assert window._pending_new_chat and badge.isHidden()
+    # The new session is persisted on its first send.
+    window.input.setPlainText("New chat without a workspace")
+    window.submit()
     wait_for(lambda: window.thread is None)
     assert window.service.selected_directory is None and window.directory_badge.isHidden()
     assert window.composer.height() == 110

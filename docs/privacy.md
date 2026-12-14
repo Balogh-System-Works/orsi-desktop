@@ -5,8 +5,8 @@
 Cloud mode sends the current input and selected conversation context to the selected
 provider. Requests can also include file and image attachments, tool results, and
 inspection screenshots. A native attachment may be sent for token counting before it
-is sent for generation. GPT Transcribe uploads a recording when that transcription
-mode is selected. Opening the Models page can look up your account's model inventory.
+is sent for generation. With GPT Transcribe selected, Stop and Send upload the
+finished recording. Opening the Models page can look up your account's model inventory.
 
 The OpenAI HTTP connector uses the selected credential and the official API origin.
 It ignores environment proxies and custom certificate paths, sends an app-controlled
@@ -55,8 +55,8 @@ By default, worker answers stay in chat until you approve sending an excerpt for
 readback. Choosing **Read aloud automatically** under **Voice → Numerical answers**
 allows this profile to send screened excerpts containing numbers to OpenAI Live without
 asking each time. The excerpt can include private information. Choose **Manual readback**
-to turn it off. GPT Transcribe is a separate audio destination and can upload
-a released recording even while the chat model is Local.
+to turn it off. GPT Transcribe is a separate audio destination. Stop and Send upload
+the finished dictation to OpenAI even while the chat model is Local.
 
 [Customer confidentiality architecture](security-architecture.md) describes Restricted
 Local launch, workspace controls and execution boundaries.

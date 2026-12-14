@@ -36,7 +36,7 @@ class VoiceSettingsPage(QWidget):
             self.model.addItem("GPT Transcribe · OpenAI cloud", GPT_TRANSCRIBE)
             self.model.addItem("GPT-Live-1.1 · Hands-free conversation", LIVE_MODELS[0])
             self.model.addItem("GPT-Live-1 · Hands-free conversation", LIVE_MODELS[1])
-        settings_row(controls, "Speech model", "Vosk runs offline. GPT Transcribe sends recordings on release. GPT-Live streams audio while connected.", self.model)
+        settings_row(controls, "Speech model", "Vosk runs offline. GPT Transcribe uploads the recording on Stop or Send. GPT-Live streams audio while connected.", self.model)
         self.live_voice = ScrollSafeComboBox()
         self.live_voice.setAccessibleName("Live voice")
         self.live_voice.setMaxVisibleItems(10)
@@ -101,7 +101,7 @@ class VoiceSettingsPage(QWidget):
         elif restricted_local():
             status = "Restricted Local launch. Cloud speech is disabled."
         elif prefs.model == GPT_TRANSCRIBE:
-            status = "Uses your existing OpenAI connection. Audio transcription is billed separately."
+            status = "Click the microphone to dictate. Stop to edit or Send to submit. OpenAI bills transcription separately."
         elif prefs.model in LIVE_MODELS:
             status = "Works with your selected OpenAI Cloud chat model. OpenAI bills Live and chat requests separately."
         elif all(path.is_file() for path in model_files(prefs.model).values()):

@@ -1,16 +1,17 @@
 """Shared chat composer paint, controls and typography."""
 from app.ui.localization import ui_text, QFrame, QLabel, QPushButton, QTextEdit, QWidget
 
+from collections import deque
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath,
                            QPalette, QPen, QPolygonF, QTextCursor, QTextLayout)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QSizePolicy, QStyle, QStyledItemDelegate
 from app.ui.inputs import ScrollSafeComboBox
 from app.ui.motion import OpeningFade
-from app.ui.motion_runtime import MotionVariantAnimation
+from app.ui.motion_runtime import MotionVariantAnimation, motion_policy
 from app.ui.theme_runtime import apply_theme_style, set_theme_icon, theme_color
 
 ASSETS = Path(__file__).with_name("assets")
@@ -165,11 +166,83 @@ class MessageInput(QTextEdit):
 _BULLET = re.compile(r"[ \t]*- ")
 
 
+class DictationWaveform:
+    """Fixed samples painted in the editor viewport, without another layout."""
+
+    spacing = 5
+
+    def __init__(self, editor):
+        self.editor = editor
+        self.timer = QTimer(editor)
+        self.timer.timeout.connect(self.advance)
+        self.samples = None
+        self.peak = 0.0
+
+    def _capacity(self):
+        return max(1, self.editor.viewport().width() // self.spacing)
+
+    def start(self):
+        count = self._capacity()
+        self.samples = deque([0.0] * count, maxlen=count)
+        self.peak = 0.0
+        self.timer.start(self._interval())
+        self.editor.viewport().update()
+
+    def _interval(self):
+        policy = motion_policy(self.editor)
+        # Reduced motion retains essential input feedback at a slower cadence.
+        return 150 if policy.reduced_motion else max(16, policy.duration(50))
+
+    def accept_level(self, level):
+        if self.timer.isActive():
+            self.peak = max(self.peak, level)
+
+    def advance(self):
+        if self.samples is None:
+            return
+        count = self._capacity()
+        if count != self.samples.maxlen:
+            history = deque([0.0] * count, maxlen=count)
+            history.extend(self.samples)
+            self.samples = history
+        self.samples.append(self.peak)
+        self.peak = 0.0
+        interval = self._interval()
+        if interval != self.timer.interval():
+            self.timer.setInterval(interval)
+        self.editor.viewport().update()
+
+    def clear(self):
+        self.timer.stop()
+        self.samples = None
+        self.peak = 0.0
+        self.editor.viewport().update()
+
+    def paint(self):
+        viewport = self.editor.viewport()
+        painter = QPainter(viewport)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        ink = self.editor.palette().text().color()
+        ink.setAlphaF(0.58)
+        painter.setPen(QPen(ink, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        y = viewport.height() / 2
+        x = viewport.width() - self.spacing / 2
+        for level in reversed(self.samples):
+            if level:
+                extent = level * min(12, y - 1)
+                painter.drawLine(QPointF(x, y - extent), QPointF(x, y + extent))
+            else:
+                painter.drawPoint(QPointF(x, y))
+            x -= self.spacing
+        painter.end()
+
+
 class ChatInput(MessageInput):
     """Keep Markdown as the editable document, including the list markers."""
 
     def __init__(self):
         super().__init__()
+        self.waveform = DictationWaveform(self)
         self._suggestion = None
         self._pending_follow_up = None
         # Drop the preview before Qt lays out an edit. Tab then replaces it in
@@ -262,6 +335,9 @@ class ChatInput(MessageInput):
             edit.endEditBlock()
 
     def paintEvent(self, event):  # noqa: N802
+        if self.waveform.samples is not None:
+            self.waveform.paint()
+            return
         super().paintEvent(event)
         if self.isReadOnly():
             return

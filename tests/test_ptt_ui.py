@@ -123,7 +123,7 @@ def release(window, *, key=Qt.Key.Key_Space, modifiers=Qt.KeyboardModifier.NoMod
     (True, "Create a file."),
     (True, "Jó estét, how are you? Minden rendben?"),
 ], ids=["animated", "reduced-motion", "mixed-language"])
-def test_gpt_transcribe_sends_one_complete_wav_after_release(windows, monkeypatch, reduced_motion, transcript):
+def test_gpt_transcribe_sends_one_complete_wav_on_send(windows, monkeypatch, reduced_motion, transcript):
     window = windows()
     window.motion_controller.use_policy(MotionPolicy(reduced_motion=reduced_motion))
     mic = Microphone()
@@ -140,38 +140,17 @@ def test_gpt_transcribe_sends_one_complete_wav_after_release(windows, monkeypatc
 
     window.inference.cloud = SimpleNamespace(transcribe_voice=transcribe)
 
-    def ensure_ready():
-        assert window._voice_hint.text() == "Connecting" and window._voice_hint.isVisible()
-        return True
-
-    monkeypatch.setattr(window, "_ensure_cloud_ready", ensure_ready)
     page = window.voice_settings_page
     page.model.setCurrentIndex(page.model.findData(GPT_TRANSCRIBE))
     assert window.service.voice_settings.current.model == GPT_TRANSCRIBE
-    open_voice(window)
-    hint = window._voice_hint
-    assert hint.isVisible() and hint.text() == "Ready - Hold Space to talk"
-    press(window)
-    mic.audio.emit(bytes(320))
-    assert hint.isVisible() and window._voice_hint_opacity.opacity() == 1
-    mic.audio.emit(b"first ")
-    if not reduced_motion:
-        fade = window._voice_hint_fade
-        assert fade.state() is QAbstractAnimation.State.Running
-        fade.setCurrentTime(fade.duration() // 2)
-        assert hint.isVisible() and 0 < window._voice_hint_opacity.opacity() < 1
-    wait_for(hint.isHidden)
-    assert not uploads and not window.service.inference.requests
-    QTest.keyClick(window.input, Qt.Key.Key_Escape)
-    wait_for(lambda: window._ptt.state is State.IDLE)
-    assert hint.isVisible() and hint.text() == "Ready - Hold Space to talk"
-    assert window._voice_hint_opacity.opacity() == 1
-    assert not uploads
-
-    press(window)
+    window.microphone_placeholder.click()
+    assert mic.active and not window._voice_view_active and not window.voice_orb.isVisible()
+    assert window.input.waveform.timer.interval() == (150 if reduced_motion else 50)
     mic.audio.emit(b"start ")
     mic.tail = b"tail"
-    release(window)
+    assert not uploads and not window.service.inference.requests
+    window.send.click()
+    assert not mic.active and not window.input.waveform.timer.isActive()
     wait_for(lambda: window.thread is None and bool(window.service.inference.requests))
     assert uploads == [b"start tail"]
     assert len(window.service.inference.requests) == 1
@@ -664,12 +643,10 @@ def test_profile_lock_cancels_and_drains_cloud_transcription(windows, monkeypatc
         return "Discard this result"
 
     window.inference.cloud = SimpleNamespace(transcribe_voice=transcribe)
-    monkeypatch.setattr(window, "_ensure_cloud_ready", lambda: True)
     window.service.select_voice_settings(model=GPT_TRANSCRIBE)
-    open_voice(window)
-    press(window)
+    window.microphone_placeholder.click()
     mic.audio.emit(b"synthetic audio ")
-    release(window)
+    window.send.click()
     assert started.wait(2)
 
     session.lock()

@@ -114,6 +114,14 @@ class PushToTalk(QObject):
         self._update(State.LOADING)
         self._run(self.recognizer.initialize)
 
+    def start_dictation(self, preferences, transcribe):
+        # Completed-audio capture needs no offline model loading or partials.
+        self.disable()
+        self.preferences = preferences
+        self.recognizer = GptTranscribeRecognizer(transcribe)
+        self._ready = True
+        self.press()
+
     def disable(self):
         self.cancel()
         self.timer.stop()
@@ -149,7 +157,7 @@ class PushToTalk(QObject):
             self.microphone.start(self.preferences.input_device)
         except Exception:
             self._capture_error("The selected microphone could not start. Check the device and Windows microphone permissions.")
-        if self.state is State.RECORDING:
+        if self.state is State.RECORDING and not isinstance(self.recognizer, GptTranscribeRecognizer):
             self.timer.start()
 
     def release(self):
