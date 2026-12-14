@@ -4,12 +4,13 @@ import json
 from threading import Event
 
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton
 
 from app.conversation.store import ConversationStore
 from app.ui.fonts import load_font
+from app.ui.motion_runtime import MotionPolicy
 from app.ui.profile_application import ProfileApplication
 from app.vault.engine import Vault
 from app.vault.profiles import ProfileManager
@@ -25,6 +26,92 @@ def owner(tmp_path):
     manager = ProfileManager(root)
     manager.create(tmp_path / "profile", password=PASSWORD)
     return manager
+
+
+@pytest.mark.parametrize("theme,speed", [
+    ("original", 1.), ("ocean", .5), ("conformist", 2.), ("cyber2077", 4.), ("an-idea", 1.5),
+])
+def test_shutter_geometry_and_muted_line(qt, tmp_path, theme, speed):
+    manager = owner(tmp_path)
+    manager.lock()
+    controller = ProfileApplication(qt, manager.application_root, build_synthetic, manager=manager)
+    try:
+        controller.start()
+        window = controller.window
+        window.theme_controller.select(theme, persist=False)
+        window.motion_controller.use_policy(MotionPolicy(speed=speed))
+        qt.processEvents()
+        panel = window.login_panel
+        before = panel.geometry()
+        panel.prepare_unlock(9)
+        shutter = panel.shutter
+        shutter.start()
+        assert shutter.duration() == round(352 / speed)
+        shutter.setCurrentTime(round(235 / speed))
+        panel.grab()
+        assert panel.geometry() == before and not panel.page.status.isVisible()
+        # At 235 ms the two edges have met in a four-pixel line.
+        image = shutter.layer.toImage()
+        x, y = image.width() // 2, image.height() // 2
+        middle = image.pixelColor(x, y)
+        assert middle.alpha() > 200
+        assert not image.pixelColor(x, y + round(3 * image.devicePixelRatio())).alpha()
+        assert max(abs(a - b) for a, b in zip(middle.getRgb()[:3], shutter.tint.getRgb()[:3])) <= 26
+        shutter.setCurrentTime(round(300 / speed))
+        panel.grab()
+        assert not shutter.layer.toImage().pixelColor(x // 2, y).alpha()
+    finally:
+        close_controller(qt, controller)
+
+
+@pytest.mark.parametrize("completion", ["normal", "reduce", "close"])
+def test_fast_unlock_waits_for_shutter(qt, tmp_path, monkeypatch, completion):
+    manager = owner(tmp_path)
+    manager.lock()
+    events = []
+
+    class Cover:
+        def __init__(self, previous, *, animate_handoff):
+            assert not animate_handoff
+
+        def present(self, *, paint):
+            events.append(("splash", paint))
+
+        def dismiss(self, reveal):
+            events.append(("reveal", reveal.isVisible()))
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr("app.ui.profile_application.ProfileLoadingWindow", Cover)
+    controller = ProfileApplication(qt, manager.application_root, build_synthetic, manager=manager)
+    try:
+        controller.start()
+        old = controller.window
+        panel = old.login_panel
+        panel.page.password.setText(PASSWORD.decode())
+        panel.page._unlock()
+        assert not panel.page.password.text() and not panel.page.status.isVisible()
+        assert not panel.isEnabled()
+        # Deliver both worker signals together without advancing Qt's animation clock.
+        assert controller._unlock_worker.wait(8000)
+        qt.sendPostedEvents(controller, QEvent.Type.MetaCall)
+        assert manager.active and controller.window is old and not events
+        assert panel.shutter.state() == panel.shutter.State.Running
+        if completion == "reduce":
+            old.motion_controller.use_policy(MotionPolicy(reduced_motion=True))
+            assert not controller._transitioning
+        elif completion == "close":
+            assert not old.close()
+        wait_for_unlock(controller)
+        if completion == "close":
+            assert not events and not manager.active
+            wait_for_profile(lambda: not old.isVisible())
+            return
+        assert events == [("splash", True), ("reveal", True)]
+        assert controller.window is not old and not hasattr(controller.window, "login_panel")
+    finally:
+        close_controller(qt, controller)
 
 
 @pytest.mark.parametrize("attempt", ["password", "recovery", "wrong", "damaged"])

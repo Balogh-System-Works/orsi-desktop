@@ -6,8 +6,9 @@ from PySide6.QtGui import QFont, QPainter
 from PySide6.QtWidgets import QVBoxLayout
 
 from app.ui.backdrop_blur import BackdropBlurEffect
-from app.vault.types import ProfileNotFound, RecoveryRequired
+from app.ui.login_shutter import LoginShutter
 from app.ui.theme_runtime import apply_theme_style, apply_theme_tree, controller_for, theme_color
+from app.vault.types import ProfileNotFound, RecoveryRequired
 
 LOGIN_TINT = "#090c15"
 _LOGIN_BACKDROP_BLUR_RADIUS = 112
@@ -49,6 +50,7 @@ class ProfileLoginPanel(QFrame):
         self.setObjectName("profileLoginPanel")
         self.setAccessibleName(ui_text('Profile login'))
         self.page = page
+        self.shutter = None
         if page.compact_login:
             self._center_login_controls(page)
             if page.manager.encrypted:
@@ -101,6 +103,7 @@ class ProfileLoginPanel(QFrame):
                          ui_text('Profile unavailable') if page.location_error is not None else
                          ui_text('Unlock your profile') if page.manager.encrypted else ui_text('Open your personal profile'))
         heading.setObjectName("loginHeading")
+        self.heading = heading
         heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
         heading.setWordWrap(True)
         header.addWidget(heading)
@@ -152,6 +155,11 @@ class ProfileLoginPanel(QFrame):
 
     def fit_to_parent(self):
         parent = self.parentWidget()
+        if self.shutter is None:
+            self._fit_content(parent)
+        self.move((parent.width() - self.width()) // 2, max(44, (parent.height() - self.height()) // 2))
+
+    def _fit_content(self, parent):
         self.scroll.widget().ensurePolished()
         # Recompute the page before its container: More/Less changes its hint.
         page_layout = QWidget.layout(self.page)
@@ -162,7 +170,6 @@ class ProfileLoginPanel(QFrame):
         minimum = 300 if self.page.compact_login else 280
         preferred_height = max(minimum, self.scroll.widget().sizeHint().height() + 56)
         self.resize(min(480, parent.width() - 32), min(preferred_height, parent.height() - 72))
-        self.move((parent.width() - self.width()) // 2, max(44, (parent.height() - self.height()) // 2))
 
     def focus_password(self):
         field = getattr(self.page, "password", None)
@@ -173,15 +180,28 @@ class ProfileLoginPanel(QFrame):
             self.page.create_profile.setFocus()
             self.scroll.ensureWidgetVisible(self.page.create_profile)
 
-    def paintEvent(self, event):  # noqa: N802
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    def prepare_unlock(self, dots):
+        self.setAccessibleDescription(ui_text('Opening personal profile'))
+        if self.page.compact_login and self.page.manager.encrypted:
+            self.shutter = LoginShutter(self, dots)
+            self.scroll.hide()
+        self.setEnabled(False)
+
+    def surface_color(self):
         controller = controller_for(self)
         if controller and "dialog_surface" in controller.current.palette:
             tint = theme_color(self, LOGIN_TINT, "dialog_surface")
         else:
             tint = theme_color(self, LOGIN_TINT, "settings_bottom")
             tint.setAlpha(min(tint.alpha(), 232))
-        painter.setBrush(tint)
+        return tint
+
+    def paintEvent(self, event):  # noqa: N802
+        painter = QPainter(self)
+        if self.shutter is not None:
+            self.shutter.paint(painter, QRectF(self.rect()))
+            return
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(self.surface_color())
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(QRectF(self.rect()), 16, 16)

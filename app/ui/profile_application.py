@@ -58,6 +58,7 @@ class ProfileApplication(QObject):
         self._shutting_down = False
         self._unlock_worker = None
         self._unlock_cover = None
+        self._unlock_waiting = False
         self._close_after_unlock = False
         self.shutdown_failed = False
         self.last_activity = monotonic()
@@ -164,16 +165,13 @@ class ProfileApplication(QObject):
         if window is self.window and not getattr(window, "_closing", False):
             self.transition(action, renew=renew, success=success)
 
-    def _unlock_from(self, window, action):
+    def _unlock_from(self, window, action, dots=0):
         if (window is not self.window or self._transitioning or self._shutting_down
                 or window._closing or not getattr(window, "_profile_locked", False)):
             return
         self._transitioning = True
         self.idle_timer.stop()
-        window.login_panel.setEnabled(False)
-        page = window.personal_profile_page
-        page.status.setText(ui_text('Opening personal profile'))
-        page.status.show()
+        window.login_panel.prepare_unlock(dots)
         worker = self._unlock_worker = ProfileUnlockWorker(action, self)
         worker.authenticated.connect(self._show_unlock_progress)
         worker.finished.connect(self._unlock_finished)
@@ -183,14 +181,38 @@ class ProfileApplication(QObject):
     def _show_unlock_progress(self):
         if self._unlock_worker is None or self._close_after_unlock or self._shutting_down:
             return
-        self._unlock_cover = ProfileLoadingWindow(self.window, animate_handoff=False)
-        self._unlock_cover.present(paint=False)
+        shutter = self.window.login_panel.shutter
+        if shutter is not None and not self.window.motion_controller.reduced_motion:
+            shutter.finished.connect(self._present_unlock_cover)
+            shutter.start()
+        else:
+            self._present_unlock_cover()
+
+    @Slot()
+    def _present_unlock_cover(self):
+        if self._unlock_worker is None or self._shutting_down:
+            return
+        if not self._close_after_unlock:
+            self._unlock_cover = ProfileLoadingWindow(self.window, animate_handoff=False)
+            # A fast worker can finish during the exit. In that case paint the
+            # splash before synchronous application composition blocks Qt.
+            self._unlock_cover.present(paint=self._unlock_waiting)
+        if self._unlock_waiting and self._unlock_worker is not None:
+            self._finish_unlock()
 
     @Slot()
     def _unlock_finished(self):
-        worker, self._unlock_worker = self._unlock_worker, None
-        if worker is None:
+        if self._unlock_worker is None:
             return
+        shutter = self.window.login_panel.shutter
+        if not self._close_after_unlock and shutter is not None and shutter.state() == shutter.State.Running:
+            self._unlock_waiting = True
+            return
+        self._finish_unlock()
+
+    def _finish_unlock(self):
+        self._unlock_waiting = False
+        worker, self._unlock_worker = self._unlock_worker, None
         worker.deleteLater()
         cover, self._unlock_cover = self._unlock_cover, None
         try:
@@ -326,7 +348,7 @@ class ProfileApplication(QObject):
         page.transition_requested.connect(lambda action, window=self.window: self._transition_from(window, action))
         page.rotation_requested.connect(lambda action, window=self.window: self._transition_from(
             window, action, success=ui_text('Vault keys rotated. Sign in with your new password.')))
-        page.unlock_requested.connect(lambda action, window=self.window: self._unlock_from(window, action))
+        page.unlock_requested.connect(lambda action, dots, window=self.window: self._unlock_from(window, action, dots))
         page.reload_requested.connect(lambda action, window=self.window: self._transition_from(window, action, renew=True))
         if locked:
             self.window.login_panel = ProfileLoginPanel(page, self.window)
