@@ -41,7 +41,7 @@ def gaussian_backdrop(source: QPixmap, radius: float) -> QPixmap:
 
 
 class BackdropBlurEffect(QGraphicsBlurEffect):
-    """Keep a widget backdrop live while Settings or profile login is open."""
+    """Keep a widget backdrop live while Settings is open."""
 
     def __init__(self, source, radius, *, smooth=False, smooth_radii=None):
         super().__init__(source)

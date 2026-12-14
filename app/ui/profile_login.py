@@ -5,13 +5,12 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QFont, QPainter
 from PySide6.QtWidgets import QVBoxLayout
 
-from app.ui.backdrop_blur import BackdropBlurEffect
 from app.ui.login_shutter import LoginShutter
+from app.ui.profile_loading import ProfileBackdrop
 from app.ui.theme_runtime import apply_theme_style, apply_theme_tree, controller_for, theme_color
 from app.vault.types import ProfileNotFound, RecoveryRequired
 
 LOGIN_TINT = "#090c15"
-_LOGIN_BACKDROP_BLUR_RADIUS = 112
 
 _LOGIN_PAGE_STYLE = """
 QWidget#personalProfilePage QLabel#loginProfileSummary {
@@ -62,9 +61,11 @@ class ProfileLoginPanel(QFrame):
         self.setFont(font)
         page._theme_focus_border_role = "border"
         apply_theme_style(page, page._theme_style_source + _LOGIN_PAGE_STYLE)
-        # Keep the header's buttons and device information outside the blur.
-        self.backdrop_blur = BackdropBlurEffect(parent._content, _LOGIN_BACKDROP_BLUR_RADIUS, smooth=True)
-        parent._content.setGraphicsEffect(self.backdrop_blur)
+        # Replace the chat workspace in the locked window, keeping header controls above it.
+        parent._content.parentWidget().hide()
+        self.backdrop = ProfileBackdrop(parent._root)
+        parent._root.layout().addWidget(self.backdrop, 1)
+        self.backdrop.lower()
         apply_theme_style(self, """
             QFrame#profileLoginPanel { background: transparent; border: none; }
             QFrame#profileLoginPanel QWidget { font-family: Saira; color: #e4e5eb; font-size: 16px; }

@@ -31,7 +31,26 @@ def _policy_snapshot(previous, policy=None):
     return MotionPolicy(source.reduced_motion, source.speed)
 
 
-class ProfileLoadingWindow(QWidget):
+class ProfileBackdrop(QWidget):
+    """The bundled artwork already contains the splash's soft focus."""
+
+    def __init__(self, parent=None, flags=Qt.WindowType.Widget):
+        super().__init__(parent, flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self._picture = QPixmap(str(Path(__file__).with_name("assets") / "orsi_start.png"))
+
+    def paintEvent(self, event):  # noqa: N802
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#080d15"))
+        if not self._picture.isNull():
+            scale = max(self.width() / self._picture.width(), self.height() / self._picture.height())
+            width, height = self._picture.width() * scale, self._picture.height() * scale
+            target = QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawPixmap(target, self._picture, QRectF(self._picture.rect()))
+
+
+class ProfileLoadingWindow(ProfileBackdrop):
     def __init__(self, previous=None, *, geometry=None, policy=None, animate_handoff=True):
         super().__init__(None, Qt.WindowType.SplashScreen | Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.WindowStaysOnTopHint)
@@ -45,9 +64,7 @@ class ProfileLoadingWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setGeometry(previous.geometry() if previous is not None else geometry)
-        assets = Path(__file__).with_name("assets")
-        self._picture = QPixmap(str(assets / "orsi_start.png"))
-        self._logo = QPixmap(str(assets / "bsw_o.png"))
+        self._logo = QPixmap(str(Path(__file__).with_name("assets") / "bsw_o.png"))
         self._breath = 0.0
         self.pulse = QVariantAnimation(self)
         self.pulse.setStartValue(0.0)
@@ -113,15 +130,9 @@ class ProfileLoadingWindow(QWidget):
         self.setWindowOpacity(opacity)
 
     def paintEvent(self, event):  # noqa: N802
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#080d15"))
-        if not self._picture.isNull():
-            scale = max(self.width() / self._picture.width(), self.height() / self._picture.height())
-            width, height = self._picture.width() * scale, self._picture.height() * scale
-            target = QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height)
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.drawPixmap(target, self._picture, QRectF(self._picture.rect()))
+        super().paintEvent(event)
         if not self._logo.isNull():
+            painter = QPainter(self)
             side = min(64.0, self.width() * .24, self.height() * .36)
             scale = side / max(self._logo.width(), self._logo.height()) * (.94 + .06 * self._breath)
             width, height = self._logo.width() * scale, self._logo.height() * scale

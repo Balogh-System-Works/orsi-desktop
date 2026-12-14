@@ -5,6 +5,7 @@ from threading import Event
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtGui import QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton
 
@@ -12,6 +13,7 @@ from app.conversation.store import ConversationStore
 from app.ui.fonts import load_font
 from app.ui.motion_runtime import MotionPolicy
 from app.ui.profile_application import ProfileApplication
+from app.ui.profile_loading import ProfileLoadingWindow
 from app.vault.engine import Vault
 from app.vault.profiles import ProfileManager
 from app.vault.types import State
@@ -31,7 +33,7 @@ def owner(tmp_path):
 @pytest.mark.parametrize("theme,speed", [
     ("original", 1.), ("ocean", .5), ("conformist", 2.), ("cyber2077", 4.), ("an-idea", 1.5),
 ])
-def test_shutter_geometry_and_muted_line(qt, tmp_path, monkeypatch, theme, speed):
+def test_shutter_closes_in_panel_color_over_splash_background(qt, tmp_path, monkeypatch, theme, speed):
     manager = owner(tmp_path)
     manager.lock()
     controller = ProfileApplication(qt, manager.application_root, build_synthetic, manager=manager)
@@ -56,20 +58,26 @@ def test_shutter_geometry_and_muted_line(qt, tmp_path, monkeypatch, theme, speed
         shutter = panel.shutter
         shutter.start()
         assert window.grab(before).toImage() == original
-        assert shutter.duration() == round(352 / speed)
-        shutter.setCurrentTime(round(235 / speed))
-        panel.grab()
-        assert panel.geometry() == before and not panel.page.status.isVisible()
-        # At 235 ms the two edges have met in a four-pixel line.
-        image = shutter.layer.toImage()
-        x, y = image.width() // 2, image.height() // 2
-        middle = image.pixelColor(x, y)
-        assert middle.alpha() > 200
-        assert not image.pixelColor(x, y + round(3 * image.devicePixelRatio())).alpha()
-        assert max(abs(a - b) for a, b in zip(middle.getRgb()[:3], shutter.tint.getRgb()[:3])) <= 26
-        shutter.setCurrentTime(round(300 / speed))
-        panel.grab()
-        assert not shutter.layer.toImage().pixelColor(x // 2, y).alpha()
+        assert shutter.duration() == round(528 / speed)
+        for ms in (230, 360, 420):
+            shutter.setCurrentTime(round(ms / speed))
+            panel.grab()
+            assert panel.geometry() == before and not panel.page.status.isVisible()
+            image = shutter.layer.toImage()
+            x, y = image.width() // 2, image.height() // 2
+            middle = image.pixelColor(x, y)
+            assert 0 < middle.alpha() <= shutter.tint.alpha()
+            assert max(abs(a - b) for a, b in zip(middle.getRgb()[:3], shutter.tint.getRgb()[:3])) <= 1
+        assert not image.pixelColor(x // 2, y).alpha()
+        shutter.setCurrentTime(shutter.duration())
+        # Compare the exposed login background to the actual splash without its logo or the login header.
+        splash = ProfileLoadingWindow(window)
+        try:
+            splash._logo = QPixmap()
+            background = window.rect().adjusted(0, 64, 0, 0)
+            assert window.grab(background).toImage() == splash.grab(background).toImage()
+        finally:
+            splash.close()
     finally:
         close_controller(qt, controller)
 

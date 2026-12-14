@@ -1,4 +1,4 @@
-"""Panel-local painting for the 352 ms profile unlock shutter."""
+"""Panel-local painting for the profile unlock shutter."""
 
 from math import pi, sin
 
@@ -17,11 +17,9 @@ def _bezier(x1, x2):
 _EDGE = _bezier(.66, .28)
 _SIDES = _bezier(.72, .25)
 _GATHER = _bezier(.49, .33)
-_FIELD = _bezier(.58, .27)
 _SINE = QEasingCurve(QEasingCurve.Type.InOutSine)
 _PRESS = QEasingCurve(QEasingCurve.Type.OutQuad)
-_INK = QEasingCurve(QEasingCurve.Type.OutCubic)
-_DURATION = 352
+_DURATION = 528
 
 
 def _render_form(panel, masks):
@@ -74,20 +72,9 @@ class LoginShutter(MotionVariantAnimation):
         for rect in (self.heading, self.more, self.action, self.field):
             self.extras -= QRegion(rect.toRect())
         self.tint = panel.surface_color()
-        image = self.form.toImage()
-
-        def fill(rect):
-            point = ((rect.topLeft() + QPointF(12, 6)) * scale).toPoint()
-            return image.pixelColor(point) if self.viewport.contains(point / scale) else self.tint
-
-        self.accent = fill(self.action)
-        self.field_color = fill(self.field)
-        background = image.pixelColor(round(24 * scale), image.height() // 2)
-        contrast = max(abs(a - b) for a, b in zip(self.accent.getRgb()[:3], background.getRgb()[:3]))
-        self.accent_opacity = min(.14, 12 / max(1, contrast))
 
     def paint(self, painter, bounds):
-        # The motion runtime scales the clock once. All tracks use preview milliseconds.
+        # The motion runtime scales the clock once for all tracks.
         elapsed = self.currentValue()
         if not elapsed:
             painter.drawPixmap(0, 0, self.form)
@@ -96,11 +83,12 @@ class LoginShutter(MotionVariantAnimation):
         def track(start, end, curve=_SINE):
             return curve.valueForProgress(max(0., min(1., (elapsed - start) / (end - start))))
 
-        edge = track(0, 228, _EDGE)
-        sides = track(168, _DURATION, _SIDES)
+        edge = track(0, 360, _EDGE)
+        sides = track(210, _DURATION, _SIDES)
         center = bounds.center()
         width = (bounds.width() - 12 * edge) * (1 - sides)
-        height = bounds.height() * (1 - edge) + 4 * edge
+        # Overlap both axes so the panel never holds on a horizontal line.
+        height = bounds.height() * (1 - edge) + 12 * edge * (1 - track(300, _DURATION))
         if width < .7:
             return
         shutter = QRectF(0, 0, width, height)
@@ -114,8 +102,9 @@ class LoginShutter(MotionVariantAnimation):
             g.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             g.setClipPath(clip)
             g.fillRect(bounds, self.tint)
-            self._paint_controls(g, track, center)
-        painter.setOpacity(1 - track(280, _DURATION))
+            if elapsed < 210:
+                self._paint_controls(g, track, center)
+        painter.setOpacity(1 - track(240, _DURATION))
         painter.drawPixmap(0, 0, self.layer)
 
     def _paint_controls(self, g, track, center):
@@ -127,11 +116,11 @@ class LoginShutter(MotionVariantAnimation):
                 g.drawPixmap(QPointF(0, dy), self.form)
                 g.restore()
 
-        gather = track(0, 182, _GATHER)
-        text = 1 - track(8, 111)
-        action = 1 - track(12, 99)
+        gather = track(0, 273, _GATHER)
+        text = 1 - track(12, 167)
+        action = 1 - track(18, 149)
         field = self.field
-        dy = (center.y() - field.center().y()) * track(68, 154)
+        dy = (center.y() - field.center().y()) * track(102, 231)
         g.save()
         if text:
             g.save()
@@ -140,6 +129,8 @@ class LoginShutter(MotionVariantAnimation):
             g.drawPixmap(0, 0, self.form)
             g.restore()
         g.setClipRect(self.viewport, Qt.ClipOperation.IntersectClip)
+        # Dissolve the original field before the panel closes around it.
+        piece(field, 1 - track(0, 210), dy)
         outside = QPainterPath()
         outside.addRect(self.viewport)
         outside.addRect(QRectF(self.viewport.left(), field.top() + dy, self.viewport.width(), field.height()))
@@ -147,22 +138,8 @@ class LoginShutter(MotionVariantAnimation):
         piece(self.heading, text, 39 * gather)
         piece(self.more, text ** 1.5, -30 * gather)
         piece(self.action, action, -3 * gather)
-        g.setOpacity(.13 * sin(pi * track(0, 94, _PRESS)) * action)
+        g.setOpacity(.13 * sin(pi * track(0, 141, _PRESS)) * action)
         g.setPen(Qt.PenStyle.NoPen)
         g.setBrush(Qt.GlobalColor.black)
         g.drawRoundedRect(self.action.adjusted(1, 1, -1, -1).translated(0, -3 * gather), 7, 7)
         g.restore()
-
-        # The field widens to a 12 px inset, then meets the shutter at 4 px.
-        close = track(86, 231, _FIELD)
-        band = field.adjusted(-24 * close, 24 * close, 24 * close, -24 * close).translated(0, dy)
-        path = QPainterPath()
-        path.addRoundedRect(band, 8, 8)
-        g.save()
-        g.setClipPath(path, Qt.ClipOperation.IntersectClip)
-        g.setOpacity(1 - .76 * close)
-        g.fillRect(band, self.field_color)
-        piece(field, 1 - track(0, 70, _INK), dy)
-        g.restore()
-        g.setOpacity(self.accent_opacity * close ** 2)
-        g.fillRect(g.clipBoundingRect(), self.accent)

@@ -171,7 +171,7 @@ def test_locked_login_uses_public_bundle_and_retains_layout_across_restart(qt, t
         assert page.password.palette().color(QPalette.ColorRole.PlaceholderText).name() == "#c7c5bc"
         assert page.unlock_button.palette().color(QPalette.ColorRole.ButtonText).name() == "#30332f"
         assert login.grab().toImage().pixelColor(20, 20).name() == "#30332f"
-        assert window._content.graphicsEffect() is login.backdrop_blur
+        assert login.backdrop.isVisible() and not window._content.isVisible()
         window.activateWindow()
         fills = {}
         for focused in (page.password, page.unlock_button):
