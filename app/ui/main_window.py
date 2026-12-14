@@ -1022,6 +1022,8 @@ class MainWindow(QMainWindow):
         self.input.setReadOnly(True)
         self.input.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.input.waveform.start()
+        # Keep Enter on the composer's normal Send path after the mic click.
+        self.input.setFocus()
         set_theme_icon(self.microphone_placeholder, "stop")
         self.microphone_placeholder.setAccessibleName("Stop dictation")
         self.microphone_placeholder.setToolTip("Stop dictation")

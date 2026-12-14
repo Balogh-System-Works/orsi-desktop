@@ -4,7 +4,7 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog
 
@@ -96,6 +96,41 @@ def test_stop_preserves_composer_and_appends_editable_text(dictation, draft):
     assert not window.service.inference.requests
     editor.undo()
     assert editor.toPlainText() == draft
+
+
+@pytest.mark.parametrize("stop_first", [False, True], ids=["recording", "editable"])
+@pytest.mark.parametrize("key", [Qt.Key.Key_Return, Qt.Key.Key_Enter], ids=["return", "keypad"])
+def test_enter_sends_dictation_without_clicking_the_editor(dictation, key, stop_first):
+    window, mic, api = dictation
+    button = window.microphone_placeholder
+    window.input.setPlainText("Notes:")
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    mic.audio.emit(PCM)
+    expected = "Notes: " + api.result
+    if stop_first:
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        wait_for(lambda: window.input.toPlainText() == expected)
+        assert not window.service.inference.requests
+    else:
+        api.release.clear()
+    # Route through the focused control, as a real keyboard does.
+    assert QApplication.focusWidget() is window.input
+    QTest.keyClick(window.windowHandle(), key, Qt.KeyboardModifier.ShiftModifier)
+    if stop_first:
+        assert window.input.toPlainText() == expected + "\n"
+        QTest.keyClicks(window.input, "Edited")
+        expected += "\nEdited"
+    else:
+        assert mic.active and not api.uploads
+    QTest.keyClick(window.windowHandle(), key)
+    if not stop_first:
+        wait_for(api.started.is_set)
+        QTest.keyClick(window.windowHandle(), key)
+        assert not window.service.inference.requests and not mic.active
+        api.release.set()
+    wait_for(lambda: window.thread is None and bool(window.service.inference.requests))
+    assert len(api.uploads) == len(window.service.inference.requests) == 1
+    assert window.service.store.messages()[0]["content"] == expected
 
 
 def test_stop_hover_matches_attachment_button(dictation):
