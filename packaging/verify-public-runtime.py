@@ -16,34 +16,38 @@ MARKER = ".orsi-ready.json"
 
 
 def digest(path):
-    with path.open("rb") as stream:
+    with open(path, "rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
 
 
 def runtime_files(runtime):
     """Inspect regular files without following junctions or symbolic links."""
-    for folder, directories, filenames in os.walk(runtime, onerror=raise_walk_error):
-        parent = Path(folder)
-        for name in (*directories, *filenames):
-            entry = parent / name
-            info = entry.lstat()
-            if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise ValueError(f"Unexpected runtime link {entry.relative_to(runtime)}")
-            relative = entry.relative_to(runtime)
-            if not stat.S_ISREG(info.st_mode):
-                continue
-            if (len(relative.parts) == 3 and relative.parts[0] == "playwright-browsers"
-                    and name == "DEPENDENCIES_VALIDATED" and not info.st_size):
-                continue  # Playwright refreshes its per-host validation marker on launch.
-            if (len(relative.parts) == 4 and
-                    relative.match("playwright-browsers/chromium_headless_shell-*/chrome-headless-shell-win64/debug.log")):
-                continue  # Windows Chromium can log beside the executable.
-            if name not in {INVENTORY, MARKER} and entry.suffix != ".pyc":
-                yield relative.as_posix(), entry, info
-
-
-def raise_walk_error(error):
-    raise error
+    pending = [(runtime, "")]
+    while pending:
+        folder, prefix = pending.pop()
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                # Windows already returns attributes, size and timestamps in
+                # the directory listing. Avoid reopening every path for lstat.
+                info = entry.stat(follow_symlinks=False)
+                name = entry.name
+                relative = prefix + name
+                if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise ValueError(f"Unexpected runtime link {relative}")
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append((entry.path, relative + "/"))
+                    continue
+                if not stat.S_ISREG(info.st_mode) or name in (INVENTORY, MARKER):
+                    continue
+                if name.endswith(".pyc") and Path(name).suffix == ".pyc":
+                    continue
+                if (name == "DEPENDENCIES_VALIDATED" and not info.st_size
+                        and prefix.startswith("playwright-browsers/") and prefix.count("/") == 2):
+                    continue  # Playwright refreshes its per-host validation marker on launch.
+                if (name.lower() == "debug.log" and prefix.count("/") == 3 and Path(relative).match(
+                        "playwright-browsers/chromium_headless_shell-*/chrome-headless-shell-win64/debug.log")):
+                    continue  # Windows Chromium can log beside the executable.
+                yield relative, entry.path, info
 
 
 def check(runtime):

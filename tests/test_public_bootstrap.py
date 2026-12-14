@@ -1,10 +1,12 @@
 """Focused Windows checks for the source launcher and runtime integrity rules."""
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -38,6 +40,48 @@ def test_relocated_runtime_tolerates_timestamp_only_changes(inventory):
     relocated = runtime.with_name("Relocated 測 runtime")
     runtime.rename(relocated)
     verifier.check(relocated)
+
+
+def test_nested_inventory_reuses_directory_metadata_and_checks_changes(inventory, monkeypatch):
+    verifier, runtime, file = inventory
+    package = runtime / "Lib/site-packages/測"
+    package.mkdir(parents=True)
+    module = package / "tools.py"
+    module.write_bytes(b"pass")
+    (package / "tools.pyc").touch()
+    monkeypatch.setattr(sys, "argv", [str(VERIFIER), "seal", str(runtime)])
+    verifier.main()
+    manifest = json.loads((runtime / verifier.INVENTORY).read_text(encoding="utf-8"))
+    assert set(manifest) == {file.name, "Lib/site-packages/測/tools.py"}
+    assert manifest["Lib/site-packages/測/tools.py"] == [
+        module.stat().st_size, module.stat().st_mtime_ns, verifier.digest(module)]
+
+    def unexpected_lstat(path):
+        pytest.fail(f"Reopened {path} for metadata already in the directory listing")
+
+    monkeypatch.setattr(Path, "lstat", unexpected_lstat)
+    verifier.check(runtime)
+    module.write_bytes(b"fail")
+    changed = manifest["Lib/site-packages/測/tools.py"][1] + 4_000_000_000
+    os.utime(module, ns=(changed, changed))
+    with pytest.raises(ValueError, match="Changed runtime file Lib/site-packages/測/tools.py"):
+        verifier.check(runtime)
+
+
+def test_unreadable_directory_fails_verification(inventory, monkeypatch):
+    verifier, runtime, _ = inventory
+    folder = runtime / "unreadable"
+    folder.mkdir()
+    scan = os.scandir
+
+    def deny_folder(path):
+        if Path(path) == folder:
+            raise PermissionError("cannot read runtime directory")
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", deny_folder)
+    with pytest.raises(PermissionError, match="cannot read runtime directory"):
+        verifier.check(runtime)
 
 
 def test_browser_can_write_its_host_cache_and_debug_log_without_failing_the_runtime_seal(inventory):

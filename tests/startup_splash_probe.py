@@ -7,6 +7,9 @@ from time import sleep
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE_ROOT))
 sys.path.append(str(SOURCE_ROOT / "runtime/python/Lib/site-packages"))
+# The isolated pythonw child needs the parent's test dependencies for fixtures.
+if __name__ == "__main__" and len(sys.argv) > 4:
+    sys.path.append(sys.argv.pop(4))
 
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QLineEdit, QPushButton

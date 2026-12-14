@@ -23,7 +23,8 @@ def test_real_desktop_launch_and_login_show_native_splash(tmp_path, selection, a
     root = tmp_path / "application"
     environment = dict(os.environ, QT_QPA_PLATFORM="windows")
     process = subprocess.Popen([str(Path(sys.executable).with_name("pythonw.exe")),
-        str(Path(__file__).with_name("startup_splash_probe.py")), str(root), selection, action],
+        str(Path(__file__).with_name("startup_splash_probe.py")), str(root), selection, action,
+        str(Path(pytest.__file__).resolve().parents[1])],
         cwd=Path(__file__).resolve().parents[1], env=environment,
         creationflags=subprocess.CREATE_NO_WINDOW)
     try:
