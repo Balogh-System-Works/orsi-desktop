@@ -133,6 +133,36 @@ def test_enter_sends_dictation_without_clicking_the_editor(dictation, key, stop_
     assert window.service.store.messages()[0]["content"] == expected
 
 
+def test_dictation_and_reply_stop_render_identically(dictation):
+    window, mic, _ = dictation
+    button = window.microphone_placeholder
+    original_size = button.iconSize()
+
+    def appearances(control):
+        QTest.mouseMove(window.input.viewport())
+        normal = control.grab().toImage()
+        QTest.mouseMove(control, control.rect().center())
+        hover = control.grab().toImage()
+        control.setDown(True)
+        pressed = control.grab().toImage()
+        control.setDown(False)
+        return normal, hover, pressed
+
+    window._set_busy(True)
+    reply = appearances(window.stop)
+    window._set_busy(False)
+    button.click()
+    assert button.size() == window.stop.size()
+    assert button.iconSize() == window.stop.iconSize()
+    assert appearances(button) == reply
+    assert button.accessibleName() == "Stop dictation"
+    mic.audio.emit(PCM)
+    button.click()
+    wait_for(lambda: not window.input.isReadOnly())
+    assert button.iconSize() == original_size
+    assert button._theme_icon_action == "microphone"
+
+
 def test_stop_hover_matches_attachment_button(dictation):
     window, _, _ = dictation
     stop = window.microphone_placeholder

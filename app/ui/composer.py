@@ -124,12 +124,23 @@ def composer_microphone(parent):
     button = QPushButton(parent)
     button.setObjectName("composerMicrophone")
     button.setFixedSize(COMPOSER_CONTROL_SIZE, COMPOSER_CONTROL_SIZE)
-    set_theme_icon(button, "microphone")
-    button.setIconSize(QSize(22, 22))
-    button.setAccessibleName(ui_text('Microphone (coming soon)'))
-    button.setToolTip(ui_text('Microphone (coming soon)'))
+    configure_microphone(button)
     button.setEnabled(False)
     return button
+
+
+def configure_microphone(button):
+    set_theme_icon(button, "microphone")
+    button.setIconSize(QSize(22, 22))
+    button.setAccessibleName("Enter voice mode")
+    button.setToolTip("Enter voice mode")
+
+
+def configure_stop(button, label):
+    set_theme_icon(button, "stop")
+    button.setIconSize(QSize(14, 14))
+    button.setAccessibleName(label)
+    button.setToolTip(label)
 
 
 class MessageInput(QTextEdit):

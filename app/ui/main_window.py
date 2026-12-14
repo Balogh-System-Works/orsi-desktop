@@ -71,6 +71,7 @@ from app.ui.motion_runtime import (MotionController, MotionParallelAnimationGrou
 from app.ui.composer import (
     ComposerDirectory, ComposerFrame, ChatInput, INPUT_HEIGHT, COMPOSER_STYLE, COMPOSER_CONTROL_SIZE, composer_tools, configure_input, configure_send,
     VoiceExitButton, VoiceModelButton, VoiceModelPanel, composer_microphone, composer_selector,
+    configure_microphone, configure_stop,
     COMPOSER_WIDTH as _COMPOSER_WIDTH, MESSAGE_COMPOSER_HEIGHT as _COMPOSER_HEIGHT,
 )
 from app.conversation.attachment_processing import SUPPORTED_FILE_FILTER
@@ -701,10 +702,7 @@ class MainWindow(QMainWindow):
         self.stop = QPushButton(self.action_slot)
         self.stop.setObjectName("stopButton")
         self.stop.setFixedSize(COMPOSER_CONTROL_SIZE, COMPOSER_CONTROL_SIZE)
-        set_theme_icon(self.stop, "stop")
-        self.stop.setIconSize(QSize(14, 14))
-        self.stop.setToolTip(ui_text('Stop'))
-        self.stop.setAccessibleName(ui_text('Stop'))
+        configure_stop(self.stop, ui_text('Stop'))
         self.stop.setEnabled(False)
         self.stop.hide()
         self.voice_exit = VoiceExitButton(self.action_slot)
@@ -776,8 +774,6 @@ class MainWindow(QMainWindow):
         toolbar.setSpacing(6)
         self.microphone_placeholder = composer_microphone(composer_row)
         self.microphone_placeholder.setEnabled(self._voice_available())
-        self.microphone_placeholder.setToolTip("Enter voice mode")
-        self.microphone_placeholder.setAccessibleName("Enter voice mode")
         self.microphone_placeholder.clicked.connect(self._toggle_voice)
         self._ptt = PushToTalk(self, self._submit_transcript)
         self._ptt.changed.connect(self._update_voice_transcript)
@@ -1024,9 +1020,7 @@ class MainWindow(QMainWindow):
         self.input.waveform.start()
         # Keep Enter on the composer's normal Send path after the mic click.
         self.input.setFocus()
-        set_theme_icon(self.microphone_placeholder, "stop")
-        self.microphone_placeholder.setAccessibleName("Stop dictation")
-        self.microphone_placeholder.setToolTip("Stop dictation")
+        configure_stop(self.microphone_placeholder, "Stop dictation")
         self._ptt.start_dictation(prefs, transcribe_recording)
 
     def _finish_dictation(self, *, send):
@@ -1047,9 +1041,7 @@ class MainWindow(QMainWindow):
         self._ptt.disable()
         self.input.waveform.clear()
         self.input.setReadOnly(False)
-        set_theme_icon(self.microphone_placeholder, "microphone")
-        self.microphone_placeholder.setAccessibleName("Enter voice mode")
-        self.microphone_placeholder.setToolTip("Enter voice mode")
+        configure_microphone(self.microphone_placeholder)
         self._fit_draft(self.input.document().size())
         if self.input.height() == INPUT_HEIGHT + _COMPOSER_HEIGHT:
             self.input.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
