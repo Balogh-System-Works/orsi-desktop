@@ -1,18 +1,33 @@
 """Keyboard and layout regressions using the actual chat editor and synthetic replies."""
+import pytest
+
 from tests.test_attachment_composer import wait_for, windows
 from tests.test_ui_motion import wheel
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import QInputMethodEvent, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from app.state.storage import JsonStore
 from app.ui.main_window import MainWindow
-from app.ui.composer import _follow_up
 from app.ui.motion_runtime import MotionPolicy
 
 
-CODE_REPLY = "Here is the code.\n```py\npass\n```"
+CHECK = "Please verify the backup restore path."
+CHOICE = "You still need to choose between cloud storage and local backups."
+VERIFY = "How can I test the backup restore path?"
+COMPARE = "Help me choose between cloud storage and local backups."
+
+
+def predictions(window, monkeypatch, *values):
+    import json
+    prompts = iter(values)
+
+    def project(messages, *, cancellation):
+        cancellation.raise_if_cancelled()
+        return json.dumps({"suggestion": next(prompts)})
+
+    monkeypatch.setattr(window.service.inference, "project_follow_up", project, raising=False)
 
 
 def test_list_keys_wrap_undo_and_markdown_submission(windows):
@@ -151,166 +166,186 @@ def test_long_paste_scroll_clear_and_reading_position(windows):
     assert bar.value() == reading and window.composer.height() == 110
 
 
-def test_social_and_unproductive_exchanges_leave_the_placeholder_alone(windows, monkeypatch):
+def wrapped_prompt(editor, lines):
+    # Fit by measured glyph width, allowing for the block margins and word wrapping.
+    width = editor.viewport().width() - 2 * editor.document().documentMargin()
+    metrics = editor.fontMetrics()
+    return ("test " * int((lines - .5) * width / metrics.horizontalAdvance("test "))).strip()
+
+
+@pytest.mark.parametrize("lines", [1, 2, 3])
+def test_suggestion_matches_wrapped_draft_without_editing(windows, lines):
     window = windows()
-    original = window.input.placeholderText()
-    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CODE_REPLY)
-    window.input.setPlainText("hey")
-    window.submit()
-    wait_for(lambda: window.thread is None)
-    assert window.input.placeholderText() == original
-    assert _follow_up(CODE_REPLY, False, "Great, thanks!") is None
-    assert _follow_up("What code do you need help with?", False, "Help me") is None
-    assert _follow_up("I can help with code, recipes or travel plans.", False, "What can you do?") is None
-    assert _follow_up("You're welcome!", False, "Much appreciated") is None
-    assert _follow_up(CODE_REPLY, False, "Hey, write a function")
+    window.motion_controller.use_policy(MotionPolicy(reduced_motion=True))
+    editor = window.input
+    default = window.composer.height()
+    assert default == 110 and editor.height() == 41
+    prompt = wrapped_prompt(editor, lines)
+    editor.suggest_follow_up(prompt)
+    document = editor.document()
+    assert document.isEmpty() and not document.isUndoAvailable()
+    assert document.firstBlock().layout().lineCount() == lines
+    # The compact editor intentionally omits a pixel of bottom margin.
+    block = document.firstBlock().layout()
+    assert block.position().y() + block.boundingRect().height() <= editor.viewport().height()
+    height = window.composer.height()
+    assert (height == default if lines == 1 else default < height < 220)
+    assert window._draft_animation.state() == window._draft_animation.State.Stopped
+    sizes = []
+    document.documentLayout().documentSizeChanged.connect(sizes.append)
+    QTest.keyClick(editor, Qt.Key.Key_Tab)
+    assert editor.toPlainText() == prompt and window.composer.height() == height
+    assert not sizes  # No intermediate shrink or extra layout on acceptance.
+    editor.undo()
+    assert document.isEmpty() and window.composer.height() == default
 
 
-def test_explanation_offers_editable_topic_follow_up_after_worker_finishes(windows, monkeypatch):
+def test_suggestion_overflow_scroll_and_replacement(windows):
+    window = windows()
+    window.motion_controller.use_policy(MotionPolicy(reduced_motion=True))
+    editor = window.input
+    prompt = wrapped_prompt(editor, 14)
+    editor.suggest_follow_up(prompt)
+    bar = editor.verticalScrollBar()
+    wait_for(lambda: bar.isVisible() and bar.maximum() > 0)
+    assert window.composer.height() == 220 and bar.value() == 0
+    wheel(editor)
+    wait_for(lambda: bar.value() > 0)
+    bar.setValue(bar.maximum())
+    assert editor.document().size().height() - bar.value() <= editor.viewport().height()
+    assert editor.toPlainText() == ""
+    editor.suggest_follow_up("Short question?")
+    wait_for(lambda: not bar.isVisible())
+    assert bar.value() == 0 and window.composer.height() == 110
+    assert editor.placeholderText() == "Short question?"
+    editor.suggest_follow_up(prompt)
+    wait_for(lambda: bar.isVisible())
+    QTest.keyClick(editor, Qt.Key.Key_Tab)
+    assert editor.toPlainText() == prompt and window.composer.height() == 220
+    assert editor.viewport().rect().intersects(editor.cursorRect())
+
+
+def test_suggestion_animation_accept_retarget_and_submit(windows):
     window = windows()
     editor = window.input
-    original = editor.placeholderText()
-    monkeypatch.setattr(window.service.inference, "respond", lambda messages: (
-        "Compound interest means you earn interest on both your initial savings and previous interest. "
-        "Would you like an example?"))
-    editor.setPlainText("Can you explain compound interest?")
-    window.submit()
-    wait_for(lambda: window.thread is None)
-    QTest.qWait(100)
-    suggestion = editor.placeholderText()
-    assert suggestion != original and "compound interest" in suggestion
-    assert not editor.toPlainText()
+    animation = window._draft_animation
+    prompt = wrapped_prompt(editor, 3)
+    editor.suggest_follow_up(prompt)
+    assert animation.state() == animation.State.Running
+    animation.setCurrentTime(animation.duration() // 3)
+    mid = window.composer.height()
+    assert 110 < mid < 110 + animation.endValue()
+    elapsed = animation.currentTime()
     QTest.keyClick(editor, Qt.Key.Key_Tab)
-    assert editor.toPlainText() == suggestion and window.thread is None
-    monkeypatch.setattr(window.service.inference, "respond", lambda messages: (
-        "Suppose you deposit 100 at 5 percent. You have 105 after a year."))
+    assert animation.currentTime() == elapsed and window.composer.height() == mid
+    wait_for(lambda: animation.state() == animation.State.Stopped)
+    assert editor.toPlainText() == prompt and window.composer.height() > mid
     QTest.keyClick(editor, Qt.Key.Key_Return)
-    wait_for(lambda: window.thread is None)
-    assert "misunderstand" in editor.placeholderText() and "compound interest" in editor.placeholderText()
+    wait_for(lambda: window.thread is None and window._intro_transition is None)
+    assert window.service.store.messages()[0]["content"] == prompt and window.composer.height() == 110
+    editor.suggest_follow_up(prompt)
+    animation.setCurrentTime(animation.duration() // 3)
+    mid = window.composer.height()
+    QTest.keyClick(editor, Qt.Key.Key_Escape)
+    assert window.composer.height() == mid and animation.endValue() == 0
+    wait_for(lambda: window.composer.height() == 110)
 
 
-def test_follow_ups_use_prose_and_steps_without_picking_up_empty_offers():
-    assert "recommend" in _follow_up(
-        "SQLite runs in your app, whereas PostgreSQL runs as a separate server.",
-        False, "SQLite vs PostgreSQL?")
-    assert "step" in _follow_up(
-        "1. Open Settings.\n2. Select your profile.\n3. Enable backups.",
-        False, "How do I enable automatic backups?")
-    assert "photosynthesis" in _follow_up(
-        "Photosynthesis uses sunlight to turn water and carbon dioxide into sugars.",
-        False, "How does photosynthesis work?")
-    assert _follow_up("What kind of setup do you have in mind?", False, "Help with setup") is None
-    assert _follow_up("Paris is the capital of France.", False, "What is the capital of France?") is None
-    assert _follow_up("Of course! Would you like an example?", False, "Can you explain interest?") is None
+def test_suggestion_typing_paste_and_input_method(windows):
+    window = windows()
+    window.motion_controller.use_policy(MotionPolicy(reduced_motion=True))
+    editor = window.input
+    prompt = wrapped_prompt(editor, 3)
+    editor.suggest_follow_up(prompt)
+    QTest.keyClicks(editor, "New")
+    assert editor.toPlainText() == "New" and window.composer.height() == 110
+    editor.clear()
+    editor.suggest_follow_up(prompt)
+    QApplication.clipboard().setText("- first\n- second")
+    editor.paste()
+    assert editor.toPlainText() == "- first\n- second"
+    assert editor.document().firstBlock().blockFormat().leftMargin() > 0
+    assert 110 < window.composer.height() < 220
+    editor.clear()
+    editor.suggest_follow_up(prompt)
+    QApplication.sendEvent(editor, QInputMethodEvent("abc", []))
+    editor.suggest_follow_up(prompt)
+    assert editor.document().firstBlock().layout().preeditAreaText() == "abc"
+    assert window.composer.height() == 110 and editor.placeholderText() != prompt
 
 
-def test_follow_up_after_ordinary_prose_in_cloud_mode(windows, monkeypatch):
+def test_suggestion_reflows_with_window_width(windows):
+    window = windows()
+    window.motion_controller.use_policy(MotionPolicy(reduced_motion=True))
+    editor = window.input
+    wide = editor.viewport().width()
+    window.resize(760, 600)
+    wait_for(lambda: editor.viewport().width() < wide)
+    width = (wide + editor.viewport().width()) / 2 - 2 * editor.document().documentMargin()
+    prompt = "W" * int(width / editor.fontMetrics().horizontalAdvance("W"))
+    editor.suggest_follow_up(prompt)
+    assert window.composer.height() > 110
+    window.resize(1280, 800)
+    wait_for(lambda: editor.viewport().width() == wide)
+    assert window.composer.height() == 110
+    window.resize(760, 600)
+    wait_for(lambda: window.composer.height() > 110)
+    assert editor.placeholderText() == prompt and editor.document().isEmpty()
+
+
+def test_suggestion_new_chat_collapses_once(windows):
+    window = windows()
+    window._leave_intro_mode()
+    wait_for(lambda: window._intro_transition is None)
+    editor = window.input
+    editor.suggest_follow_up(wrapped_prompt(editor, 3))
+    wait_for(lambda: window._draft_animation.state() == window._draft_animation.State.Stopped)
+    before = window.composer.height()
+    assert before > 110
+    window.create_new_session()
+    assert window.composer.height() == before and not editor._suggestion
+    wait_for(lambda: window._intro_transition is None and window.composer.height() == 110)
+    assert editor.height() == 41 and editor.document().isEmpty()
+
+
+def test_suggestion_driven_turns_reassess_then_stop(windows, monkeypatch):
     window = windows(mode="cloud")
     editor = window.input
     original = editor.placeholderText()
-    reply = ("Air molecules scatter shorter wavelengths of sunlight more strongly than longer ones. "
-             "More blue light reaches your eyes from every direction.")
-    monkeypatch.setattr(window.service.inference, "respond", lambda messages: reply)
-    editor.setPlainText("Why is the sky blue?")
+    predictions(window, monkeypatch, COMPARE, VERIFY, None)
+    replies = iter((CHOICE, CHECK, "Local backups are configured and the restore test passed."))
+    calls = []
+
+    def respond(messages):
+        calls.append(messages)
+        return next(replies)
+
+    monkeypatch.setattr(window.service.inference, "respond", respond)
+    editor.setPlainText("Help me configure and verify a backup.")
     window.submit()
     wait_for(lambda: window.thread is None)
-    QApplication.processEvents()
-    prompt = editor.placeholderText()
-    assert prompt != original and "example" in prompt
-    assert not editor.toPlainText()
-    QTest.keyClick(editor, Qt.Key.Key_Tab)
-    assert editor.toPlainText() == prompt and window.thread is None
-    assert _follow_up(reply, False, prompt) is None
-
-
-def test_follow_up_for_diagnosis_prose_instructions_and_unlabelled_lists():
-    assert "cause" in _follow_up(
-        "I found the cause. The editor only suggests a follow-up when the reply matches one of a few patterns.",
-        False, "Check why suggestions are not working")
-    assert "check" in _follow_up(
-        "Open Settings, select your profile and turn on automatic backups. You can choose a destination folder there.",
-        False, "How can I enable backups?")
-    assert "first" in _follow_up(
-        "Keep the scope small.\n- One character\n- One short level\n- One goal",
-        False, "What should my first game include?")
-
-
-def test_follow_up_skips_social_turns_and_requests_for_clarification():
-    reply = ("Your operating system determines which settings menu you need to open and where "
-             "the backup controls appear.")
-    assert _follow_up(reply, False, "Hello!") is None
-    assert _follow_up(reply + " Which operating system are you using?", False, "How do I enable backups?") is None
-    assert _follow_up("I need a few details before I can suggest a solution.\n"
-                      "- Your operating system\n- The error message", False, "Fix the backup error") is None
-    assert _follow_up(reply + " Would you like an example?", False, "Tell me more about backups")
-
-
-def test_follow_up_for_short_answers_needs_a_clear_next_step():
-    assert "example" in _follow_up(
-        "Water expands when freezing because ice crystals form an open structure.",
-        False, "Why does ice float?")
-    assert "check" in _follow_up(
-        "Share the folder with your team using the Share button.",
-        False, "How do I share a folder?")
-    assert "watch out" in _follow_up(
-        "I recommend starting with a small prototype to validate your approach.",
-        False, "Where should I begin?")
-    assert _follow_up("The first public release took place on a Friday in April.", False, "When was it released?") is None
-
-
-def test_accepted_suggestion_progresses_from_comparison_to_recommendation(windows, monkeypatch):
-    window = windows()
-    editor = window.input
-    original = editor.placeholderText()
-    replies = iter((
-        "Two options:\n- A desktop app runs offline.\n- A web app works across devices.",
-        "I'd recommend a desktop app with Markdown files and a rebuildable SQLite index. "
-        "Before building storage, decide whether encryption is required. "
-        "An encrypted vault makes search and backups more complex.",
-        "Start by testing search, then restore a backup with the vault locked.",
-    ))
-    monkeypatch.setattr(window.service.inference, "respond", lambda messages: next(replies))
-    editor.setPlainText("Compare two approaches for my notes app.")
-    window.submit()
-    wait_for(lambda: window.thread is None)
-    first = editor.placeholderText()
-    assert "recommend" in first
-    QTest.keyClick(editor, Qt.Key.Key_Tab)
-    assert editor.toPlainText() == first
-    QTest.keyClick(editor, Qt.Key.Key_Return)
-    wait_for(lambda: window.thread is None)
-    second = editor.placeholderText()
-    assert window.service.store.messages()[-2]["content"] == first
-    assert second not in (original, first) and "encryption" in second.lower()
-    QTest.keyClick(editor, Qt.Key.Key_Tab)
-    QTest.keyClick(editor, Qt.Key.Key_Return)
-    wait_for(lambda: window.thread is None)
+    for expected in (COMPARE, VERIFY):
+        wait_for(lambda: editor.placeholderText() == expected)
+        QTest.keyClick(editor, Qt.Key.Key_Tab)
+        assert editor.toPlainText() == expected
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        wait_for(lambda: window.thread is None and editor._pending_follow_up is None)
+        assert window.service.store.messages()[-2]["content"] == expected
     assert editor.placeholderText() == original
-
-
-def test_recent_turns_advance_topic_and_prevent_repeat_prompts():
-    request = "Explain compound interest"
-    reply = "Compound interest means you earn interest on both your savings and prior interest."
-    example = _follow_up(reply, False, request)
-    history = ((request, reply),)
-    worked = "Suppose you deposit 100 at 5 percent. You have 105 after a year."
-    assert "misunderstand" in _follow_up(worked, False, example, history)
-    assert _follow_up(worked, False, example) is None
-    assert _follow_up(reply, False, request, history + ((example, worked),)) is None
-    assert _follow_up(CODE_REPLY, False, "What edge cases should I test?") is None
-    assert _follow_up(reply, False, "Thanks!", history) is None
+    assert len(calls) == 3 and all("orsi_followup" not in str(call) for call in calls)
 
 
 def test_follow_up_after_reply_is_placeholder_until_tab(windows, monkeypatch):
     window = windows()
     editor = window.input
     original = editor.placeholderText()
-    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CODE_REPLY)
-    QTest.keyClicks(editor, "Show me a function")
+    predictions(window, monkeypatch, VERIFY, COMPARE)
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CHECK)
+    QTest.keyClicks(editor, "Check the backup")
     QTest.keyClick(editor, Qt.Key.Key_Return)
     wait_for(lambda: window.thread is None and editor.placeholderText() != original)
     suggestion = editor.placeholderText()
-    assert "test" in suggestion and editor.toPlainText() == ""
+    assert "backup restore" in suggestion and editor.toPlainText() == ""
     QTest.keyClick(editor, Qt.Key.Key_Return)
     assert window.thread is None
     QTest.keyClick(editor, Qt.Key.Key_Tab)
@@ -321,9 +356,9 @@ def test_follow_up_after_reply_is_placeholder_until_tab(windows, monkeypatch):
     editor.redo()
     QTest.keyClicks(editor, " More")
     assert editor.toPlainText() == suggestion + " More"
-    monkeypatch.setattr(window.service.inference, "respond", lambda messages: "Two options:\n- A is fast\n- B is cheap")
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CHOICE)
     QTest.keyClick(editor, Qt.Key.Key_Return)
-    wait_for(lambda: window.thread is None and "recommend" in editor.placeholderText())
+    wait_for(lambda: window.thread is None and "choose" in editor.placeholderText())
     QTest.keyClick(editor, Qt.Key.Key_Escape)
     assert editor.placeholderText() == original and not editor.toPlainText()
     QTest.keyClick(editor, Qt.Key.Key_Tab)
@@ -332,7 +367,8 @@ def test_follow_up_after_reply_is_placeholder_until_tab(windows, monkeypatch):
 
 def test_follow_up_draft_switch_and_failure(windows, monkeypatch):
     window = windows()
-    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CODE_REPLY)
+    predictions(window, monkeypatch, VERIFY, COMPARE)
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CHECK)
     editor = window.input
     original = editor.placeholderText()
     editor.setPlainText("First request")
@@ -347,34 +383,92 @@ def test_follow_up_draft_switch_and_failure(windows, monkeypatch):
     second = window.service.store.session_id
     QTest.keyClicks(editor, "my draft")
     assert editor.placeholderText() == original
-    editor.suggest_follow_up(CODE_REPLY, False)
+    editor.suggest_follow_up("Check the draft")
     QApplication.processEvents()
     assert editor.placeholderText() == original and editor.toPlainText() == "my draft"
     window._open_conversation(session)
     wait_for(lambda: window.thread is None and window._view_session_id == session)
-    editor.suggest_follow_up(CODE_REPLY, False)
+    editor.suggest_follow_up(wrapped_prompt(editor, 3))
+    wait_for(lambda: window.composer.height() > 110)
     window._open_conversation(second)
     wait_for(lambda: window.thread is None and window._view_session_id == second)
+    wait_for(lambda: window.composer.height() == 110)
     assert editor.toPlainText() == "my draft" and editor.placeholderText() == original
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise ValueError("synthetic suggestion failure")
 
-    monkeypatch.setattr("app.ui.composer._follow_up", fail)
+    monkeypatch.setattr(window.service.inference, "project_follow_up", fail)
     window.submit()
-    wait_for(lambda: window.thread is None)
+    wait_for(lambda: window.thread is None and editor._pending_follow_up is None)
     assert editor.placeholderText() == original and editor.isEnabled()
-    assert window.service.store.messages()[-1]["content"] == CODE_REPLY
+    assert window.service.store.messages()[-1]["content"] == CHECK
 
 
-def test_general_follow_up_toggle_persists_without_changing_other_preferences(windows, tmp_path, monkeypatch):
+def test_stale_worker_and_identical_reply_from_wrong_origin_are_ignored(windows, monkeypatch):
+    from app.ui.worker import ConversationWorker
+
     window = windows()
-    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CODE_REPLY)
+    original = window.input.placeholderText()
+    predictions(window, monkeypatch, VERIFY, COMPARE)
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CHECK)
+    run = window.service.run
+    stale = ConversationWorker(window.service, "Older message")
+    stale.finished.connect(window._worker_succeeded)
+    origins = iter((("other-session", "turn-1"), (window.service.store.session_id, "turn-1")))
+
+    def wrong_origin(*args, **kwargs):
+        reply = run(*args, **kwargs)
+        hint = kwargs["follow_up"]
+        assert hint.origin
+        hint.origin = next(origins)
+        return reply
+
+    monkeypatch.setattr(window.service, "run", wrong_origin)
+    for request in ("First task", "Second task"):
+        window.input.setPlainText(request)
+        window.submit()
+        stale.finished.emit(CHECK)
+        assert not window._progress.closed
+        wait_for(lambda: window.thread is None)
+        assert window.input.placeholderText() == original
+    assert len(window.service.store.messages()) == 4
+
+
+def test_edit_then_clear_during_prediction_keeps_the_composer_empty(windows, monkeypatch):
+    from threading import Event
+
+    window = windows(mode="cloud")
+    editor = window.input
+    original = editor.placeholderText()
+    started, cancelled = Event(), Event()
+
+    def delayed(messages, *, cancellation):
+        started.set()
+        if cancellation.wait(5):
+            cancelled.set()
+        return '{"suggestion":"How do I test the previous restore?"}'
+
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CHECK)
+    monkeypatch.setattr(window.service.inference, "project_follow_up", delayed, raising=False)
+    finished = []
+    window._follow_up_ready.connect(lambda *args: finished.append(True))
+    editor.setPlainText("Review the backup")
+    window.submit()
+    wait_for(started.is_set)
+    editor.setPlainText("New draft")
+    editor.clear()
+    wait_for(lambda: finished and cancelled.is_set())
+    assert editor.placeholderText() == original and editor.toPlainText() == ""
+
+
+def test_general_follow_up_toggle_persists_without_changing_other_preferences(windows, tmp_path):
+    window = windows()
     store = JsonStore(tmp_path / "ui.json")
     store.save({"unrelated": "keep"})
     window._preferences_store = store
     original = window.input.placeholderText()
-    window.input.suggest_follow_up(CODE_REPLY, False)
+    window.input.suggest_follow_up("Check the draft")
     wait_for(lambda: window.input.placeholderText() != original)
     window.settings_button.click()
     window.settings_panel.show_section("General")
@@ -388,6 +482,7 @@ def test_general_follow_up_toggle_persists_without_changing_other_preferences(wi
     window.submit()
     wait_for(lambda: window.thread is None)
     assert window.input.placeholderText() == original
+    assert window.input._pending_follow_up is None
     restored = MainWindow(None, "TEST", preferences_store=store)
     try:
         assert not restored.follow_up_toggle.isChecked()

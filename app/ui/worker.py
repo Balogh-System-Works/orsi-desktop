@@ -165,6 +165,7 @@ class ConversationWorker(QObject):
         self._start_lock = Lock()
         self._started = False
         self._narrative_enabled = narrative_enabled
+        self.follow_up = None
 
     def _report_progress(self, phase):
         self.progress.emit(ProgressEvent(self.task_id, self.run_id, phase))
@@ -209,6 +210,8 @@ class ConversationWorker(QObject):
                 if self.working_directory_changed and self.service.selected_directory != self.working_directory:
                     self.service.select_directory(self.working_directory, keep_pending_chat=True)
             kwargs = {}
+            if self.follow_up is not None and getattr(self.service, "supports_follow_ups", False) is True:
+                kwargs["follow_up"] = self.follow_up
             if self.voice_cancellation is not None:
                 kwargs["cancellation_source"] = self.voice_cancellation
             if self.voice_context:

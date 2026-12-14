@@ -204,14 +204,14 @@ class AgentStoppedError(RuntimeError):
         self.completion_history = result.completion_history
 
 
-def auxiliary_response(inference, messages, completion_observer=None):
+def auxiliary_response(inference, messages, completion_observer=None, *, respond=None):
     """Preserve helper usage through the same completion-metadata boundary.
 
     Selection/presentation retains its original request and validation behavior.
     Only immutable metadata is observed, including on failed model responses.
     """
     try:
-        response = inference.respond(messages)
+        response = (respond or inference.respond)(messages)
     except BaseException as error:
         if completion_observer is not None:
             history = getattr(error, "completion_history", ()) or (

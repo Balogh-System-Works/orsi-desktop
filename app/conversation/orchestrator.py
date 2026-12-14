@@ -35,6 +35,7 @@ from app.conversation.prompt import (
     CORE_INSTRUCTIONS,
     compact_agent_system_prompt,
 )
+from app.conversation.follow_up import FollowUp
 from app.conversation.result_grounding import grounded_text_read_answer
 from app.conversation.personality import with_personality
 from app.settings.personality import PersonalitySettings
@@ -510,6 +511,7 @@ class ConversationService:
     def supports_text_streaming(self):
         return getattr(self.inference, "supports_text_streaming", False) is True
 
+    supports_follow_ups = True
     supports_skill_reporting = True
     supports_admission_reporting = True
     supports_progress_reporting = True
@@ -546,7 +548,7 @@ class ConversationService:
     def run(self, user_message: str, activity=None, *, skill_name: str | None = None, text_observer=None,
             skill_observer=None, attachments=(), admission_observer=None, progress_observer=None,
             narrative_observer=None, context_observer=None, cancellation_source: CancellationSource | None = None,
-            voice_context=(), live_delegated: bool = False) -> str:
+            voice_context=(), live_delegated: bool = False, follow_up: FollowUp | None = None) -> str:
         """Run one turn; an optional explicit skill applies only to this message."""
         if str(user_message).strip() == "/status":
             document = self.status_dashboard()
@@ -559,7 +561,7 @@ class ConversationService:
                     skill_observer=skill_observer, attachments=attachments, admission_observer=admission_observer,
                     progress_observer=progress_observer, narrative_observer=narrative_observer,
                     context_observer=context_observer, cancellation_source=cancellation_source,
-                    voice_context=voice_context, live_delegated=live_delegated)
+                    voice_context=voice_context, live_delegated=live_delegated, follow_up=follow_up)
         finally:
             end_turn(diagnostic_token)
 
@@ -606,7 +608,7 @@ class ConversationService:
     def _run_turn(self, user_message: str, activity=None, *, skill_name: str | None = None, text_observer=None,
                   skill_observer=None, attachments=(), admission_observer=None, progress_observer=None,
                   narrative_observer=None, context_observer=None, _resume_turn_id=None, cancellation_source=None,
-                  voice_context=(), live_delegated=False) -> str:
+                  voice_context=(), live_delegated=False, follow_up=None) -> str:
         text = str(user_message).strip()
         submitted_references = attachment_references(attachments)
         text, scoped = source_selection(text, submitted_references)
@@ -770,6 +772,8 @@ class ConversationService:
                     skill_scope="message" if skill_name is not None else "session" if self._active_skill_name is not None else "none")
                 references = decision.references
                 image_turn = decision.route == "image_generation"
+                if image_turn or self._irui_requested or live_delegated or recall_message is not None:
+                    follow_up = None
                 if image_turn and not self.image_generation_enabled:
                     raise InferenceUnavailable("Image generation is disabled. Enable it in Settings > General.")
                 report_activity(activity, "Preparing your request…")
@@ -954,6 +958,15 @@ class ConversationService:
             auxiliary.clear()
             if turn_error is not None and not isinstance(turn_error, TaskCancelled):
                 raise turn_error
+            if (follow_up is not None and self._question_projection_allowed and turn_error is None
+                    and self._turn_result.status == AgentRunStatus.COMPLETED and not source.token.is_cancelled
+                    and self._turn_result.completion.finish_reason != "refusal" and published == answer
+                    and not getattr(published, "question_batch", None) and not is_social_turn(text)):
+                try:
+                    follow_up.prepare(self.inference, self.store, turn_id, text, str(published),
+                                      self._turn_result.settled_calls, scoped=scoped)
+                except Exception:
+                    log.warning("Skipped optional follow-up after publication.")
             return published
         finally:
             self._auxiliary_completions = None

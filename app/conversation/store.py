@@ -443,11 +443,35 @@ class ConversationStore:
             proposed.auxiliary_completions.extend(auxiliary_completions)
             self._commit(proposed)
 
-    def record_auxiliary_completions(self, completions):
+    def is_current_reply(self, session_id, turn_id):
+        with self._lock:
+            chat = self._conversation
+            if (chat is None or chat.conversation_id != session_id
+                    or len(chat.messages) <= (chat.workspace_context_start or 0)):
+                return False
+            last = chat.messages[-1]
+            return last.turn_id == turn_id and last.role == "assistant" and not last.stopped
+
+    def follow_up_history(self):
+        """Only visible text from the first and most recent prior workspace exchanges."""
+        with self._lock:
+            chat = self._conversation
+            start = chat.workspace_context_start or 0
+            end = len(chat.messages) - 2
+            recent = chat.messages[max(start, end - 6):end]
+            if start < end - 6:
+                recent.insert(0, chat.messages[start])
+            return tuple((item.role, item.content) for item in recent
+                         if not item.stopped and not item.question_batch
+                         and not (item.completion and item.completion.incomplete))
+
+    def record_auxiliary_completions(self, completions, *, session_id=None):
         """Account for helper failures even when no answer/turn was admitted."""
         if not completions:
             return
         with self._lock:
+            if self._conversation is None or session_id is not None and self.session_id != session_id:
+                return
             proposed = self._conversation.model_copy(deep=True)
             proposed.auxiliary_completions.extend(completions)
             self._commit(proposed)
@@ -786,6 +810,10 @@ class ConversationStore:
                             elif not replay.call_ids and replay.text.strip() and scope_valid:
                                 if response == turn.provider_responses[-1] and turn.assistant_index is not None:
                                     saved = self._conversation.messages[turn.assistant_index]
+                                    # Older builds appended private suggestion metadata. Never
+                                    # replay it alongside the cleaned, committed answer.
+                                    if "```orsi_followup" in replay.text and saved.content.strip() != replay.text.strip():
+                                        continue
                                     from app.conversation.interactive import present_interactive
                                     projected_ui = present_interactive(replay.text, requested=True, diagnostics=False)
                                     if (str(projected_ui) != replay.text and saved.content.strip() == projected_ui.strip()):

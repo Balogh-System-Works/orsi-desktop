@@ -195,6 +195,11 @@ class HybridInferenceEngine(InferenceEngine):
             return self._mode
 
     @property
+    def follow_up_backend(self):
+        """Check the active session and pin auxiliary work to one engine without fallback."""
+        return self._engine_for(self.mode)
+
+    @property
     def supports_openai_replay(self) -> bool:
         with self._lock:
             return getattr(self._engine_for(self._mode), "supports_openai_replay", False) is True

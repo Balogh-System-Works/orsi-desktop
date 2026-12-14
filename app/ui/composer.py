@@ -1,14 +1,13 @@
 """Shared chat composer paint, controls and typography."""
-from app.ui.localization import ui_extra, ui_text, QFrame, QLabel, QPushButton, QTextEdit, QWidget
+from app.ui.localization import ui_text, QFrame, QLabel, QPushButton, QTextEdit, QWidget
 
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (QColor, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath,
-                           QPalette, QPen, QPolygonF, QTextCursor)
+                           QPalette, QPen, QPolygonF, QTextCursor, QTextLayout)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QSizePolicy, QStyle, QStyledItemDelegate
-from app.conversation.questions import is_social_turn
 from app.ui.inputs import ScrollSafeComboBox
 from app.ui.motion import OpeningFade
 from app.ui.motion_runtime import MotionVariantAnimation
@@ -164,132 +163,6 @@ class MessageInput(QTextEdit):
 
 
 _BULLET = re.compile(r"[ \t]*- ")
-_EXPLANATION = re.compile(
-    r"\b(?:explain(?: how)?|what (?:is|are)|how (?:does|do)|tell me about|overview of|"
-    r"teach me about|help me understand)\s+"
-    r"(?P<topic>[\w-]+(?: +[\w-]+){0,5}?)(?: work(?:s)?| to me| in simple terms)?[.?! ]*$",
-    re.I,
-)
-_CLARIFICATION = re.compile(
-    r"^(?:I (?:still )?need (?:a few |some |more |a little |one )?(?:details?|information|context|clarification)|"
-    r"(?:please |could you |can you )?(?:clarify|tell me)|"
-    r"(?:please |could you |can you )(?:share|provide|specify))\b",
-    re.I,
-)
-
-
-def _follow_up(reply, has_images, request="", recent=()):
-    prompt = _next_prompt(reply, has_images, request, recent)
-    if prompt:
-        # Tab accepts editable text. Ignore punctuation and small additions
-        # when checking whether this prompt was already submitted.
-        key = " ".join(re.findall(r"\w+", prompt.casefold()))
-        requests = [request] + [ask for ask, _ in recent]
-        if any(key in " ".join(re.findall(r"\w+", ask.casefold())) for ask in requests):
-            return None
-    return prompt
-
-
-def _next_prompt(reply, has_images, request, recent):
-    """Offer a next step only when the completed turn provides evidence for it."""
-    if is_social_turn(request) or re.fullmatch(
-            r"(?:(?:ok(?:ay)?|yes|no|sure|cool|great|nice|perfect|awesome|got it|sounds good|"
-            r"thanks|thank you|much appreciated|bye|goodbye|good night|you too|all good)\W*)+",
-            request.strip(), re.I):
-        return None
-    if has_images:
-        return ui_extra("How could we refine the composition?")
-    # A closing offer can follow a complete answer. Evaluate the answer on
-    # its own, without treating a standalone clarification as an answer.
-    reply = reply.strip().rstrip("*_")
-    if reply.endswith(("?", "？")):
-        boundary = max(reply.rfind(mark) for mark in (". ", "! ", "\n"))
-        question = reply[boundary + 1:].lstrip(" \t*_")
-        if not re.match(r"(?:would you like|do you want|want|shall I|should I)\b", question, re.I):
-            return None
-        reply = reply[:boundary + 1].strip()
-    if not reply or is_social_turn(reply) or _CLARIFICATION.match(reply):
-        return None
-    word_count = len(reply.split())
-    context = request + "\n" + reply
-    previous_request, previous_reply = recent[-1] if recent else ("", "")
-    choosing = re.search(r"\b(recommend|which (?:one|option)|pick one|choose)\b", request, re.I)
-    recommendation = re.search(r"\b(i(?:'d|’d| would)? (?:recommend|choose|pick|use|go with)|best choice)\b", reply, re.I)
-    if recommendation and word_count >= 10:
-        # A recommendation settles the comparison. Look for an outstanding
-        # design decision first, then for a way to try the selected approach.
-        if re.search(r"\b(decide|settle|open question|depends on|whether)\b", reply, re.I):
-            if re.search(r"\b(encryption|encrypted)\b", reply, re.I):
-                return ui_extra("How should I decide whether to include encryption in the first version?")
-            return ui_extra("What criteria should I use to make that decision?")
-        if choosing and re.search(r"\b(compare|options|alternatives|versus|vs)\b",
-                                  previous_request + "\n" + previous_reply, re.I):
-            if not re.search(r"(?m)^\s*1[.)] |\b(first step|start by)\b", reply, re.I):
-                return ui_extra("How can I try the recommended option on a small scale?")
-
-    if previous_request and re.search(r"\b(example|illustrate)\b", request, re.I):
-        earlier = _EXPLANATION.search(previous_request.strip())
-        if (earlier and earlier["topic"].casefold() in request.casefold()
-                and word_count >= 10 and re.search(r"\d|\b(suppose|imagine|example)\b", reply, re.I)):
-            return ui_extra("What do people often misunderstand about {topic}?", topic=earlier["topic"])
-    fence = re.search(r"(?m)^[ \t]*```([^\n]*)\n[ \t]*([^\n]+)", reply)
-    if fence and (fence[1].strip().lower() in {
-            "py", "python", "js", "javascript", "ts", "typescript", "java", "rust", "cpp", "go", "sql"}
-            or re.search(r"\b(function|implementation|code|script)\b", request, re.I)):
-        return ui_extra("What edge cases should I test?")
-    items = re.findall(r"(?m)^[ \t]*(?:[-*]|\d+[.)])[ \t]+\S", reply)
-    if word_count < 6 and len(items) < 2:
-        return None
-    if re.search(r"\b(fixed|resolved|patched)\b", reply, re.I) and re.search(
-            r"\b(error|exception|failure|crash|bug)\b", context, re.I):
-        return ui_extra("How can I verify the fix?")
-    contrast = re.search(r"\b(while|whereas|unlike|but|instead|compared to)\b", reply, re.I)
-    if not (choosing or recommendation) and (len(items) >= 2 or contrast or reply.count(". ") >= 1) and re.search(
-            r"\b(compare|comparison|difference between|versus|vs|options|trade-offs|alternatives)\b", context, re.I):
-        return ui_extra("Which option would you recommend and why?")
-    if len(items) >= 2 and re.search(r"\bingredients\b", reply, re.I):
-        return ui_extra("What substitutions would work well?")
-    if (len(re.findall(r"\bday \d+\b", reply, re.I)) >= 2 and "budget" not in context.lower()
-            and re.search(r"\b(itinerary|trip|travel|sightseeing)\b", context, re.I)):
-        return ui_extra("What should I budget for this trip?")
-    if len(re.findall(r"\b\d+(?:\.\d+)?", reply)) >= 2 and re.search(r"\b(estimated|average|total)\b", reply, re.I):
-        return ui_extra("How did you arrive at those numbers?")
-    if len(items) >= 2:
-        if re.search(r"\b(ideas|suggestions|recommendations|strategies)\b", context, re.I):
-            return ui_extra("Which of these should I try first and why?")
-        if re.search(r"\b(steps?|how (?:do|can|to)|instructions|setup|install|configure)\b", context, re.I):
-            return ui_extra("How can I check that each step worked?")
-        if re.search(r"\b(plan|roadmap|schedule)\b", context, re.I):
-            return ui_extra("Which part of the plan should I start with?")
-    if (re.search(r"\b(error|crash|bug|fails?|failed|failing|broken|not working|doesn['’]t work)\b", request, re.I)
-            and re.search(r"\b(cause|caused|because|likely|try|check|change|replace)\b", reply, re.I)):
-        return ui_extra("How can I confirm the cause before changing anything?")
-
-    # Only reuse a short subject from the user's own question, corroborated
-    # by the answer. Never paste assistant-provided instructions into a draft.
-    explanation = _EXPLANATION.search(request.strip())
-    has_example = re.search(r"\b(example|for instance)\b", reply, re.I)
-    if explanation and word_count >= 10:
-        topic = explanation["topic"]
-        if (3 <= len(topic) <= 40 and topic.casefold() in reply.casefold()
-                and topic.casefold() not in {"this", "that", "you", "the", "yourself"}):
-            if has_example:
-                return ui_extra("What do people often misunderstand about {topic}?", topic=topic)
-            return ui_extra("Show me a practical example of {topic}.", topic=topic)
-
-    # Keep specific prompts above. Ordinary lists and substantial prose can
-    # still support a follow-up without quoting any of the reply into a draft.
-    if len(items) >= 2:
-        return ui_extra("Can you expand on the first point?")
-    if word_count < 10:
-        return None
-    if re.search(r"\bhow (?:do I|can I|to)\b", request, re.I):
-        return ui_extra("How can I check that this worked?")
-    if recommendation or has_example:
-        return ui_extra("What should I watch out for?")
-    if word_count >= 16 or re.search(r"\b(why|explain)\b", request, re.I):
-        return ui_extra("Can you give me a concrete example?")
-    return None
 
 
 class ChatInput(MessageInput):
@@ -297,37 +170,71 @@ class ChatInput(MessageInput):
 
     def __init__(self):
         super().__init__()
-        self.document().contentsChange.connect(self._indent_bullets)
-        self._suggestion_timer = QTimer(self)
-        self._suggestion_timer.setSingleShot(True)
-        self._suggestion_timer.timeout.connect(self._show_suggestion)
-        self._pending_reply = None
         self._suggestion = None
-        self.textChanged.connect(self.dismiss_suggestion)
+        self._pending_follow_up = None
+        # Drop the preview before Qt lays out an edit. Tab then replaces it in
+        # a single layout pass without briefly sizing an empty composer.
+        self.document().contentsChange.connect(self.dismiss_suggestion)
+        self.document().contentsChange.connect(self._indent_bullets)
 
-    def suggest_follow_up(self, reply, has_images, request="", recent=()):
+    def begin_follow_up(self, job):
         self.dismiss_suggestion()
-        if self.document().isEmpty() and not self.isReadOnly():
-            self._pending_reply = (reply[:2048], has_images, request[:512], recent)
-            self._suggestion_timer.start(0)
+        if not self.document().isEmpty() or self.isReadOnly():
+            return False
+        self._pending_follow_up = job
+        return True
 
-    def _show_suggestion(self):
-        pending, self._pending_reply = self._pending_reply, None
-        if pending and self.document().isEmpty() and not self.isReadOnly():
-            try:
-                self._suggestion = _follow_up(*pending)
-                if self._suggestion:
-                    self.setPlaceholderText(self._suggestion)
-            except Exception:
-                # Optional hints must never prevent editing or submitting.
-                self._suggestion = None
+    def finish_follow_up(self, job, prompt):
+        if self._pending_follow_up is job:
+            self._pending_follow_up = None
+            self.suggest_follow_up(prompt)
+
+    def suggest_follow_up(self, prompt):
+        if self._pending_follow_up is not None:
+            self._pending_follow_up.cancel()
+            self._pending_follow_up = None
+        document = self.document()
+        if not prompt or not document.isEmpty() or self.isReadOnly():
+            prompt = None
+        if prompt == self._suggestion:
+            return
+        if not self._suggestion and document.firstBlock().layout().preeditAreaText():
+            return  # Never take over an active input method composition.
+        self._suggestion = prompt
+        self.setPlaceholderText(prompt or ui_text("Ask O.R.S.I."))
+        self._layout_suggestion()
+        if prompt:
+            self.verticalScrollBar().setValue(0)
+
+    def _layout_suggestion(self):
+        # Qt lays out preedit text with the actual block font, viewport width
+        # and scrollbar, without adding anything to the draft or undo stack.
+        layout = self.document().firstBlock().layout()
+        prompt = self._suggestion
+        layout.setPreeditArea(0 if prompt else -1, prompt or "")
+        if prompt:
+            span = QTextLayout.FormatRange()
+            span.start = 0
+            span.length = len(prompt.encode("utf-16-le")) // 2  # Qt cursor units
+            span.format.setForeground(self.palette().brush(QPalette.ColorRole.PlaceholderText))
+            layout.setFormats([span])
+        else:
+            layout.clearFormats()
+        self.document().markContentsDirty(0, 1)
+
+    def changeEvent(self, event):  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and getattr(self, "_suggestion", None):
+            self._layout_suggestion()
+
+    def inputMethodEvent(self, event):  # noqa: N802
+        if event.preeditString() or event.commitString():
+            self.dismiss_suggestion()
+        super().inputMethodEvent(event)
 
     def dismiss_suggestion(self):
-        self._suggestion_timer.stop()
-        self._pending_reply = None
-        if self._suggestion is not None:
-            self._suggestion = None
-            self.setPlaceholderText(ui_text("Ask O.R.S.I."))
+        if self._suggestion or self._pending_follow_up:
+            self.suggest_follow_up(None)
 
     def _indent_bullets(self, position, removed, added):
         # Restrict work to the blocks touched by this edit, including pasted
@@ -391,13 +298,12 @@ class ChatInput(MessageInput):
         key, modifiers = event.key(), event.modifiers()
         modifiers &= ~Qt.KeyboardModifier.KeypadModifier
         plain = modifiers == Qt.KeyboardModifier.NoModifier
-        if plain and key == Qt.Key.Key_Escape and (self._suggestion or self._pending_reply):
+        if plain and key == Qt.Key.Key_Escape and (self._suggestion or self._pending_follow_up):
             self.dismiss_suggestion()
             return
         if plain and key == Qt.Key.Key_Tab and self._suggestion and self.document().isEmpty():
-            prompt = self.placeholderText()
-            self.dismiss_suggestion()
-            self.insertPlainText(prompt)
+            self.insertPlainText(self._suggestion)
+            self.ensureCursorVisible()
             return
 
         cursor = self.textCursor()

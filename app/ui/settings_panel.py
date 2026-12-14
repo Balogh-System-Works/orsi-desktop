@@ -314,7 +314,7 @@ class SettingsPanel(QFrame):
         window.follow_up_toggle = NotificationSwitch(self)
         window.follow_up_toggle.setAccessibleName(ui_extra("Follow up suggestions"))
         window.follow_up_toggle.setAccessibleDescription(ui_extra(
-            "Suggest a follow-up after replies. Press Tab to edit it or Escape to dismiss it."))
+            "Use one extra model request after eligible replies. Press Tab to edit the suggestion or Escape to dismiss it."))
         window.follow_up_toggle.use_description_as_tooltip()
         window.follow_up_toggle.setChecked(window._load_follow_up_suggestions())
         window.follow_up_toggle.toggled.connect(window._set_follow_up_suggestions)

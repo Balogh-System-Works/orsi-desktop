@@ -313,6 +313,7 @@ class ChatSurface(QWidget):
 
 
 class MainWindow(QMainWindow):
+    _follow_up_ready = Signal(object, object)
     approval_requested = Signal(object)
     gui_language_changed = Signal(str)
 
@@ -409,6 +410,7 @@ class MainWindow(QMainWindow):
         self._question_submission = False
         self._question_exit = False
         self._question_context_pending = False
+        self._follow_up_ready.connect(self._finish_follow_up, Qt.ConnectionType.QueuedConnection)
         self.approval_requested.connect(self._show_approval, Qt.ConnectionType.QueuedConnection)
         bind_approval = getattr(service, "set_approval_requester", None)
         if callable(bind_approval):
@@ -1899,7 +1901,9 @@ class MainWindow(QMainWindow):
 
     def _activate_intro_mode(self) -> None:
         self._close_voice_view()
-        self._animate_composer_height(_COMPOSER_HEIGHT, animated=False)
+        # A cleared draft or preview can still be shrinking as the composer
+        # moves to the center. Keep the row's current height during the move.
+        self._animate_composer_height(self._message_composer_height(), animated=False)
         if self._intro_transition is not None:
             self._intro_transition.stop()
             self._intro_transition.deleteLater()
@@ -2476,6 +2480,9 @@ class MainWindow(QMainWindow):
             self._attachment_notice(reason)
 
     def _start_conversation_worker(self, worker):
+        if self.follow_up_toggle.isChecked() and worker.voice_task_id is None and not self._voice_view_active:
+            from app.conversation.follow_up import FollowUp
+            worker.follow_up = FollowUp()
         self.thread = QThread()
         self.worker = worker
         self._progress = SemanticProgress(self.worker.task_id, self.worker.run_id)
@@ -2877,7 +2884,6 @@ class MainWindow(QMainWindow):
         duration_seconds = self.chat.response_duration()
         display = question_chat_text(text) if not error else CompletionText(text)
         message_key = None
-        recent = ()
         image_ready = False
         visible = getattr(getattr(self.service, "store", None), "visible_messages", None)
         if not error and callable(visible):
@@ -2888,15 +2894,6 @@ class MainWindow(QMainWindow):
                 saved = ()
             if saved and saved[-1].role == "assistant" and saved[-1].content == str(text):
                 message_key = (saved[-1].timestamp, saved[-1].turn_id)
-                # Reuse the matched transcript. Never retain a separate history
-                # in the editor or carry context across a workspace boundary.
-                if self.follow_up_toggle.isChecked() and len(saved) >= 4 and saved[-2].role == "user":
-                    prior = saved[-6:-2] if len(saved) >= 6 else saved[-4:-2]
-                    recent = tuple(
-                        (ask.content[:512], answer.content[:2048])
-                        for ask, answer in zip(prior[::2], prior[1::2])
-                        if ask.role == "user" and answer.role == "assistant" and not answer.stopped
-                    )
                 image_ready = bool(images and getattr(saved[-1], "generated_images", ()) == images)
                 # Replace the optimistic click time with the admitted send
                 # time so the live bubble and reopened history agree.
@@ -2937,10 +2934,43 @@ class MainWindow(QMainWindow):
                 and not getattr(getattr(text, "completion", None), "incomplete", False)
                 and getattr(text, "question_batch", None) is None and not self.attachment_tray.count
                 and self.follow_up_toggle.isChecked() and (display or images)):
-            request = getattr(self.worker, "message", "") or ""
-            self.input.suggest_follow_up(display, bool(images), request, () if request.startswith("/sources") else recent)
+            hint = getattr(self.worker, "follow_up", None)
+            if (hint and hint.origin and message_key and not saved[-1].stopped
+                    and not self._browsing_history
+                    and hint.origin == (self._attachment_conversation_id(), message_key[1])
+                    and self.input.begin_follow_up(hint)):
+                QTimer.singleShot(200, self, lambda: self._start_follow_up(hint))
             if self.isActiveWindow() and self.focusWidget() is None and not self.settings_panel.isVisible():
                 self.input.setFocus()
+
+    def _start_follow_up(self, job):
+        if self._closing or not job.current():
+            self.input.finish_follow_up(job, None)
+            return
+
+        def predict():
+            prompt = job.generate()
+            try:
+                self._follow_up_ready.emit(job, prompt)
+            except RuntimeError:
+                pass  # The window closed during the request.
+
+        Thread(target=predict, name="orsi-follow-up", daemon=True).start()
+
+    @Slot(object, object)
+    def _finish_follow_up(self, job, prompt):
+        if (self._closing or self._voice_view_active or self._browsing_history or self.attachment_tray.count
+                or not self.follow_up_toggle.isChecked() or not job.current()):
+            prompt = None
+        elif self.chat.semantic_progress_enabled:
+            status = {
+                "selected": ui_extra("Follow-up suggestion ready."),
+                "declined": ui_extra("The model chose no follow-up."),
+                "rejected": ui_extra("Follow-up skipped because the suggestion failed validation."),
+                "unavailable": ui_extra("Follow-up request unavailable."),
+            }
+            self.chat.technical_details.appendPlainText(status[job.outcome])
+        self.input.finish_follow_up(job, prompt)
 
     @Slot()
     def _thread_finished(self) -> None:
@@ -3518,6 +3548,7 @@ class MainWindow(QMainWindow):
             if not getattr(self, "_closing", False):
                 self._sync_inference_selector()
             return
+        self.input.dismiss_suggestion()
         select_mode = getattr(self.service, "select_inference_mode", None)
         previous = self.inference.mode
         store = getattr(self.service, "store", None)
@@ -3621,6 +3652,7 @@ class MainWindow(QMainWindow):
         if requested == catalog.current_id:
             return
         try:
+            self.input.dismiss_suggestion()
             self.service.select_cloud_model(requested)
         except (InferenceUnavailable, RuntimeError, ValueError, OSError):
             self.chat.add_message("Agent", ui_text('Could not switch cloud models. Your previous selection is still active.'), True)
@@ -3730,6 +3762,7 @@ class MainWindow(QMainWindow):
             self._sync_composer_models()
             return
         try:
+            self.input.dismiss_suggestion()
             self.service.select_cloud_reasoning(effort)
         except (InferenceUnavailable, RuntimeError, ValueError, OSError):
             self.chat.add_message("Agent", ui_text('Could not change reasoning. Your previous level is still active.'), True)
@@ -3880,6 +3913,7 @@ class MainWindow(QMainWindow):
         event.ignore()
         if self._close_started is not None:
             return
+        self.input.dismiss_suggestion()
         self._close_started = monotonic()
         self._closing = True
         self.setEnabled(False)
