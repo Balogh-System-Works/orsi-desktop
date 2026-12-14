@@ -61,6 +61,7 @@ class LiveVoiceController(QObject):
         self._last_spoken_progress = (float("-inf"), "")
         self._readback = None
         self._readback_check = None
+        self._auto_read_numbers = False
         self._converter = None
         self._user_until = self._assistant_until = 0.0
         self._speaking = False
@@ -86,6 +87,7 @@ class LiveVoiceController(QObject):
             self.stop(immediate=True)
         self._recipient = recipient
         self.tasks.begin_connection()
+        self._auto_read_numbers = prefs.live_numeric_readback
         self._device = prefs.input_device
         self._set_status("Connecting to OpenAI Live…")
         self.transport = wire = LiveConnection(self, voice=prefs.live_voice, personality=personality,
@@ -125,6 +127,7 @@ class LiveVoiceController(QObject):
     def stop(self, *, immediate=False):
         self._readback = None
         self._readback_check = None
+        self._auto_read_numbers = False
         self.timer.stop()
         self.microphone.stop()
         self.speaker.stop()
@@ -310,13 +313,11 @@ class LiveVoiceController(QObject):
     def narrate(self, task_id, note):
         if not self.connected or not self.tasks.allows_worker_progress(task_id):
             return
-        # A provisional figure could otherwise be the only value Live ever
-        # receives, even when the final answer establishes something different.
-        if has_figures(note):
-            self._pending_progress = None
-            return
         # Screen the full note before shortening could hide part of a credential or path.
-        summary = spoken_summary(self.transport.protect_commentary(note, omit_blocked=True))
+        screened = self.transport.protect_commentary(note, omit_blocked=True)
+        if screened != note and has_figures(note) and note.lstrip().startswith(("{", "[")):
+            return  # Structured path projection can round JSON numbers.
+        summary = spoken_summary(screened)
         if summary and summary != self._last_spoken_progress[1]:
             self._pending_progress = task_id, summary
 
@@ -355,9 +356,15 @@ class LiveVoiceController(QObject):
                                  image_ready=image_ready)
         if task is not None:
             self._approval_blocked = False
-            self._settled(task, image_ready=image_ready)
+            # Screen before excerpting could hide a credential. Queue only a
+            # reference and recheck restrictions when it is actually quiet.
+            automatic = (self._auto_read_numbers and not image_ready and self.connected
+                         and task.state == TaskState.COMPLETED and task.connection == self.tasks.connection
+                         and self.tasks.allows_automatic_speech(task) and has_figures(task.result)
+                         and bool(self.transport.protect_commentary(result, omit_blocked=True)))
+            self._settled(task, image_ready=image_ready, readback_id=task.id if automatic else None)
 
-    def _settled(self, task, *, image_ready=False):
+    def _settled(self, task, *, image_ready=False, readback_id=None):
         self._queue_notices.pop(task.id, None)
         if self._pending_handoff is not None and self._pending_handoff[0] == task.id:
             self._pending_handoff = None
@@ -365,7 +372,7 @@ class LiveVoiceController(QObject):
             self._pending_progress = None
         note = "Image generated. See chat for details." if image_ready and task.state == TaskState.COMPLETED else (
             f"{task.label}. Status only. See chat for details.")
-        self._queue_announcement(task.connection, task.delegation_id, note)
+        self._queue_announcement(task.connection, task.delegation_id, note, readback_id=readback_id)
         self.changed.emit()
 
     def _readback_task(self, task_id):
@@ -400,26 +407,34 @@ class LiveVoiceController(QObject):
         transport, task, excerpt = preview
         if self.transport is not transport or self._readback_task(task.id) is not task:
             return False
+        if self._send_readback(task, excerpt) is None:
+            return False
+        # A manual readback can precede the next quiet moment.
+        for index, (connection, delegation, content, queued_id) in enumerate(self._announcements):
+            if queued_id == task.id:
+                self._announcements[index] = (connection, delegation, content, None)
+        return True
+
+    def _send_readback(self, task, excerpt):
         origin = task.delegation_id if task.connection == self.tasks.connection else None
         digits = _digits(excerpt)
         if has_figures(excerpt):
             # Keep all figures with their original labels in one append. The
             # task label also identifies an explicitly selected older readback.
             excerpt = f"Approved readback for {task.label}:\n{excerpt}"
-            if transport.protect_commentary(excerpt, omit_blocked=True) != excerpt:
-                return False
+            if self.transport.protect_commentary(excerpt, omit_blocked=True) != excerpt:
+                return None
         # Send once. This authorization is never queued for reconnect or retry.
-        event_id = transport.update(excerpt, origin, speak=True)
-        if event_id is None:
-            return False
-        self._readback_check = (event_id, digits) if digits else None
-        return True
+        event_id = self.transport.update(excerpt, origin, speak=True)
+        if event_id is not None:
+            self._readback_check = (event_id, digits) if digits else None
+        return event_id
 
-    def _queue_announcement(self, connection, delegation_id, content):
+    def _queue_announcement(self, connection, delegation_id, content, *, readback_id=None):
         if len(self._announcements) >= 12:
             # Preserve the in-flight head while retaining the latest outcomes.
             del self._announcements[1]
-        self._announcements.append((connection, delegation_id, content))
+        self._announcements.append((connection, delegation_id, content, readback_id))
 
     def _send_state(self, task, note):
         if task is not None:
@@ -444,8 +459,20 @@ class LiveVoiceController(QObject):
             else:
                 self._announce_active_task(now)
             return
-        connection, delegation_id, content = self._announcements[0]
-        event_id = self.transport.update(content, delegation_id if connection == self.tasks.connection else None, speak=True)
+        connection, delegation_id, content, readback_id = self._announcements[0]
+        event_id = None
+        if readback_id is not None:
+            # Consume once. A reconnect or missing acknowledgement can only replay status.
+            self._announcements[0] = (connection, delegation_id, content, None)
+            task = self._readback_task(readback_id)
+            if (self._auto_read_numbers and connection == self.tasks.connection
+                    and task is not None and self.tasks.allows_automatic_speech(task)):
+                excerpt = self._excerpt(task)
+                if excerpt:
+                    event_id = self._send_readback(task, excerpt)
+        if event_id is None:
+            origin = delegation_id if connection == self.tasks.connection else None
+            event_id = self.transport.update(content, origin, speak=True)
         if event_id is not None:
             self._unacknowledged = event_id, now
 
@@ -469,7 +496,12 @@ class LiveVoiceController(QObject):
         if now - self._last_spoken_progress[0] < 12:
             return
         self._pending_progress = None
-        if self.transport.update("Progress while the task is still running: " + text, origin, speak=True):
+        prefix = ("Interim worker update, task still running. Speak these figures exactly:\n"
+                  if has_figures(text) else "Progress while the task is still running: ")
+        event_id = self.transport.update(prefix + text, origin, speak=True)
+        if event_id:
+            digits = _digits(text)
+            self._readback_check = (event_id, digits) if digits else None
             self._last_spoken_progress = now, text
             self._assistant_until = now + 0.65
 

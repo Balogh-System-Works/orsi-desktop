@@ -11,7 +11,84 @@ from tests.test_t3_orchestration import call, harness
 
 from app.agent.contracts import AgentRunStatus
 from app.inference.protocol import ModelResponse
+from app.settings.voice import VoiceSettings
+from app.state.storage import JsonStore
+from app.voice.live import DEFAULT_LIVE_MODEL
 from app.voice.orchestrator import Delegation, TaskState, TranscriptDelta
+
+
+def test_automatic_readback_is_an_explicit_saved_preference(tmp_path):
+    store = JsonStore(tmp_path / "voice.json")
+    prefs = VoiceSettings(store)
+    assert not prefs.current.live_numeric_readback
+    prefs.select(model=DEFAULT_LIVE_MODEL, live_numeric_readback=True)
+    reopened = VoiceSettings(store)
+    assert reopened.current.live_numeric_readback
+    reopened.select(live_numeric_readback=False)
+    assert not VoiceSettings(store).current.live_numeric_readback
+    assert "live_numeric_readback" not in store.load()
+
+
+@pytest.mark.parametrize("restriction", ["chat-only", "late", "interrupt", "reconnect", "credential"])
+def test_automatic_answer_respects_privacy_at_dispatch(native_commentary_boundary, restriction):
+    voice, speech, sent = native_commentary_boundary
+    voice._auto_read_numbers = True
+    request = "Read the totals." + (" Keep results in chat only." if restriction == "chat-only" else "")
+    task, _ = propose(voice.tasks, 2400, "total", request)
+    voice.begin_task()
+    answer = "North 17.38%, South 17.83%."
+    if restriction == "credential":
+        answer += "\n\n" + "more " * 90 + "fictional-live-secret"
+    voice.settle(task.id, AgentRunStatus.COMPLETED, answer)
+    if restriction == "late":
+        speech("For the first task, keep results in chat only.", 2700, 3600)
+    if restriction == "interrupt":
+        speech("Don't say that.", 4400, 5100)
+    if restriction == "reconnect":
+        voice.tasks.begin_connection()
+    voice._announce(monotonic())
+    assert sent[-1]["content"].endswith("See chat for details.")
+    assert all("17.38" not in event["content"] for event in sent)
+
+
+def test_numeric_progress_speaks_with_manual_answer_mode(native_commentary_boundary):
+    voice, _, sent = native_commentary_boundary
+    task, _ = propose(voice.tasks, 2400, "rates")
+    voice.begin_task()
+    note = "So far, North is −4.72% and South is approximately 13.7%."
+    voice.narrate(task.id, note)
+    voice._announce(monotonic())
+    assert sent[-1]["type"] == "session.commentary.append"
+    assert sent[-1]["delegation_id"] == "rates"
+    assert sent[-1]["content"].endswith("\n" + note)
+    assert "still running" in sent[-1]["content"]
+    voice.settle(task.id, AgentRunStatus.COMPLETED, "North is now 17.38%.")
+    voice._announce(monotonic())
+    assert all("17.38" not in event["content"] for event in sent)
+
+
+def test_queued_numeric_answers_speak_in_order_once(native_commentary_boundary):
+    voice, speech, sent = native_commentary_boundary
+    voice._auto_read_numbers = True
+    wire = voice.transport
+    wire.acknowledged.connect(voice._acknowledge)
+    wire.assistant_text.connect(voice._caption)
+    answers = ("Estimate: €2,419.83 for 120–145 units.", "North 17.38%, South 17.83%.")
+    for index, answer in enumerate(answers):
+        task, _ = propose(voice.tasks, 2400 + 3000 * index, f"request-{index}")
+        voice.begin_task()
+        voice.settle(task.id, AgentRunStatus.COMPLETED, answer)
+    for index, answer in enumerate(answers):
+        voice._announce(monotonic())
+        event = sent[-1]
+        assert event["type"] == "session.commentary.append"
+        assert event["delegation_id"] == f"request-{index}"
+        assert event["content"].split("\n", 1)[1] == answer
+        assert "See chat" not in event["content"]
+        wire._receive(json.dumps({"type": "session.commentary.appended", "client_event_id": event["event_id"]}))
+        speech(answer, 8000 + 2000 * index, 9500 + 2000 * index, assistant=True)
+        assert not voice.status
+    assert not voice._announcements
 
 
 def test_approved_figures_keep_their_rows_and_task_across_readbacks(native_commentary_boundary):
@@ -148,21 +225,34 @@ def test_delayed_calculation_and_follow_up_use_chat_evidence(live_window):
     window, model, path = live_window([read, calculate, ModelResponse.text(answer)])
     path.write_text("1200 647", encoding="utf-8")
     voice = window._live_voice
+    window._toggle_settings()
+    window.settings_panel.show_section("Voice")
+    picker = window.voice_settings_page.numeric_readback
+    assert picker.isVisible() and picker.currentData() is False
+    picker.setCurrentIndex(picker.findData(True))
+    assert window.service.voice_settings.current.live_numeric_readback
+    window._toggle_settings()
+    window._open_voice()
     wire = voice.transport
     try:
         delegate(wire, "Sum the North counts in answer.txt.")
         wait_for(started.is_set)
         task = voice.tasks.active_id
         assert not voice.can_readback(task)
-        assert voice._pending_progress is None
-        voice._announce_active_task(monotonic())
-        assert all("1,874" not in text and "Completed" not in text for _, text, _, _ in wire.updates)
+        wait_for(lambda: any(speak and text.endswith("Early estimate: 1,874 units.")
+                             for _, text, _, speak in wire.updates), timeout=3)
+        assert any("still running" in text and "1,874" in text and origin == "voice-1"
+                   for _, text, origin, _ in wire.updates)
+        assert all("Completed" not in text for _, text, _, _ in wire.updates)
+        voice.speaker.speech_pending = True
         release.set()
         wait_for(lambda: window.thread is None and voice.tasks.recent())
         assert voice.tasks.tasks[task].state == TaskState.COMPLETED
         assert all(answer not in text for _, text, _, _ in wire.updates)
-        assert voice.send_approved_readback(voice.readback_preview(task))
-        assert wire.updates[-1][1].endswith("\n" + answer)
+        voice.speaker.speech_pending = False
+        wait_for(lambda: wire.updates[-1][1].endswith("\n" + answer))
+        assert wire.updates[-1][2:] == ("voice-1", True)
+        wire.acknowledged.emit(wire.updates[-1][0])
 
         # Live can return a conflicting transcript even after a correct append.
         wire.assistant_transcript.emit(TranscriptDelta("North: 1,784 units.", 3000, 4000))

@@ -51,8 +51,11 @@ Live voice receives speech while connected, delegated task status, and screened 
 progress commentary. Requests such as “keep the findings in chat” limit automatic Live
 updates for that task to app-provided status. A direction such as “for this conversation,
 keep all findings in chat” applies to work in that chat, including after a Live reconnect.
-A worker’s detailed answer stays in chat until you separately approve sending an exact
-excerpt for Live readback. GPT Transcribe is a separate audio destination and can upload
+By default, worker answers stay in chat until you approve sending an excerpt for Live
+readback. Choosing **Read aloud automatically** under **Voice → Numerical answers**
+allows this profile to send screened excerpts containing numbers to OpenAI Live without
+asking each time. The excerpt can include private information. Choose **Manual readback**
+to turn it off. GPT Transcribe is a separate audio destination and can upload
 a released recording even while the chat model is Local.
 
 [Customer confidentiality architecture](security-architecture.md) describes Restricted

@@ -733,8 +733,8 @@ def compact_agent_system_prompt(
                 "work from verified outcomes. Keep private source excerpts, internal reasoning, raw tool output, "
                 "and credentials out of commentary. Skip routine call-by-call narration and repeated updates. "
                 "Keep progress out of tool arguments and reserve the final answer for the settled outcome. "
-                "Leave figures out of progress. For numerical answers, lead with a short self-contained "
-                "paragraph including labels, units and qualifications. "
+                "Include verified public figures with their labels, units and qualifications in updates. "
+                "For numerical answers, lead with a short, self-contained paragraph with those details. "
             )
         else:
             call_guidance += (

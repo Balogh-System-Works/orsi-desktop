@@ -443,7 +443,11 @@ class VoiceOrchestrator:
         # Keep relative references tied to the same tasks while this utterance transcribes.
         if relative is None:
             if self._restriction_targets is None or self._restriction_targets[0] != start_ms:
-                self._restriction_targets = (start_ms, self._relative_task_numbers())
+                current = self._relative_task_numbers()
+                if not current["current"] and self._recent:
+                    # "Don't say that" can interrupt a result waiting for quiet.
+                    current["current"] = (self.tasks[self._recent[-1]].number,)
+                self._restriction_targets = (start_ms, current)
             _, relative = self._restriction_targets
         numbers = {number for target in targets for number in (relative[target] if isinstance(target, str) else (target,))}
         if provisional:
@@ -457,14 +461,17 @@ class VoiceOrchestrator:
             self._provisional_restrictions.clear()
 
     def _keep_task_numbers_in_chat(self, numbers):
-        for task in self.pending():
+        # A privacy qualifier can arrive while a completed answer waits for quiet.
+        for task in self.pending() + self.recent():
             if task.number in numbers and not task.suppress_progress:
                 self._set(task.id, suppress_progress=True)
 
+    def allows_automatic_speech(self, task):
+        return not (self._session_chat_only or task.chat_only or task.number in self._provisional_restrictions)
+
     def allows_worker_progress(self, task_id):
         task = self.tasks.get(task_id)
-        return (task is not None and task_id == self.active_id
-                and not (self._session_chat_only or task.chat_only or task.number in self._provisional_restrictions))
+        return task is not None and task_id == self.active_id and self.allows_automatic_speech(task)
 
     def propose(self, delegation: Delegation, *, wait_for_transcript=False) -> tuple[VoiceTask | None, str] | None:
         """Return None while waiting for speech, or the admission outcome once resolved."""
@@ -617,7 +624,9 @@ class VoiceOrchestrator:
         return task
 
     def _finish(self, task_id, state, result):
-        task = self._set(task_id, state=state, result=result, request="", context=(), phase=None)
+        restricted = not self.allows_automatic_speech(self.tasks[task_id])
+        task = self._set(task_id, state=state, result=result, request="", context=(), phase=None,
+                         suppress_progress=restricted)
         self._recent.append(task_id)
         while len(self._recent) > 6:
             self.tasks.pop(self._recent.popleft())
