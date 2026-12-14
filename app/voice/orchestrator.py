@@ -136,13 +136,24 @@ def redact(text):
     return _KEY.sub("[credential removed]", text)
 
 
+def has_figures(text):
+    return any(char.isnumeric() for char in text)
+
+
 def spoken_summary(text):
-    summary = " ".join(redact(str(text)).split())
+    summary = redact(str(text)).strip()
     # Leave room for the status and keep comfortably within Live's append limit.
+    if len(summary.encode()) <= 380:
+        return summary
+    if has_figures(summary):
+        # A word boundary can separate a value from its units, another column,
+        # or a later qualification. Only offer a complete opening paragraph.
+        lead = re.split(r"\r?\n[ \t]*\r?\n", summary, maxsplit=1)[0]
+        if summary.startswith(("{", "[")) or len(lead.encode()) > 380 or not has_figures(lead):
+            return ""
+        return lead
     clipped = summary.encode()[:380].decode(errors="ignore")
-    if len(clipped) < len(summary):
-        clipped = clipped.rsplit(" ", 1)[0] + " … See chat for details."
-    return clipped
+    return clipped.rsplit(" ", 1)[0] + " … See chat for details."
 
 
 def _join_request_fragments(segments):
@@ -311,6 +322,11 @@ class VoiceOrchestrator:
         for role, delta in reversed(fragments[-16:]):
             text = delta.text.strip()
             if not text or "[credential removed]" in text or "[speech limit exceeded]" in text:
+                continue
+            # A spoken paraphrase may disagree with the actual worker turn
+            # already in chat history. Never feed those figures back as evidence.
+            if (role == "assistant" and self._speech_handoffs
+                    and delta.start_ms >= self._speech_handoffs[0].end_ms and has_figures(text)):
                 continue
             if len(text) > remaining:
                 break
@@ -584,9 +600,9 @@ class VoiceOrchestrator:
         if (status == AgentRunStatus.COMPLETED or (status is None and needs_input)) and not error:
             if not needs_input and not image_ready and image_intent(task.request).reason == "visual_creation":
                 return self._finish(task_id, TaskState.FAILED, "No generated image was saved in chat." + suffix)
-            note = spoken_summary(result) or "The reply is available in chat."
+            note = spoken_summary(result)
             state = TaskState.INPUT_REQUIRED if needs_input else TaskState.COMPLETED
-            return self._finish(task_id, state, note + suffix)
+            return self._finish(task_id, state, note + suffix if note else "")
         return self._finish(task_id, TaskState.FAILED, "This request did not complete. See chat for the outcome." + suffix)
 
     def pending(self):

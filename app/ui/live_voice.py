@@ -1,5 +1,6 @@
 """Bridge Live media and connection events to the existing conversation worker."""
 from collections import deque
+from dataclasses import replace
 import logging
 from time import monotonic
 
@@ -11,7 +12,7 @@ from app.settings.model_capabilities import model_label
 from app.voice.audio import Microphone, microphone_level
 from app.voice.live import LiveConnection, PCM_RATE
 from app.voice.live_audio import LiveSpeaker, PcmConverter
-from app.voice.orchestrator import TaskState, VoiceOrchestrator, spoken_summary
+from app.voice.orchestrator import TaskState, VoiceOrchestrator, has_figures, spoken_summary
 
 
 log = logging.getLogger(__name__)
@@ -24,6 +25,11 @@ _PHASES = {
 _TRANSCRIPT_TIMEOUT = 3.0
 _IMAGE_FALLBACK_QUIET = 1.5
 _APPROVAL_QUEUE_NOTICE = "The current task needs approval in the app. Resolve it there, then repeat the new request."
+_FIGURE_WARNING = "Live figures may differ. Check the answer in chat."
+
+
+def _digits(text):
+    return "".join(char for char in text if char.isdecimal())
 
 
 class LiveVoiceController(QObject):
@@ -54,6 +60,7 @@ class LiveVoiceController(QObject):
         self._pending_progress = None
         self._last_spoken_progress = (float("-inf"), "")
         self._readback = None
+        self._readback_check = None
         self._converter = None
         self._user_until = self._assistant_until = 0.0
         self._speaking = False
@@ -86,7 +93,7 @@ class LiveVoiceController(QObject):
         wire.started.connect(self._ready)
         wire.audio_received.connect(self._output)
         wire.user_text.connect(self._transcript)
-        wire.assistant_text.connect(self.caption)
+        wire.assistant_text.connect(self._caption)
         wire.assistant_transcript.connect(self._assistant_transcript)
         wire.delegated.connect(self._delegate)
         wire.acknowledged.connect(self._acknowledge)
@@ -117,6 +124,7 @@ class LiveVoiceController(QObject):
 
     def stop(self, *, immediate=False):
         self._readback = None
+        self._readback_check = None
         self.timer.stop()
         self.microphone.stop()
         self.speaker.stop()
@@ -184,6 +192,9 @@ class LiveVoiceController(QObject):
     def _transcript(self, delta):
         if not self.tasks.transcript(delta, privacy_only=self._approval_blocked):
             return
+        self._readback_check = None
+        if self.status == _FIGURE_WARNING:
+            self._set_status("")
         now = monotonic()
         self._image_fallback_at = now + _IMAGE_FALLBACK_QUIET
         self._user_until = max(self._user_until, now + 0.42)
@@ -191,8 +202,26 @@ class LiveVoiceController(QObject):
             if delta.start_ms <= proposal.offset_ms + 350:
                 self._proposals[key] = proposal, min(now + 0.28, deadline), deadline
 
+    def _caption(self, text):
+        # Live streams PCM independently and transcript deltas have no task ID.
+        # Check digit order only within an acknowledged, uninterrupted readback.
+        # Never delay audio, rewrite captions or retransmit an approved excerpt.
+        if self._readback_check is not None:
+            pending, remaining = self._readback_check
+            if pending is None and (digits := _digits(text)):
+                if remaining.startswith(digits):
+                    self._readback_check = None, remaining[len(digits):]
+                else:
+                    self._readback_check = None
+                    self._set_status(_FIGURE_WARNING)
+        self.caption.emit(text)
+
     def _assistant_transcript(self, delta):
         if not self._approval_blocked:
+            # Keep turn timing for interruption and privacy matching, but don't
+            # reintroduce a readback as evidence, including numbers in words.
+            if self._readback_check is not None or self.status == _FIGURE_WARNING:
+                delta = replace(delta, text="")
             self.tasks.transcript(delta, assistant=True)
 
     def _delegate(self, proposal):
@@ -281,6 +310,11 @@ class LiveVoiceController(QObject):
     def narrate(self, task_id, note):
         if not self.connected or not self.tasks.allows_worker_progress(task_id):
             return
+        # A provisional figure could otherwise be the only value Live ever
+        # receives, even when the final answer establishes something different.
+        if has_figures(note):
+            self._pending_progress = None
+            return
         # Screen the full note before shortening could hide part of a credential or path.
         summary = spoken_summary(self.transport.protect_commentary(note, omit_blocked=True))
         if summary and summary != self._last_spoken_progress[1]:
@@ -330,7 +364,7 @@ class LiveVoiceController(QObject):
         if self._pending_progress is not None and self._pending_progress[0] == task.id:
             self._pending_progress = None
         note = "Image generated. See chat for details." if image_ready and task.state == TaskState.COMPLETED else (
-            f"{task.label}. See chat for details.")
+            f"{task.label}. Status only. See chat for details.")
         self._queue_announcement(task.connection, task.delegation_id, note)
         self.changed.emit()
 
@@ -339,13 +373,23 @@ class LiveVoiceController(QObject):
         if self.connected and task is not None and task.state == TaskState.COMPLETED and task.result:
             return task
 
+    def _excerpt(self, task):
+        if task is None:
+            return ""
+        excerpt = self.transport.protect_commentary(task.result, omit_blocked=True)
+        # Path projection can collapse distinct labels or reserialize JSON
+        # decimals through a float. Never approve a changed numerical answer.
+        if excerpt != task.result and has_figures(task.result):
+            return ""
+        return excerpt
+
     def can_readback(self, task_id):
-        return self._readback_task(task_id) is not None
+        return bool(self._excerpt(self._readback_task(task_id)))
 
     def readback_preview(self, task_id):
         """Reserve one review of the exact excerpt on the current connection."""
         task = self._readback_task(task_id)
-        excerpt = self.transport.protect_commentary(task.result) if task is not None else ""
+        excerpt = self._excerpt(task)
         self._readback = (self.transport, task, excerpt) if excerpt else None
         return self._readback
 
@@ -357,8 +401,19 @@ class LiveVoiceController(QObject):
         if self.transport is not transport or self._readback_task(task.id) is not task:
             return False
         origin = task.delegation_id if task.connection == self.tasks.connection else None
+        digits = _digits(excerpt)
+        if has_figures(excerpt):
+            # Keep all figures with their original labels in one append. The
+            # task label also identifies an explicitly selected older readback.
+            excerpt = f"Approved readback for {task.label}:\n{excerpt}"
+            if transport.protect_commentary(excerpt, omit_blocked=True) != excerpt:
+                return False
         # Send once. This authorization is never queued for reconnect or retry.
-        return transport.update(excerpt, origin, speak=True) is not None
+        event_id = transport.update(excerpt, origin, speak=True)
+        if event_id is None:
+            return False
+        self._readback_check = (event_id, digits) if digits else None
+        return True
 
     def _queue_announcement(self, connection, delegation_id, content):
         if len(self._announcements) >= 12:
@@ -419,6 +474,12 @@ class LiveVoiceController(QObject):
             self._assistant_until = now + 0.65
 
     def _acknowledge(self, event_id):
+        if self._readback_check is not None:
+            pending, remaining = self._readback_check
+            if pending == event_id:
+                self._readback_check = None, remaining
+            elif pending is None:
+                self._readback_check = None
         if self._unacknowledged is not None and event_id == self._unacknowledged[0]:
             self._unacknowledged = None
             self._announcements.popleft()
