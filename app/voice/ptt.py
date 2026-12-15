@@ -114,11 +114,11 @@ class PushToTalk(QObject):
         self._update(State.LOADING)
         self._run(self.recognizer.initialize)
 
-    def start_dictation(self, preferences, transcribe):
+    def start_dictation(self, preferences, transcribe, *, prepare=None):
         # Completed-audio capture needs no offline model loading or partials.
         self.disable()
         self.preferences = preferences
-        self.recognizer = GptTranscribeRecognizer(transcribe)
+        self.recognizer = GptTranscribeRecognizer(transcribe, prepare=prepare)
         self._ready = True
         self.press()
 

@@ -318,7 +318,7 @@ class _Dictation:
     conversation: tuple[str | None, str | None]
     cloud: object
     recipient: tuple | None
-    send: bool = False
+    send: bool | None = None
     pending_text: str | None = None
 
 
@@ -1021,10 +1021,13 @@ class MainWindow(QMainWindow):
         # Keep Enter on the composer's normal Send path after the mic click.
         self.input.setFocus()
         configure_stop(self.microphone_placeholder, "Stop dictation")
-        self._ptt.start_dictation(prefs, transcribe_recording)
+        self._ptt.start_dictation(prefs, transcribe_recording,
+                                  prepare=getattr(cloud, "prepare_transcription", None))
 
     def _finish_dictation(self, *, send):
-        if self._ptt.state is not PttState.RECORDING:
+        # Latch the user's choice before stopping the native device, which
+        # can dispatch more input events while draining the last samples.
+        if self._ptt.state is not PttState.RECORDING or self._dictation.send is not None:
             return
         if not self._dictation_current():
             self._restore_dictation()

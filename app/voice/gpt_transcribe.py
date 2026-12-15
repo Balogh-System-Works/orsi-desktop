@@ -8,10 +8,11 @@ from app.voice.recognizer import SpeechInputError, mono_pcm16
 class GptTranscribeRecognizer:
     MAX_CAPTURE_BYTES = 12_000_000
 
-    def __init__(self, transcribe):
+    def __init__(self, transcribe, *, prepare=None):
         self.transcribe = transcribe
+        self.prepare = prepare
         self.pcm = bytearray()
-        self.audio_format = None
+        self.cancel()
 
     def initialize(self):
         if self.transcribe is None:
@@ -19,38 +20,49 @@ class GptTranscribeRecognizer:
 
     def start_stream(self):
         self.cancel()
+        if self.prepare is not None:
+            self.prepare()
 
     def accept_audio(self, pcm, rate, channels, sample_format):
-        if len(self.pcm) + len(pcm) > self.MAX_CAPTURE_BYTES:
+        if self.captured_bytes + len(pcm) > self.MAX_CAPTURE_BYTES:
             raise SpeechInputError("The recording is too long for GPT Transcribe. Try a shorter recording.")
-        self.audio_format = rate, channels, sample_format
-        self.pcm.extend(pcm)
+        self.captured_bytes += len(pcm)
+        self.rate = rate
+        # A microphone callback (including the release tail) can split a frame.
+        if self.remainder:
+            pcm = self.remainder + pcm
+        frame_size = channels * (2 if sample_format == "<i2" else 4)
+        usable = len(pcm) // frame_size * frame_size
+        self.remainder = pcm[usable:]
+        if not usable:
+            return
+        frames = memoryview(pcm)[:usable]
+        if channels != 1 or sample_format != "<i2":
+            frames = memoryview(mono_pcm16(frames, channels, sample_format)).cast("B")
+        self.has_signal = self.has_signal or any(frames)
+        self.pcm.extend(frames)
 
     def get_partial(self):
         return ""
 
     def finalize(self, *, cancellation=None):
         try:
-            if not self.pcm:
-                return ""
-            rate, channels, sample_format = self.audio_format
-            frame_size = channels * (2 if sample_format == "<i2" else 4)
-            del self.pcm[len(self.pcm) // frame_size * frame_size:]
-            pcm = (self.pcm if channels == 1 and sample_format == "<i2" else
-                   mono_pcm16(self.pcm, channels, sample_format).tobytes())
-            if not any(pcm):
+            if not self.has_signal:
                 return ""
             with BytesIO() as payload:
                 with wave.open(payload, "wb") as wav:
-                    wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-                    wav.writeframes(pcm)
+                    wav.setparams((1, 2, self.rate, 0, "NONE", "not compressed"))
+                    wav.writeframes(self.pcm)
                 return self.transcribe(payload.getvalue(), cancellation=cancellation)
         finally:
             self.cancel()
 
     def cancel(self):
         self.pcm.clear()
-        self.audio_format = None
+        self.rate = None
+        self.remainder = b""
+        self.captured_bytes = 0
+        self.has_signal = False
 
     def shutdown(self):
         self.cancel()

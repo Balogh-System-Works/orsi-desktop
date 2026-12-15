@@ -56,6 +56,52 @@ def test_voice_transcription_uses_audio_endpoint_without_retry(monkeypatch, canc
         engine.close()
 
 
+def test_transcription_shares_only_the_current_connection_with_chat(monkeypatch):
+    from app.voice.recognizer import SpeechInputError
+
+    clients, requests = [], []
+    factory = openai.DefaultAsyncHttpxClient
+
+    def respond(request):
+        requests.append(request.url.path)
+        assert request.headers["authorization"] == "Bearer synthetic-key"
+        assert "x-untrusted" not in request.headers
+        if request.url.path == "/v1/responses":
+            return sse_response(response())
+        assert request.extensions["timeout"]["read"] == 30
+        assert not clients[0].event_hooks["response"]
+        if len(requests) == 3:
+            return httpx.Response(500, json={"error": {"message": "failed"}})
+        return httpx.Response(200, json={"text": " Ready "})
+
+    def make_http(**kwargs):
+        client = factory(transport=httpx.MockTransport(respond), **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(openai, "DefaultAsyncHttpxClient", make_http)
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-Untrusted: value")
+    engine = OpenAIResponsesInferenceEngine(config(max_retries=2), api_key="synthetic-key")
+    try:
+        engine.prepare_transcription()
+        assert not clients and not requests
+        assert engine.transcribe_voice(b"synthetic WAV") == "Ready"
+        assert engine.respond([{"role": "user", "content": "Ready"}]) == "hello"
+        with pytest.raises(SpeechInputError, match="HTTP 500"):
+            engine.transcribe_voice(b"synthetic WAV")
+        assert engine.transcribe_voice(b"synthetic WAV") == "Ready"
+        monkeypatch.setenv("ORSI_RESTRICTED_LOCAL", "1")
+        with pytest.raises(SpeechInputError):
+            engine.transcribe_voice(b"synthetic WAV")
+        assert requests == ["/v1/audio/transcriptions", "/v1/responses",
+                            "/v1/audio/transcriptions", "/v1/audio/transcriptions"]
+        assert len(clients) == 1 and not clients[0].is_closed
+        engine.set_api_key("another-synthetic-key")
+        assert clients[0].is_closed and engine._client is None
+    finally:
+        engine.close()
+
+
 def config(**overrides):
     values = {
         "profiles": (

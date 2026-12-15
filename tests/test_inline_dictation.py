@@ -296,6 +296,49 @@ def test_image_reply_cannot_finish_an_active_recording(dictation):
     viewer.reject()
 
 
+@pytest.mark.parametrize("reduced", [False, True])
+def test_send_paints_processing_before_drain_and_ignores_reentrant_stop(dictation, monkeypatch, reduced):
+    from app.ui.status import ThinkingDots
+
+    window, mic, api = dictation
+    window.motion_controller.use_policy(MotionPolicy(reduced_motion=reduced))
+    wave = window.input.waveform
+    painted = []
+    drains = []
+    paint = ThinkingDots.paintEvent
+    stop = mic.stop
+
+    def observe(widget, event):
+        paint(widget, event)
+        if widget is wave.thinking:
+            painted.append(True)
+
+    def drain(*, flush=False):
+        if flush:
+            drains.append(bool(painted))
+            if len(drains) == 1:
+                window.microphone_placeholder.click()
+                window.send.click()
+        return stop(flush=flush)
+
+    monkeypatch.setattr(ThinkingDots, "paintEvent", observe)
+    monkeypatch.setattr(mic, "stop", drain)
+    api.release.clear()
+    window.microphone_placeholder.click()
+    mic.audio.emit(PCM)
+    QApplication.processEvents()
+    window.send.click()
+    assert drains == [True] and not mic.active
+    assert wave.thinking.isVisible() and wave.thinking.is_running == (not reduced)
+    assert not wave.timer.isActive() and wave.reveal.state() == wave.reveal.State.Stopped
+    wait_for(api.started.is_set)
+    assert window._ptt.state is State.FINALIZING and not window.service.inference.requests
+    api.release.set()
+    wait_for(lambda: window.thread is None and bool(window.service.inference.requests))
+    assert len(api.uploads) == len(window.service.inference.requests) == 1
+    assert wave.thinking.isHidden() and not wave.thinking.is_running
+
+
 def test_send_uses_current_folder_and_attachment_once(dictation, tmp_path, monkeypatch):
     window, mic, api = dictation
     window.microphone_placeholder.click()
@@ -384,6 +427,7 @@ def test_failure_never_submits_or_loses_draft(dictation, tmp_path, failure):
     assert window.attachment_tray.references == refs and window.service.selected_directory == tmp_path
     assert window.attachment_hint.isVisible() and "private diagnostic" not in window.attachment_hint.toolTip()
     assert not mic.active and not window.input.waveform.timer.isActive()
+    assert window.input.waveform.thinking.isHidden()
     assert len(api.uploads) == int(failure in ("empty", "upload"))
     assert not window.service.inference.requests
 

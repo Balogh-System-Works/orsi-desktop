@@ -18,7 +18,9 @@ from app.inference.engine import InferenceUnavailable
 from app.ui.motion_runtime import MotionPolicy
 from app.ui.voice_orb import paint_wave_circle
 from app.voice.audio import microphone_level
+from app.voice.gpt_transcribe import GptTranscribeRecognizer
 from app.voice.ptt import Capture, State
+from app.voice.recognizer import SpeechInputError, mono_pcm16
 from app.voice.models import GPT_TRANSCRIBE
 from tests.test_attachment_composer import wait_for, windows
 from tests.test_skill_activation import BODY, skill_payload
@@ -156,6 +158,39 @@ def test_gpt_transcribe_sends_one_complete_wav_on_send(windows, monkeypatch, red
     assert len(window.service.inference.requests) == 1
     assert window.service.store.messages()[0]["content"] == transcript
     assert window.chat._messages[0].label.text() == transcript
+
+
+@pytest.mark.parametrize("channels,fmt,frame", [
+    (1, "<i2", pack("<h", -32000)),
+    (2, "<i2", pack("<hh", -32000, 7000)),
+    (2, "<i4", pack("<ii", 2147483647, -65536)),
+    (2, "<f4", pack("<ff", -0.75, 0.1)),
+])
+def test_dictation_split_frames_match_whole_recording(channels, fmt, frame):
+    uploads = []
+    recognizer = GptTranscribeRecognizer(lambda wav, **kw: uploads.append(wav))
+    recognizer.start_stream()
+    pcm = bytes(len(frame)) + frame * 10
+    expected = mono_pcm16(pcm, channels, fmt).tobytes()
+    for chunk in (pcm[:1], pcm[1:13], pcm[13:-1], pcm[-1:] + b"x"):
+        recognizer.accept_audio(chunk, 48000, channels, fmt)
+    assert not uploads
+    recognizer.finalize()
+    with wave.open(BytesIO(uploads[0]), "rb") as source:
+        assert source.getframerate() == 48000 and source.getnchannels() == 1
+        assert source.readframes(source.getnframes()) == expected
+    assert not recognizer.pcm and not recognizer.remainder
+
+
+def test_dictation_limits_raw_bytes_and_resets_silence_on_cancel():
+    recognizer = GptTranscribeRecognizer(lambda *a, **kw: pytest.fail("unexpected upload"))
+    recognizer.MAX_CAPTURE_BYTES = 9
+    recognizer.accept_audio(pack("<ff", 1, 1) + b"x", 48000, 2, "<f4")
+    with pytest.raises(SpeechInputError, match="too long"):
+        recognizer.accept_audio(b"x", 48000, 2, "<f4")
+    recognizer.cancel()
+    recognizer.accept_audio(pack("<ff", 1, -1), 48000, 2, "<f4")
+    assert recognizer.finalize() == ""
 
 
 def test_slow_recognizer_drains_many_callbacks_and_release_tail_in_order(voice, monkeypatch):

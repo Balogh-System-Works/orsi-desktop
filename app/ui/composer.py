@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QSizePolicy, 
 from app.ui.inputs import ScrollSafeComboBox
 from app.ui.motion import OpeningFade
 from app.ui.motion_runtime import MotionVariantAnimation, motion_policy
+from app.ui.status import ThinkingDots
 from app.ui.theme_runtime import apply_theme_style, set_theme_icon, theme_color
 
 ASSETS = Path(__file__).with_name("assets")
@@ -193,6 +194,8 @@ class DictationWaveform:
         self.reveal.setEndValue(1.0)
         self.reveal.setEasingCurve(QEasingCurve.Type.InOutQuad)
         self.reveal.valueChanged.connect(lambda _: editor.viewport().update())
+        self.thinking = ThinkingDots(editor.viewport())
+        self.thinking.setAccessibleName(ui_text("Transcribing…"))
         self.samples = None
         self.peak = 0.0
 
@@ -234,14 +237,24 @@ class DictationWaveform:
     def freeze(self):
         self.timer.stop()
         self.reveal.stop()
-        self.editor.viewport().update()
+        viewport = self.editor.viewport()
+        self.thinking.move(0, (viewport.height() - self.thinking.height()) // 2)
+        self.thinking.start()
+        # A fast reply can otherwise clear a queued update before its first
+        # paint. Draw just the editor before the native microphone drains.
+        viewport.repaint()
 
     def clear(self):
-        self.freeze()
+        self.timer.stop()
+        self.reveal.stop()
+        self.thinking.stop()
         self.samples = None
         self.peak = 0.0
+        self.editor.viewport().update()
 
     def paint(self):
+        if not self.thinking.isHidden():
+            return
         viewport = self.editor.viewport()
         painter = QPainter(viewport)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)

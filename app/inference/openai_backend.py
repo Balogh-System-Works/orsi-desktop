@@ -593,10 +593,26 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         except (TypeError, ValueError):
             raise _malformed() from None
 
+    def _ensure_http_client(self, runner, sdk, api_key):
+        # Only called inside runner.run, which serializes requests and their hooks.
+        if runner.client is None:
+            runner.http_client = private_http_client(sdk, event_hooks={})
+            runner.client = private_sdk_client(sdk, api_key=api_key, base_url=self.config.base_url,
+                timeout=self.config.timeout_seconds, max_retries=self.config.max_retries,
+                http_client=runner.http_client)
+        return runner.client
+
+    @staticmethod
+    def prepare_transcription():
+        # Resolve the SDK's lazy audio imports on the capture worker. No I/O
+        # with the provider until the user finishes recording.
+        import openai.resources.audio  # noqa: F401
+
     def transcribe_voice(self, wav: bytes, *, cancellation=None) -> str:
         """Transcribe a released recording using the active cloud connection."""
         import openai
         from app.runtime.cancellation import TaskCancelled
+        from app.security.confidentiality import restricted_local
         from app.voice.models import GPT_TRANSCRIBE
         from app.voice.recognizer import SpeechInputError
 
@@ -612,30 +628,36 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             runner, api_key = self._runner, self._api_key
 
         async def guard_recipient(_request):
+            if cancellation is not None:
+                cancellation.raise_if_cancelled()
+            if restricted_local():
+                raise PermissionError("External inference is disabled for this Restricted Local launch.")
             if recipient != self.processing_recipient():
                 raise recipient_changed()
 
         async def request():
             async with asyncio.timeout(30):
-                async with private_http_client(openai, event_hooks={"request": [openai_wire_guard(api_key), guard_recipient]}) as http:
-                    client = private_sdk_client(openai, api_key=api_key, base_url=self.config.base_url,
-                                                timeout=30, max_retries=0, http_client=http)
-                    if cancellation is not None:
+                if cancellation is not None:
+                    cancellation.raise_if_cancelled()
+                client = self._ensure_http_client(runner, openai, api_key)
+                # Replace both chat hooks, including rate accounting, for this upload.
+                runner.http_client.event_hooks = {"request": [openai_wire_guard(api_key), guard_recipient]}
+                if client.max_retries:
+                    client = client.with_options(max_retries=0)
+                upload = asyncio.create_task(client.audio.transcriptions.create(
+                    model=GPT_TRANSCRIBE, file=("recording.wav", wav, "audio/wav"), timeout=30))
+                try:
+                    while cancellation is not None and not upload.done():
                         cancellation.raise_if_cancelled()
-                    upload = asyncio.create_task(client.audio.transcriptions.create(
-                        model=GPT_TRANSCRIBE, file=("recording.wav", wav, "audio/wav")))
-                    try:
-                        while cancellation is not None and not upload.done():
-                            cancellation.raise_if_cancelled()
-                            await asyncio.wait((upload,), timeout=0.05)
-                        result = await upload
-                    finally:
-                        if not upload.done():
-                            upload.cancel()
-                            await asyncio.gather(upload, return_exceptions=True)
-                    if not isinstance(result.text, str):
-                        raise SpeechInputError("OpenAI returned an invalid transcript.")
-                    return result.text.strip()
+                        await asyncio.wait((upload,), timeout=0.05)
+                    result = await upload
+                finally:
+                    if not upload.done():
+                        upload.cancel()
+                        await asyncio.gather(upload, return_exceptions=True)
+                if not isinstance(result.text, str):
+                    raise SpeechInputError("OpenAI returned an invalid transcript.")
+                return result.text.strip()
 
         try:
             return runner.run(request)
@@ -1013,11 +1035,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                                     if self._websocket_runner is websocket_runner:
                                         self._websocket_runner = None
                                 websocket_runner.close()
-                    if runner.client is None:
-                        runner.http_client = private_http_client(openai, event_hooks={"response": [no_quota_retry]})
-                        runner.client = private_sdk_client(openai, api_key=api_key, base_url=self.config.base_url,
-                            timeout=self.config.timeout_seconds, max_retries=self.config.max_retries,
-                            http_client=runner.http_client)
+                    self._ensure_http_client(runner, openai, api_key)
                     if attachment_estimate is not None:
                         # Counting runs only on the worker, never in the composer
                         # or context meter. The source is native multimodal input,
