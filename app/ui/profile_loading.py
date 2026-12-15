@@ -21,6 +21,7 @@ from app.ui.motion_runtime import (MotionPolicy, MotionPropertyAnimation as QPro
 
 _FADE_IN_MS = 240
 _FADE_OUT_MS = 560
+_REVEAL_MS = 400
 _PAINT_EVENTS = (QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents
                  | QEventLoop.ProcessEventsFlag.ExcludeSocketNotifiers)
 log = logging.getLogger(__name__)
@@ -51,13 +52,12 @@ class ProfileBackdrop(QWidget):
 
 
 class ProfileLoadingWindow(ProfileBackdrop):
-    def __init__(self, previous=None, *, geometry=None, policy=None, animate_handoff=True,
-                 fade_in_ms=_FADE_IN_MS, fade_out_ms=_FADE_OUT_MS):
+    def __init__(self, previous=None, *, geometry=None, policy=None, reveal_only=False):
         super().__init__(None, Qt.WindowType.SplashScreen | Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.WindowStaysOnTopHint)
         self._motion_policy = _policy_snapshot(previous, policy)
-        self._fade_in_ms = fade_in_ms if animate_handoff else 0
-        self._fade_out_ms = fade_out_ms if animate_handoff else 0
+        self._fade_in_ms = 0 if reveal_only else _FADE_IN_MS
+        self._fade_out_ms = _REVEAL_MS if reveal_only else _FADE_OUT_MS
         self.setObjectName("profileLoadingWindow")
         self.setWindowTitle(ui_text('O.R.S.I'))
         from app.ui.branding import app_icon
@@ -95,7 +95,7 @@ class ProfileLoadingWindow(ProfileBackdrop):
             if self.isVisible():
                 if reveal is not None and reveal.isVisible():
                     # Native show/exposure is asynchronous. Paint the replacement
-                    # before reducing the cover's opacity, revealing chat directly.
+                    # before reducing the cover's opacity.
                     reveal.raise_()
                     reveal.activateWindow()
                     QApplication.processEvents(_PAINT_EVENTS)
@@ -149,7 +149,7 @@ class ProfileLoadingCover(QObject):
     def __init__(self, previous=None, *, policy=None):
         super().__init__(QApplication.instance())
         self._motion_policy = _policy_snapshot(previous, policy)
-        self._animate_handoff = previous is not None
+        self._startup = previous is None
         if previous is not None:
             self.geometry = previous.geometry()
         else:
@@ -165,9 +165,8 @@ class ProfileLoadingCover(QObject):
         arguments = [str(value) for value in (self.geometry.x(), self.geometry.y(),
                                               self.geometry.width(), self.geometry.height(),
                                               int(self._motion_policy.reduced_motion), self._motion_policy.speed)]
-        if not self._animate_handoff:
-            # Show the launch artwork immediately and release the first usable
-            # window as soon as it paints. In-session transitions keep their fade.
+        if self._startup:
+            # Show the artwork immediately, then fade over the first painted window.
             arguments.append("startup")
         compiled = getattr(sys, "frozen", False) or "__compiled__" in globals()
         command = [sys.executable, *([] if compiled else ["-m", "app.main"]), "--profile-loading", *arguments]
@@ -193,7 +192,7 @@ class ProfileLoadingCover(QObject):
             self.abort()
             # A failed presentation helper must never prevent profile access.
             self.fallback = ProfileLoadingWindow(geometry=self.geometry, policy=self._motion_policy,
-                                                 animate_handoff=self._animate_handoff)
+                                                 reveal_only=self._startup)
             self.fallback.present()
 
     def dismiss(self, reveal=None):
@@ -266,7 +265,7 @@ def run_loading_helper(arguments):
     application = QApplication([sys.argv[0]])
     from app.ui.branding import configure_application
     configure_application(application)
-    loading = ProfileLoadingWindow(geometry=geometry, policy=policy, animate_handoff=len(arguments) != 7)
+    loading = ProfileLoadingWindow(geometry=geometry, policy=policy, reveal_only=len(arguments) == 7)
     class Commands(QObject):
         received = Signal(str)
     commands = Commands()

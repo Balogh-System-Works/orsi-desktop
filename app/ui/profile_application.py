@@ -194,7 +194,7 @@ class ProfileApplication(QObject):
             return
         if not self._close_after_unlock:
             # Continue the shutter's backdrop unchanged until the workspace paints.
-            self._unlock_cover = ProfileLoadingWindow(self.window, fade_in_ms=0, fade_out_ms=400)
+            self._unlock_cover = ProfileLoadingWindow(self.window, reveal_only=True)
             # A fast worker can finish during the exit. In that case paint the
             # splash before synchronous application composition blocks Qt.
             self._unlock_cover.present(paint=self._unlock_waiting)
