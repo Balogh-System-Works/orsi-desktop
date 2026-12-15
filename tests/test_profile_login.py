@@ -150,14 +150,17 @@ def test_unlock_cover_precedes_verification_and_history_preparation(qt, tmp_path
 
         def present(self, **kwargs):
             assert self.previous.login_panel.isVisible() and not manager.active
+            if attempt == "wrong":
+                assert kwargs["paint"]
             events.append("present")
             visible.set()
 
         def dismiss(self, reveal=None):
             assert reveal.isVisible()
-            if attempt == "damaged":
+            if attempt in ("wrong", "damaged"):
                 assert reveal.login_panel.isVisible() and not manager.active
                 assert reveal.personal_profile_page.status.text()
+                assert not reveal.personal_profile_page.password.text()
             else:
                 assert manager.active and reveal._history_loaded
                 assert any("Disposable history topic" in reveal.history_sidebar.list.item(i).text()
@@ -195,7 +198,7 @@ def test_unlock_cover_precedes_verification_and_history_preparation(qt, tmp_path
         page._unlock()
         wait_for_unlock(controller)
         if attempt == "wrong":
-            assert events == [] and not manager.active and controller.window.login_panel.isVisible()
+            assert events == ["present", "dismiss", "dispose"] and not manager.active
         elif attempt == "damaged":
             assert events == ["present", "verify", "dismiss", "dispose"] and not manager.active
         else:

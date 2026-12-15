@@ -193,7 +193,7 @@ class ProfileApplication(QObject):
         if self._unlock_worker is None or self._shutting_down:
             return
         if not self._close_after_unlock:
-            # Continue the shutter's backdrop unchanged until the workspace paints.
+            # Keep the shutter's backdrop until the workspace or login error paints.
             self._unlock_cover = ProfileLoadingWindow(self.window, reveal_only=True)
             # A fast worker can finish during the exit. In that case paint the
             # splash before synchronous application composition blocks Qt.
@@ -213,6 +213,12 @@ class ProfileApplication(QObject):
         shutter = self.window.login_panel.shutter
         if not self._close_after_unlock and shutter is not None and shutter.state() == shutter.State.Running:
             self._unlock_waiting = True
+            return
+        if self._unlock_worker.error and self._unlock_cover is None and not self._close_after_unlock:
+            # Rejected credentials never emit authenticated, so start the
+            # shutter here before replacing the locked window.
+            self._unlock_waiting = True
+            self._show_unlock_progress()
             return
         self._finish_unlock()
 
