@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from http.client import HTTPException, HTTPSConnection
+import json
 import os
 from pathlib import Path
 import re
@@ -20,7 +22,14 @@ from app.vault.files import ordinary
 from app.vault.types import StorageUnavailable
 
 
-ORIGIN = "https://github.com/poetaservus/orsi-desktop.git"
+REPOSITORY_ID = 1483823659
+FETCH_URLS = {name: f"https://github.com/{name}.git" for name in (
+    "poetaservus/orsi-desktop", "Balogh-System-Works/orsi-desktop",
+)}
+ORIGINS = {prefix + name.lower() for name in FETCH_URLS
+           for prefix in ("https://github.com/", "git@github.com:", "ssh://git@github.com/")}
+MAX_METADATA = 64 * 1024
+IDENTITY_FAILED = "Update blocked. Could not verify the official GitHub repository. Check GitHub access and retry later."
 MAIN = "refs/remotes/origin/main"
 OID = re.compile("[0-9a-f]{40}")
 HELPER = "packaging/update-desktop.ps1"
@@ -40,6 +49,49 @@ _checking = Lock()
 
 class UpdateError(Exception):
     """Fixed public messages only. Never display Git stderr, URLs from config or local paths."""
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return fields
+
+
+def _verified_endpoint():
+    """Resolve the same public repository afresh before each fetch, including maintenance."""
+    try:
+        # A direct connection has no redirect, proxy, cookie or credential handlers.
+        connection = HTTPSConnection("api.github.com", timeout=10)
+        try:
+            connection.request("GET", f"/repositories/{REPOSITORY_ID}", headers={
+                "User-Agent": "ORSI-Desktop-Updater", "Accept": "application/vnd.github+json",
+                "Cache-Control": "no-cache",
+            })
+            with connection.getresponse() as response:
+                if response.status in (403, 429):
+                    raise UpdateError("GitHub API access is restricted or rate limited. Try updating later.")
+                if response.status != 200 or response.headers.get_content_type() != "application/json":
+                    raise UpdateError(IDENTITY_FAILED)
+                expected = response.length
+                body = response.read(MAX_METADATA + 1)
+                if len(body) > MAX_METADATA or (expected is not None and len(body) != expected):
+                    raise UpdateError(IDENTITY_FAILED)
+        finally:
+            connection.close()
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+    except (OSError, HTTPException, ValueError, RecursionError):
+        raise UpdateError(IDENTITY_FAILED) from None
+
+    if (not isinstance(data, dict) or type(data.get("id")) is not int or data["id"] != REPOSITORY_ID
+            or data.get("private") is not False or data.get("fork") is not False
+            or data.get("visibility") != "public" or data.get("default_branch") != "main"):
+        raise UpdateError(IDENTITY_FAILED)
+    # Never pass a URL supplied by the API or local Git configuration to Git.
+    for name, endpoint in FETCH_URLS.items():
+        if data.get("full_name") == name and data.get("clone_url") == endpoint:
+            return endpoint
+    raise UpdateError(IDENTITY_FAILED)
 
 
 @dataclass(frozen=True)
@@ -160,10 +212,11 @@ class Checkout:
         if (Path(self.run("rev-parse", "--show-toplevel")) != root or
                 Path(self.run("rev-parse", "--absolute-git-dir")) != self.meta):
             raise UpdateError(UNAVAILABLE)
-        urls = self.run("config", "--local", "--get-all", "remote.origin.url", optional=True)
-        if urls.rstrip("/").removesuffix(".git").casefold() not in {
-                ORIGIN[:-4], "git@github.com:poetaservus/orsi-desktop", "ssh://git@github.com/poetaservus/orsi-desktop"}:
-            raise UpdateError("Update blocked. Verify that origin points to github.com/poetaservus/orsi-desktop.")
+        # NUL delimiters keep multiple values and embedded newlines unambiguous.
+        urls = self.run("config", "--local", "-z", "--get-all", "remote.origin.url", optional=True)
+        origin = urls.removesuffix("\0").removesuffix("/").removesuffix(".git")
+        if not origin.isascii() or origin.lower() not in ORIGINS:
+            raise UpdateError("Update blocked. Verify that origin points to the official O.R.S.I. repository.")
         if self.run("symbolic-ref", "-q", MAIN, optional=True):
             raise UpdateError("Update blocked. Review the redirected origin/main tracking reference.")
 
@@ -219,7 +272,7 @@ class Checkout:
         known = self.run("rev-parse", "--verify", "--quiet", MAIN, optional=True)
         tips = ["--negotiation-tip=" + known] if OID.fullmatch(known) else []
         self.run("fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-                 "--no-auto-maintenance", *tips, ORIGIN, "+refs/heads/main:" + MAIN,
+                 "--no-auto-maintenance", *tips, _verified_endpoint(), "+refs/heads/main:" + MAIN,
                  config=() if tips else ("-c", "fetch.negotiationAlgorithm=noop"))
         return self.revision(MAIN)
 

@@ -12,12 +12,10 @@ Allow 2 GiB of free space for downloads, temporary staging, and the cloud runtim
 
 ## Update a Git clone
 
-Versions released before `ORSI.exe` may block this new file during an in-app update. For a clean clone on `main` with the original upstream, close O.R.S.I. and run `git pull --ff-only` once to pick up launcher support.
-
-Use a regular Windows checkout of [poetaservus/orsi-desktop](https://github.com/poetaservus/orsi-desktop) with its own `.git` folder, a clean `main` branch and the original `origin`. Source ZIPs, linked worktrees and exported portable nodes do not support in-app updates. The app uses bundled Git. You need no terminal or system Git for this workflow.
+Use a regular Windows checkout of [poetaservus/orsi-desktop](https://github.com/poetaservus/orsi-desktop) with its own `.git` folder, a clean `main` branch and a single official `origin`. The updater accepts HTTPS, `git@github.com:` and `ssh://git@github.com/` origins for both the current owner and the planned Balogh System Works organization. It leaves your remote unchanged. Source ZIPs, linked worktrees and exported portable nodes do not support in-app updates. The app uses bundled Git. You need no terminal or system Git for this workflow.
 
 1. Open **Settings → About**. The version shows the installed revision when available. **Not checked** means no comparison has run.
-2. Select **Check for updates**. Git contacts GitHub directly over public HTTPS, downloads repository objects and refreshes `origin/main`. The app compares revisions locally. Checking leaves the branch, application files, runtime and profile alone.
+2. Select **Check for updates**. Before each fetch, including the maintenance recheck, O.R.S.I. makes an anonymous HTTPS request to `api.github.com` for repository ID `1483823659`. It checks the public repository identity and selects the matching official HTTPS address. Git downloads repository objects and refreshes `origin/main`. The app compares revisions locally. Checking leaves the branch, application files, runtime and profile alone.
 3. Review the current and available revisions, incoming count and up to eight recent commit summaries. Finish tasks and voice sessions and save other work. Choose **Update and restart** and confirm. Cancel leaves the app open.
 4. Leave the maintenance window open. The app closes normally and releases the profile. Windows PowerShell rechecks GitHub, fast-forwards to the exact approved commit and runs the launcher's runtime verification. Changed dependencies may require the same downloads and disk space as setup. After verification, `ORSI.cmd` opens the desktop with normal profile selection and sign-in. A locked profile still requires unlocking.
 
@@ -25,10 +23,33 @@ O.R.S.I. never checks automatically, sends update telemetry or uses a model for 
 
 ### If an update stops
 
+- **Repository verification failed.** Check access to `api.github.com` and `github.com`. Wait before retrying a rate-limited request. The updater refuses redirects and cannot fetch when GitHub's identity response is unavailable or unexpected. If the identity differs, stop and contact a maintainer.
 - **Blocked before installation.** Verify the origin and branch. Finish other Git operations, setup or updates. Have local edits, untracked files, unusual Git settings, protected paths or diverging history reviewed. Preserve your work. The app never switches branches, stashes, discards edits or rolls back data.
 - **Connection failed or revision changed.** Check GitHub access and check again to review the latest revision. For missing bundled Git, close the app and reopen `ORSI.cmd`.
 - **Interrupted or locked files.** Wait for the maintenance window to finish and close programs using the folder. The local text file `.git/orsi-update` records the previous revision, approved revision and last completed stage. Nothing resumes automatically. For `approved` or `closed`, check that the checkout is clean and at either recorded revision before retrying. If Git reports partial changes or a stale lock, preserve the folder and get help reviewing the checkout before restarting. Avoid a hard reset or cleanup.
 - **Setup or restart failed.** For `updated`, check disk space, network access and `runtime/.bootstrap/install.log`, then open `ORSI.cmd` to retry runtime verification. For `verified` or `launched`, reopen the same launcher if the app did not appear. Keep your existing profile and recovery material. Never create a replacement profile as a repair step.
+
+### Recover a clone that missed an updater change
+
+Older versions may reject the addition of `ORSI.exe` or fail to follow the planned ownership move. Changing `origin` alone cannot fix those versions. Use this one-time procedure only for a standard, trusted clone. Run each step separately in PowerShell in the installation folder with Git available. Stop on any error or unexpected result.
+
+1. Close O.R.S.I. and wait for maintenance and setup to finish. Check the interruption guidance above. Preserve your existing installation, profiles, credentials, recovery material, workspace, models and runtime. Check that you have a current secure backup of important data. Never share credentials or private diagnostics.
+2. Run `git status --short --branch`, `git remote get-url --all origin` and `git rev-parse HEAD`. Record the current revision. Continue only on a clean `main` with one official origin and no local commits, unfinished operations, custom hooks or URL rewrites. For local work, unusual Git settings or uncertainty, leave everything in place and get help reviewing the checkout.
+3. Open [GitHub's repository identity record](https://api.github.com/repositories/1483823659) directly. Check that the address did not redirect, `id` is `1483823659`, `private` and `fork` are false, and `default_branch` is `main`. Match `full_name` and `clone_url` to **one** row below. Stop if unavailable or inconsistent. Set `$source` to that row's exact URL in single quotes. On that same GitHub repository, review the latest `main` commit and record its full 40-character hash.
+
+   | Official full name | Direct fetch URL |
+   | --- | --- |
+   | `poetaservus/orsi-desktop` | `https://github.com/poetaservus/orsi-desktop.git` |
+   | `Balogh-System-Works/orsi-desktop` | `https://github.com/Balogh-System-Works/orsi-desktop.git` |
+
+4. Fetch without following redirects or changing your configured remote. Cancel any credential prompt. Continue only if the fetch succeeds.
+
+   ```powershell
+   git -c http.followRedirects=false -c credential.helper= -c core.hooksPath=NUL -c fetch.fsckObjects=true fetch --no-tags --no-recurse-submodules $source refs/heads/main
+   ```
+
+5. Run `$target = git rev-parse --verify 'FETCH_HEAD^{commit}'` and display `$target`. Require an exact match with the hash you reviewed. Run `git rev-list --left-right --count "HEAD...$target"` and require zero on the left. Review `git diff --name-status HEAD $target`. Stop if any change overlaps local files, ignored data, profiles, credentials, workspace, models or runtime storage. Manual Git operations bypass the app's path checks.
+6. Only after approving those changes, run `git -c core.hooksPath=NUL merge --ff-only --no-edit --no-autostash --no-overwrite-ignore $target`. If blocked, preserve the folder and seek help. Confirm `git rev-parse HEAD` equals `$target` and the checkout is clean. Run `.\ORSI.cmd --verify-bootstrap` and, on success, reopen `.\ORSI.cmd` with your existing profile. Check for updates again in **Settings → About**.
 
 ## Troubleshoot setup
 

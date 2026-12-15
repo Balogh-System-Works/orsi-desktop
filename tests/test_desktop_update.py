@@ -1,4 +1,7 @@
-"""Windows-only maintenance tests. All fetches are redirected to a tiny local fixture."""
+"""Windows-only maintenance tests. Simulated GitHub responses and a tiny local Git fixture."""
+from http.client import HTTPResponse
+from io import BytesIO
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -22,6 +25,34 @@ from app.state.storage import JsonStore
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows source maintenance")
 GIT = update.bundled_git_executable(PATHS.root)
+LEGACY = "poetaservus/orsi-desktop"
+FUTURE = "Balogh-System-Works/orsi-desktop"
+OLD_URL = f"https://github.com/{LEGACY}.git"
+NEW_URL = f"https://github.com/{FUTURE}.git"
+
+
+def metadata(name=LEGACY, **changes):
+    fields = {"id": 1483823659, "full_name": name, "clone_url": f"https://github.com/{name}.git",
+              "private": False, "fork": False, "visibility": "public", "default_branch": "main"}
+    return json.dumps({**fields, **changes}).encode()
+
+
+def response(body, status=200, content_type="application/json", extra_length=0):
+    headers = (f"HTTP/1.1 {status} Fixture\r\nContent-Type: {content_type}; charset=utf-8\r\n"
+               f"Content-Length: {len(body) + extra_length}\r\nLocation: https://example.invalid/sensitive\r\n\r\n")
+    sock = Mock()
+    sock.makefile.return_value = BytesIO(headers.encode() + body)
+    result = HTTPResponse(sock)
+    result.begin()
+    return result
+
+
+@pytest.fixture(autouse=True)
+def api(monkeypatch):
+    connection = Mock()
+    connection.return_value.getresponse.side_effect = lambda: response(metadata())
+    monkeypatch.setattr(update, "HTTPSConnection", connection)
+    return connection
 
 
 def git(where, *args):
@@ -46,21 +77,27 @@ def commit(root, name="app/change.py", body="incoming"):
     return git(root, "rev-parse", "HEAD")
 
 
-def local_transport(monkeypatch, remote):
+@pytest.fixture
+def fetches():
+    return []
+
+
+def local_transport(monkeypatch, remote, fetches):
     original = update.Checkout.run
     def run(self, *args, **kwargs):
         if args[0] == "fetch":
-            assert update.ORIGIN in args and self.env["GIT_ALLOW_PROTOCOL"] == "https"
+            assert args[-2] in (OLD_URL, NEW_URL) and self.env["GIT_ALLOW_PROTOCOL"] == "https"
+            fetches.append(args[-2])
             assert self.env["GIT_TERMINAL_PROMPT"] == "0" and "OPENAI_API_KEY" not in self.env
             self.env["GIT_ALLOW_PROTOCOL"] = "file"
-            args = [str(remote) if item == update.ORIGIN else item for item in args]
+            args = [*args[:-2], str(remote), args[-1]]
         return original(self, *args, **kwargs)
     monkeypatch.setattr(update.Checkout, "run", run)
     monkeypatch.setattr(update, "bundled_git_executable", lambda root: GIT)
 
 
 @pytest.fixture
-def repo(tmp_path, monkeypatch):
+def repo(tmp_path, monkeypatch, fetches):
     remote, root = tmp_path / "upstream", tmp_path / "source folder"
     remote.mkdir()
     git(remote, "init", "-b", "main")
@@ -86,20 +123,125 @@ exit 0
     git(remote, "add", ".")
     git(remote, "commit", "-m", "baseline")
     git(tmp_path, "clone", "--no-local", str(remote), str(root))
-    git(root, "remote", "set-url", "origin", update.ORIGIN)
+    git(root, "remote", "set-url", "origin", OLD_URL)
     for name in ("runtime/python/python.exe", "runtime/python/pythonw.exe", "runtime/.bootstrap/install.lock",
                  "profiles/one/vault", "state/profile_locator_v1.json", "workspace/notes", "config/api.local.json"):
         put(root, name)
-    local_transport(monkeypatch, remote)
+    local_transport(monkeypatch, remote, fetches)
     return root, remote
 
 
-def test_zip_never_starts_git(tmp_path, monkeypatch):
+def test_zip_never_starts_git(tmp_path, monkeypatch, api):
     run = Mock()
     monkeypatch.setattr(update, "start_owned_process", run)
     with pytest.raises(update.UpdateError, match="ZIP"):
         update.check(tmp_path)
     run.assert_not_called()
+    api.assert_not_called()
+
+
+@pytest.mark.parametrize("name", [LEGACY, FUTURE])
+@pytest.mark.parametrize("form", ["https://github.com/{}.git", "https://github.com/{}/",
+                                  "git@github.com:{}.git", "ssh://git@github.com/{}"])
+def test_official_origins_before_and_after_transfer(repo, api, fetches, name, form):
+    root, _ = repo
+    origin = form.format(name)
+    git(root, "remote", "set-url", "origin", origin)
+    api.return_value.getresponse.side_effect = [response(metadata()), response(metadata(FUTURE))]
+    assert update.check(root).count == 0
+    assert update.check(root).count == 0
+    assert fetches == [OLD_URL, NEW_URL]
+    assert git(root, "config", "--get-all", "remote.origin.url") == origin
+
+
+@pytest.mark.parametrize("origin", [
+    "https://github.com/fork/orsi-desktop", "git@github.com:Balogh-System-Works/another",
+    "https://github.com.example.invalid/" + LEGACY, "https://user@github.com/" + FUTURE,
+    "ssh://git@github.com:22/" + FUTURE, "http://github.com/" + LEGACY, NEW_URL + "?ref=main",
+    OLD_URL + "\n", "https://github.com/Balogh-System-WorKs/orsi-desktop", None,
+])
+def test_untrusted_or_multiple_origins_never_contact_github(repo, api, origin):
+    root, _ = repo
+    if origin is None:
+        git(root, "config", "--add", "remote.origin.url", NEW_URL)
+    else:
+        git(root, "config", "remote.origin.url", origin)
+    with pytest.raises(update.UpdateError, match="origin"):
+        update.check(root)
+    api.assert_not_called()
+
+
+def test_anonymous_direct_lookup(api, monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "sensitive")
+    monkeypatch.setenv("HTTPS_PROXY", "https://example.invalid/sensitive")
+    assert update._verified_endpoint() == OLD_URL
+    api.assert_called_once_with("api.github.com", timeout=10)
+    api.return_value.request.assert_called_once_with("GET", "/repositories/1483823659", headers={
+        "User-Agent": "ORSI-Desktop-Updater", "Accept": "application/vnd.github+json", "Cache-Control": "no-cache",
+    })
+    api.return_value.close.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308, 403, 404, 429, 503])
+def test_http_errors_never_follow_or_fall_back(api, status):
+    api.return_value.getresponse.side_effect = [response(metadata(), status)]
+    with pytest.raises(update.UpdateError) as error:
+        update._verified_endpoint()
+    assert ("rate limited" in str(error.value)) == (status in (403, 429))
+    assert "sensitive" not in str(error.value)
+    api.assert_called_once()
+    api.return_value.request.assert_called_once()
+    api.return_value.close.assert_called_once()
+
+
+@pytest.mark.parametrize("body", [
+    metadata(id=1), metadata(id="1483823659"), metadata(id=1483823659.0), metadata(private=True),
+    metadata(fork=True), metadata(visibility="private"), metadata(default_branch="other"),
+    metadata("fork/orsi-desktop"), metadata(FUTURE, clone_url=OLD_URL),
+    metadata(clone_url="https://example.invalid/sensitive"), metadata(full_name=[]),
+    b'{"id":1,' + metadata()[1:], b'{}', b'[]', b'{"id":', b'\xff', b'[' * 2000,
+    metadata() + b' ' * update.MAX_METADATA,
+], ids=["id", "string", "float", "private", "fork", "visibility", "branch", "owner", "inconsistent",
+        "external", "type", "duplicate", "missing", "array", "json", "utf8", "depth", "size"])
+def test_unverified_metadata_blocks_fetch(api, body):
+    api.return_value.getresponse.side_effect = [response(body)]
+    checkout = Mock()
+    checkout.run.return_value = ""
+    with pytest.raises(update.UpdateError, match="verify") as error:
+        update.Checkout.fetch(checkout)
+    assert "sensitive" not in str(error.value)
+    assert [call.args[0] for call in checkout.run.call_args_list] == ["rev-parse"]
+
+
+@pytest.mark.parametrize("problem", ["timeout", "connection", "protocol", "truncated", "content-type"])
+def test_identity_transport_failure_is_closed_and_redacted(api, problem):
+    failures = {"timeout": TimeoutError("sensitive"), "connection": OSError("sensitive"),
+                "protocol": update.HTTPException("sensitive")}
+    if problem in failures:
+        api.return_value.getresponse.side_effect = failures[problem]
+    elif problem == "truncated":
+        api.return_value.getresponse.side_effect = [response(metadata(), extra_length=1)]
+    else:
+        api.return_value.getresponse.side_effect = [response(metadata(), content_type="text/html")]
+    with pytest.raises(update.UpdateError) as error:
+        update._verified_endpoint()
+    assert str(error.value) == update.IDENTITY_FAILED
+    api.return_value.close.assert_called_once()
+
+
+def test_identity_change_at_apply_preserves_checkout(repo, api, fetches, monkeypatch):
+    root, remote = repo
+    commit(remote)
+    approved = update.check(root)
+    api.return_value.getresponse.side_effect = [response(metadata(FUTURE, id=1))]
+    update.check(root, approved=approved)
+    monkeypatch.setattr(update, "maintenance_active", lambda root: True)
+    put(root, ".git/orsi-update", f"{approved.current} {approved.target} closed")
+    with pytest.raises(update.UpdateError, match="verify"):
+        update.maintain(root, "apply", approved.current, approved.target)
+    assert fetches == [OLD_URL] and api.call_count == 2
+    assert git(root, "rev-parse", "HEAD") == approved.current
+    assert (root / "profiles/one/vault").read_text() == "synthetic"
 
 
 def test_checkout_and_packed_revision(repo):
@@ -116,7 +258,7 @@ def test_checkout_and_packed_revision(repo):
     ("rewrite", "configuration"), ("busy", "Git operation"), ("custom-profile", "protected"),
     ("redirected", "redirected"),
 ])
-def test_local_blockers_never_fetch(repo, monkeypatch, condition, expected):
+def test_local_blockers_never_fetch(repo, monkeypatch, condition, expected, api):
     root, _ = repo
     fetch = Mock(side_effect=AssertionError)
     monkeypatch.setattr(update.Checkout, "fetch", fetch)
@@ -125,7 +267,7 @@ def test_local_blockers_never_fetch(repo, monkeypatch, condition, expected):
     elif condition == "missing":
         monkeypatch.setattr(update, "bundled_git_executable", lambda root: None)
     elif condition == "origin":
-        git(root, "remote", "set-url", "origin", update.ORIGIN + ".other")
+        git(root, "remote", "set-url", "origin", OLD_URL + ".other")
     elif condition == "branch":
         git(root, "switch", "-c", "other")
     elif condition == "dirty":
@@ -143,6 +285,7 @@ def test_local_blockers_never_fetch(repo, monkeypatch, condition, expected):
     with pytest.raises(update.UpdateError, match=expected):
         update.check(root, [root / "app/profile"] if condition == "custom-profile" else ())
     fetch.assert_not_called()
+    api.assert_not_called()
 
 
 @pytest.mark.parametrize("diverged", [True, False])
@@ -166,8 +309,12 @@ def test_protected_and_ignored_collisions(repo, name):
     assert (root / name).read_text() == "keep"
 
 
-def test_preview_apply_and_preserve_profile(repo, monkeypatch):
+@pytest.mark.parametrize("origin", [OLD_URL, NEW_URL])
+def test_preview_apply_and_preserve_profile(repo, monkeypatch, api, fetches, origin):
     root, remote = repo
+    git(root, "remote", "set-url", "origin", origin)
+    if origin == NEW_URL:
+        api.return_value.getresponse.side_effect = lambda: response(metadata(FUTURE))
     old = git(root, "rev-parse", "HEAD")
     commit(remote, name="ORSI.exe", body="<b>first</b>")
     target = commit(remote, body="second")
@@ -184,6 +331,8 @@ def test_preview_apply_and_preserve_profile(repo, monkeypatch):
     update.maintain(root, "apply", old, target)
     put(root, ".git/orsi-update", f"{old} {target} updated")
     update.maintain(root, "verify", old, target)
+    assert fetches == [origin, origin] and api.call_count == 2
+    assert git(root, "config", "--get-all", "remote.origin.url") == origin
     assert (root / "app/change.py").read_text() == "second"
     for name in ("state/profile_locator_v1.json", "profiles/one/vault", "workspace/notes", "config/api.local.json"):
         assert (root / name).read_text() == "synthetic"
@@ -232,6 +381,7 @@ def test_network_failure_is_bounded_and_redacted(repo, monkeypatch, timeout):
     checkout = update.Checkout(root)
     start = update.start_owned_process
     def simulate(command, **kwargs):
+        assert "http.followRedirects=false" in command and "credential.helper=" in command
         return process if "fetch" in command else start(command, **kwargs)
     monkeypatch.setattr(update, "start_owned_process", simulate)
     with pytest.raises(update.UpdateError, match="timed out" if timeout else "GitHub access") as failure:
@@ -253,26 +403,43 @@ def test_maintenance_launch_has_no_profile_or_credentials(tmp_path, monkeypatch)
     assert "OPENAI_API_KEY" not in kwargs["env"] and kwargs["env"]["ORSI_RESTRICTED_LOCAL"] == "1"
 
 
-@pytest.mark.parametrize("failure,stage,calls", [
-    ("setup", "updated", ["verify"]), ("launch", "verified", ["verify", "launch"]),
-    ("verify", "updated", ["verify"]), ("", "launched", ["verify", "launch"]),
+@pytest.mark.parametrize("failure,stage,calls,legacy", [
+    ("setup", "updated", ["verify"], False), ("launch", "verified", ["verify", "launch"], False),
+    ("verify", "updated", ["verify"], False), ("", "launched", ["verify", "launch"], False),
+    ("", "launched", ["verify", "launch"], True),
 ])
-def test_external_process_and_recovery(repo, failure, stage, calls):
+def test_external_process_and_recovery(repo, failure, stage, calls, legacy, api, fetches, monkeypatch):
     root, remote = repo
+    # Install real updater source. Post-merge verification must load the incoming code.
+    module = "app/runtime/desktop_update.py"
+    put(remote, module, (PATHS.root / module).read_text(encoding="utf-8"))
+    git(remote, "add", module)
     # Replace the actual running script too. The PowerShell owner must outlive it.
     commit(remote, update.HELPER, "# replacement script")
+    if legacy:
+        # Simulate the outgoing version's fixed address and absence of an API check.
+        api.side_effect = AssertionError
+        monkeypatch.setattr(update, "_verified_endpoint", lambda: OLD_URL)
+        put(root, "runtime/legacy", "old updater")
     approved = update.check(root)
     record = put(root, ".git/orsi-update", "interrupted")
     assert update.check(root) == approved  # A check cannot resume an interrupted installation.
     assert record.read_text() == "interrupted"
     update.check(root, approved=approved)
+    assert fetches == [OLD_URL, OLD_URL]
+    put(root, "runtime/github.json", metadata(FUTURE).decode())
     put(root, "runtime/fixture.cmd", f'@echo off\n"{sys.executable}" -I -B runtime\\worker.py %5 %6 %7\nexit /b %errorlevel%\n')
     put(root, "runtime/worker.py", """
+import importlib.util
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from app.runtime import desktop_update as u
 root = Path.cwd()
+if sys.argv[1] == 'verify':
+    spec = importlib.util.spec_from_file_location('incoming', root/'app/runtime/desktop_update.py')
+    u = sys.modules['incoming'] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(u)
 assert root.name == 'source folder' and u.maintenance_active(root)
 try:
     u.check(root)
@@ -281,15 +448,28 @@ except u.UpdateError as error:
 else:
     raise AssertionError('maintenance lock not enforced')
 run = u.Checkout.run
+legacy = (root/'runtime/legacy').exists() and sys.argv[1] == 'apply'
+if legacy:
+    u._verified_endpoint = lambda: 'https://github.com/poetaservus/orsi-desktop.git'
+connection = MagicMock()
+reply = connection.return_value.getresponse.return_value.__enter__.return_value
+reply.status = 200
+reply.length = None
+reply.headers.get_content_type.return_value = 'application/json'
+reply.read.return_value = (root/'runtime/github.json').read_bytes()
+u.HTTPSConnection = connection
 def offline(self, *args, **kw):
     if args[0] == 'fetch':
+        expected = 'poetaservus' if legacy else 'Balogh-System-Works'
+        assert args[-2] == f'https://github.com/{expected}/orsi-desktop.git'
         self.env['GIT_ALLOW_PROTOCOL'] = 'file'
-        args = [str(root.parent/'upstream') if arg == u.ORIGIN else arg for arg in args]
+        args = [*args[:-2], str(root.parent/'upstream'), args[-1]]
     return run(self, *args, **kw)
 with patch.object(u, 'bundled_git_executable', return_value=u.bundled_git_executable()), patch.object(u.Checkout, 'run', offline):
     if sys.argv[1] == 'verify' and (root/'runtime/fail-verify').exists():
         sys.exit(1)
     u.maintain(root, *sys.argv[1:])
+    assert connection.call_count == int(sys.argv[1] == 'apply' and not legacy)
 """)
     if failure:
         put(root, "runtime/fail-" + failure)
@@ -300,6 +480,7 @@ with patch.object(u, 'bundled_git_executable', return_value=u.bundled_git_execut
     assert result.returncode == int(bool(failure))
     assert (root / "runtime/calls").read_text().splitlines() == calls
     assert not update.maintenance_active(root)
+    assert git(root, "config", "--get-all", "remote.origin.url") == OLD_URL
     assert (root / "state/profile_locator_v1.json").read_text() == "synthetic"
 
 
