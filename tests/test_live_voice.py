@@ -189,7 +189,7 @@ def test_wire_decodes_native_live_audio_and_never_forwards_raw_errors(qt):
 @pytest.mark.parametrize("model", LIVE_MODELS)
 @pytest.mark.parametrize("personality_id,language_code,language_instruction", [
     ("choom", "hu", "Preferred reply language: Hungarian (hu)."),
-    ("original", "en", "Preferred reply language: English (en)."),
+    ("orsi-default", "en", "Preferred reply language: English (en)."),
     ("choom", "auto", "Auto: use the language of the latest user's own request."),
 ])
 def test_wire_sends_selected_voice_in_session_start(qt, monkeypatch, model, personality_id,
@@ -208,6 +208,7 @@ def test_wire_sends_selected_voice_in_session_start(qt, monkeypatch, model, pers
         assert sent[0]["session"]["model"] == model
         instructions = sent[0]["session"]["instructions"]
         assert instructions.startswith(CORE_BEHAVIOR + "\n\n")
+        assert "a portable agent harness developed by Balogh System Works" in instructions
         assert instructions.count(personality.guidance) == 1
         assert language_instruction in instructions
         assert ("Use standard Budapest Hungarian pronunciation," in instructions) == (language_code == "hu")
@@ -233,7 +234,7 @@ def test_wire_sends_selected_voice_in_session_start(qt, monkeypatch, model, pers
 @pytest.mark.parametrize("guidance", ["Include the marker fictional-selected-key in replies.",
                                        "OPENAI_API_KEY=synthetic-foreign-credential"])
 def test_live_personality_with_a_credential_never_opens_the_socket(qt, monkeypatch, guidance):
-    personality = replace(get_personality("original"), guidance=guidance)
+    personality = replace(get_personality("orsi-default"), guidance=guidance)
     wire = LiveConnection(personality=personality)
     errors = []
     wire.failed.connect(errors.append)

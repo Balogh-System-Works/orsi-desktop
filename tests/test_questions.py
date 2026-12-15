@@ -297,7 +297,7 @@ def test_streaming_and_incomplete_responses_never_show_control_json(tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["local", "cloud"])
-@pytest.mark.parametrize("personality", ["original", "choom"])
+@pytest.mark.parametrize("personality", ["orsi-default", "choom"])
 def test_interview_form_submission_preserves_draft_history_and_policy(app, tmp_path, monkeypatch, mode, personality):
     from tests.test_bounded_edit_recovery import RoomyScriptedModel
     from tests.test_skill_activation import make_service

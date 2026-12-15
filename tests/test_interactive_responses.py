@@ -442,7 +442,7 @@ def test_window_restore_toggle_themes_narrow_geometry_and_literal_labels(app, tm
         window.theme_controller.repository.add({"manifest": {"version": 1, "id": "contrast", "name": "Contrast",
             "background": {"type": "solid", "color": "#ffffff"},
             "palette": {"surface": "#ffffff", "text": "#000000", "text_muted": "#111111", "border": "#000000", "focus": "#000000"}}, "assets": {}})
-        for theme in ("original", "ocean", "conformist", "cyber2077", "contrast"):
+        for theme in ("original", "conformist", "cyber2077", "contrast"):
             window.theme_controller.select(theme)
             for width in (760, 1280):
                 window.resize(width, 850)

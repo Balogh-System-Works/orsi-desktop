@@ -89,7 +89,7 @@ def test_export_uses_committed_public_files_and_never_copies_instance_data(input
     assert (destination / "app/conversation/personalities/choom.md").read_text(encoding="utf-8") == (
         source / "app/conversation/personalities/choom.md").read_text(encoding="utf-8")
     from app.conversation.personality import discover_personalities
-    assert {p.id for p in discover_personalities(destination / "app/conversation/personalities")} == {"orsi-default", "original", "choom", "friendly"}
+    assert {p.id for p in discover_personalities(destination / "app/conversation/personalities")} == {"orsi-default", "choom", "friendly"}
     assert (destination / "Create shortcut.cmd").is_file() and (destination / "tools/create_shortcut.ps1").is_file()
     with zipfile.ZipFile(result["archive"]) as archive:
         assert destination.name + "/state/" in archive.namelist()

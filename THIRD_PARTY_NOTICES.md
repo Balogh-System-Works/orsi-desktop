@@ -168,18 +168,6 @@ under SIL Open Font License 1.1. Its complete notice is bundled at
 `app/ui/assets/themes/2077/fonts/OFL-Saira.txt` and travels with theme exports.
 Source and hash information are recorded in `app/ui/assets/themes/2077/SOURCES.md`.
 
-## An Idea theme: Outfit, Newsreader and Red Hat Mono
-
-An Idea bundles unchanged variable fonts from the official
-[Google Fonts repository](https://github.com/google/fonts/tree/29b4ec6df2522a8aee279414b78a07910b065874/ofl):
-Outfit (Copyright 2021 The Outfit Project Authors), Newsreader (Copyright 2020
-The Newsreader Project Authors), and Red Hat Mono (Copyright 2024 The Red Hat
-Project Authors). Each uses SIL Open Font License 1.1. Complete notices are
-included in `app/ui/assets/themes/an-idea/fonts/OFL-*.txt` and travel with theme
-exports. Pinned download URLs and SHA-256 hashes are in that theme's `SOURCES.md`.
-The gold Send icon, graphite control checkmark, archive-paper layers and
-pre-softened composer shadow are original project artwork.
-
 ## Offline language hints
 
 The portable runtime installs langid 1.1.6 (BSD license), by Marco Lui and

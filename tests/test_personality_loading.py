@@ -66,12 +66,12 @@ def test_bad_additions_are_skipped_without_blocking_valid_files(tmp_path, text, 
 
 
 def test_duplicates_cannot_displace_bundled_identity(tmp_path):
-    (tmp_path / "original.md").write_text("---\nname: Original\n---\nOriginal style.")
+    (tmp_path / "choom.md").write_text("---\nname: Choom\n---\nChoom style.")
     (tmp_path / "orsi-default.md").write_text("---\nname: O.R.S.I.\n---\nDefault style.")
-    for voice in ("original", "orsi-default"):
+    for voice in ("choom", "orsi-default"):
         (tmp_path / f"aaa-{voice}.md").write_text(f"---\nid: {voice}\nname: Impostor\n---\nOther style.")
     assert [(voice.id, voice.guidance) for voice in discover_personalities(tmp_path)] == [
-        ("orsi-default", "Default style."), ("original", "Original style.")]
+        ("orsi-default", "Default style."), ("choom", "Choom style.")]
 
 
 def test_explicit_id_survives_rename_and_loaded_style_is_stable_until_restart(tmp_path):
@@ -96,8 +96,19 @@ def test_legacy_selection_resolves_to_v2_without_rewriting_saved_bytes(tmp_path)
     assert get_personality("choom-v1.0.0") is get_personality("choom")
 
 
+def test_retired_original_uses_default_without_rewriting_or_locking_selection(tmp_path):
+    path = tmp_path / "selection.json"
+    saved = b'{"schema_version":1,"personality_id":"original"}'
+    path.write_bytes(saved)
+    settings = PersonalitySettings(JsonStore(path))
+    assert not settings.load_error and settings.current_id == "orsi-default"
+    assert path.read_bytes() == saved
+    settings.select("choom")
+    assert PersonalitySettings(JsonStore(path)).current_id == "choom"
+
+
 def test_composer_rejects_appending_a_second_voice():
-    composed = with_personality(CORE_INSTRUCTIONS, get_personality("original"))
+    composed = with_personality(CORE_INSTRUCTIONS, get_personality("orsi-default"))
     with pytest.raises(ValueError, match="already contains"):
         with_personality(composed, get_personality("choom"))
 
@@ -161,7 +172,7 @@ def test_round_trip_reaches_real_adapter_bodies_with_history_preserved(tmp_path,
         monkeypatch.setattr(engine, "count_message_tokens", lambda messages: InferenceEngine.count_message_tokens(engine, messages))
     service = ConversationService(engine, ConversationStore(tmp_path / "chat.json"))
     try:
-        for selected in (None, "choom", "original"):
+        for selected in (None, "choom", "orsi-default"):
             if selected is not None:
                 before = service.store.messages()
                 service.select_personality(selected)
@@ -193,7 +204,7 @@ def test_cloud_tool_continuations_keep_selected_voice_and_cache_prefix(tmp_path,
         portable_root=tmp_path, allowed_read_roots=(tmp_path,))
     definitions, permissions = runtime.registry.model_definitions(), runtime.permission_gate
     try:
-        for selected in (None, "choom", "original"):
+        for selected in (None, "choom", "orsi-default"):
             start = len(bodies)
             if selected is not None:
                 service.select_personality(selected)
@@ -222,7 +233,7 @@ def test_cloud_to_local_fallback_preserves_selected_style(tmp_path):
     hybrid = HybridInferenceEngine(local=local, cloud=cloud, default_mode="cloud", fallback_to_local=True)
     service = ConversationService(hybrid, ConversationStore(tmp_path / "chat.json"))
     try:
-        for selected in (None, "choom", "original"):
+        for selected in (None, "choom", "orsi-default"):
             hybrid.set_mode("cloud")
             if selected is not None:
                 service.select_personality(selected)
@@ -258,7 +269,7 @@ def test_local_tool_requests_keep_one_voice(tmp_path, native_tools):
     service = ConversationService(model, ConversationStore(tmp_path / "chat.json"), agent_runtime=runtime,
         portable_root=tmp_path, allowed_read_roots=(tmp_path,))
     try:
-        for i, selected in enumerate((None, "choom", "original")):
+        for i, selected in enumerate((None, "choom", "orsi-default")):
             start = len(model.requests)
             call = ModelCapabilityCall(provider_call_id=f"local-{i}", capability="filesystem.stat", arguments={"path": str(target)})
             model.responses = iter((ModelResponse.calls((call,)), ModelResponse.text("Done")))
@@ -283,7 +294,7 @@ def test_image_requests_share_core_and_selected_voice(tmp_path, monkeypatch):
     engine, client, requests, _ = engine_with_transport(monkeypatch, image_payload())
     service = ConversationService(engine, ConversationStore(tmp_path / "chat.json"))
     try:
-        for selected in (None, "choom", "original"):
+        for selected in (None, "choom", "orsi-default"):
             if selected is not None:
                 service.select_personality(selected)
             assert service.run("Generate an image of a blue circle").generated_images

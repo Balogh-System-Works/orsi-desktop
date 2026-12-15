@@ -152,7 +152,7 @@ def test_complete_encrypted_profile_opens_independently_after_relocation(manager
         assert (moved / "app/conversation/personalities/choom.md").read_bytes() == (
             manager.application_root / "app/conversation/personalities/choom.md").read_bytes()
         from app.conversation.personality import discover_personalities
-        assert {p.id for p in discover_personalities(moved / "app/conversation/personalities")} == {"orsi-default", "original", "choom", "friendly"}
+        assert {p.id for p in discover_personalities(moved / "app/conversation/personalities")} == {"orsi-default", "choom", "friendly"}
         assert copied.vault()._catalog["backups"] == source_catalog["backups"]
         for domain in Domain:
             assert copied.vault().list_paths(domain=domain) == vault.list_paths(domain=domain)

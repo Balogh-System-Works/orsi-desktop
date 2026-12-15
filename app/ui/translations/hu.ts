@@ -5311,6 +5311,10 @@ A tartalékok levonása után fennmarad: {value_9}</translation>
       <translation>Technikai részletek másolása</translation>
     </message>
     <message>
+      <source>Could not load the saved personality. O.R.S.I. is active. Your preference was preserved.</source>
+      <translation>Nem sikerült betölteni a mentett személyiséget. Most az O.R.S.I. aktív. A mentett beállításod megmaradt.</translation>
+    </message>
+    <message>
       <location filename="../main_window.py" line="2299" />
       <extracomment>Hungarian contextual revision, 2 November 2026. Informal singular address; keep identifiers, placeholders and commands literal. Native review pending.</extracomment>
       <source>Could not open this conversation. Saved conversations were preserved.</source>

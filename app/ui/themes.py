@@ -13,7 +13,7 @@ from app.state.storage import JsonStore
 
 
 ASSETS = Path(__file__).with_name("assets")
-BUILTIN_IDS = {"original", "ocean", "conformist", "cyber2077", "an-idea"}
+BUILTIN_IDS = {"original", "conformist", "cyber2077"}
 PALETTE_DEFAULTS = {
     "text": "#dce2ee", "text_muted": "#b1b8c8", "text_disabled": "#777d8b",
     "surface": "#243247", "surface_hover": "#2d4059", "surface_pressed": "#1c2a3f",
@@ -28,7 +28,6 @@ PALETTE_DEFAULTS = {
     "inline_reference": "#3b3c40", "scrollbar": "#657385",
     "error": "#f2a5a5", "success": "#8fcaac",
 }
-# Optional per-surface colors must not enter the legacy Ocean palette.
 OPTIONAL_PALETTE_DEFAULTS = {
     "chart_series_1": "#91bfe0", "chart_series_2": "#8fcaac", "chart_series_3": "#f2a5a5",
     "chart_series_4": "#dbc084", "chart_series_5": "#c2a6ed",
@@ -54,21 +53,6 @@ ICON_FILES = {
 }
 ORIGINAL = {"version": 1, "id": "original", "name": "Original", "palette": {}}
 ORIGINAL_FALLBACK_COLORS = ("#2b3137", "#20262b", "#101214")
-OCEAN = {
-    "version": 1, "id": "ocean", "name": "Ocean", "font": {"family": "Segoe UI"},
-    "background": {"type": "gradient", "colors": ["#071b26", "#103444"], "direction": "diagonal"},
-    "palette": {
-        **PALETTE_DEFAULTS, "text": "#e0f5f4", "text_muted": "#a0c9cb", "text_disabled": "#63858b",
-        "surface": "#163c4a", "surface_hover": "#225464", "surface_pressed": "#12313d",
-        "border": "#3c6a78", "focus": "#8ae0dd", "accent": "#44bbb7", "selection": "#29636b",
-        "selection_text": "#f0ffff", "icon": "#b5e9e5", "settings_top": "#17424f",
-        "settings_bottom": "#0a202d", "composer_top": "#1c4b57", "composer_middle": "#194550",
-        "composer_bottom": "#153e49", "composer_border": "#477980", "composer_text": "#e0f5f4",
-        "placeholder": "#a0c9cb", "user_bubble_top": "#286573ee", "user_bubble_bottom": "#205361ee",
-        "user_bubble_border": "#6bafb980", "user_text": "#edffff", "inline_reference": "#22505b",
-        "scrollbar": "#497e88",
-    },
-}
 _COLOR = re.compile(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?\Z")
 _ID = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 MAX_ASSET = 8 * 1024 * 1024
@@ -292,49 +276,20 @@ def import_folder(path, *, builtin=False):
         raise ThemeError("Could not read theme.json and its referenced assets.") from None
 
 
-class _BundledPackage(dict):
-    """Keep optional public font bytes out of startup until they are needed.
-
-    Consumers still receive the same manifest/assets package. Import validation,
-    export, persistence and Qt preparation use the existing paths.
-    """
-
-    def __init__(self, path):
-        self.path = path
-        manifest = validate_manifest(json.loads(_read_file(path / "theme.json", 64 * 1024).decode("utf-8-sig")), builtin=True)
-        super().__init__(manifest=manifest, assets=None)
-
-    def __getitem__(self, key):
-        if key == "assets" and super().__getitem__("assets") is None:
-            self.update(import_folder(self.path, builtin=True))
-        return super().__getitem__(key)
-
-    def get(self, key, default=None):
-        return self[key] if key in self else default
-
-    def __deepcopy__(self, memo):
-        assets = self["assets"]
-        return deepcopy({"manifest": self["manifest"], "assets": assets}, memo)
-
-
 class ThemeRepository:
     def __init__(self, preferences=None):
         self.preferences = preferences
         self.store = JsonStore(preferences.path.parent / "themes" / "catalog_v1.json") if preferences else None
-        self.packages = {m["id"]: {"manifest": deepcopy(m), "assets": {}} for m in (ORIGINAL, OCEAN)}
+        self.packages = {"original": {"manifest": deepcopy(ORIGINAL), "assets": {}}}
         self.error = ""
         try:
             self.packages["conformist"] = import_folder(ASSETS / "themes" / "conformist", builtin=True)
         except ThemeError:
-            self.error = "Conformist could not be loaded. Original and Ocean remain available."
+            self.error = "Conformist could not be loaded. Original remains available."
         try:
             self.packages["cyber2077"] = import_folder(ASSETS / "themes" / "2077", builtin=True)
         except ThemeError:
             self.error += (" " if self.error else "") + "2077 could not be loaded. Other themes remain available."
-        try:
-            self.packages["an-idea"] = _BundledPackage(ASSETS / "themes" / "an-idea")
-        except (ThemeError, OSError, ValueError):
-            self.error += (" " if self.error else "") + "An Idea could not be loaded. Other themes remain available."
         self._catalog = None
         try:
             if self.store is not None and self.store.path.exists() and self.store.path.stat().st_size > MAX_CATALOG:
@@ -393,7 +348,7 @@ def export_folder(package, destination):
     package = deepcopy(package)
     manifest = package["manifest"]
     manifest["id"] = "my-" + manifest["id"] if manifest["id"] in BUILTIN_IDS else manifest["id"]
-    if manifest["name"] in {"Original", "Ocean", "Conformist", "2077", "An Idea"}:
+    if manifest["name"] in {"Original", "Conformist", "2077"}:
         manifest["name"] = "My " + manifest["name"]
     if not manifest.get("background"):
         artwork = ASSETS / "o.r.s.i_gui_bck.png"

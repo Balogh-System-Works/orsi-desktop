@@ -14,6 +14,7 @@ from app.agent.bootstrap import build_agent_runtime
 from app.conversation.language_detection import detect_language, reply_locale
 from app.conversation.language_messages import _MESSAGES, image_notice, notice
 from app.conversation.orchestrator import ConversationService
+from app.conversation.prompt import CORE_INSTRUCTIONS
 from app.conversation.response_language import RESPONSE_LANGUAGES, with_response_language
 from app.conversation.store import ConversationStore
 from app.inference.protocol import ModelCapabilityCall, ModelResponse, ModelProtocolFailureCode
@@ -41,7 +42,7 @@ def test_catalog_options_render_explicit_policy_and_complete_runtime_notices(lan
         assert image_notice(language.code, 2) not in {"✓", ""}
 
 
-@pytest.mark.parametrize("voice", ["original", "choom"])
+@pytest.mark.parametrize("voice", ["orsi-default", "choom"])
 @pytest.mark.parametrize("code", ["auto", "hu", "nl", "uk", "el"])
 @pytest.mark.parametrize("agent", [False, True])
 def test_real_requests_preserve_skill_guidance_catalog_and_unicode_user_text(tmp_path, voice, code, agent):
@@ -60,7 +61,9 @@ def test_real_requests_preserve_skill_guidance_catalog_and_unicode_user_text(tmp
         service.run(text, skill_name="test-style")
         messages, catalog = model.requests[0]
         assert messages[-1] == {"role": "user", "content": text}
-        assert with_response_language("", code).strip() in messages[0]["content"]
+        core = next(m["content"] for m in messages
+                    if m["role"] == "system" and m["content"].startswith(CORE_INSTRUCTIONS))
+        assert with_response_language("", code).strip() in core
         assert skill_payload(messages)["instructions"] == "Explain accurately in clear prose. Default to English."
         assert catalog == (("filesystem.stat",) if agent else ())
         assert service.store.messages()[0]["content"] == text

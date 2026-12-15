@@ -70,7 +70,8 @@ EXTRA_SOURCES = (
     "Could not save the font selection. Your settings were preserved.",
     "The bundled font is unavailable. The current font is unchanged.",
     "The font preference is unavailable", "Unsupported interface font",
-    # Keep retired meter translations until the shared catalogs are refreshed.
+    # Keep retired translations until the shared catalogs are refreshed.
+    "Saved personality could not be loaded. Original is active; your saved preference is preserved.",
     "{value_0} // {value_1} // Context Window: {value_2}{value_3}%",
     "Estimated conversation use: {value_0} of {value_1} tokens",
     "Estimated next input: {value_0}",

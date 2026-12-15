@@ -103,10 +103,10 @@ def test_selector_remembers_theme_without_touching_draft_or_other_preferences(wi
     cursor.setPosition(5)
     cursor.setPosition(9, QTextCursor.MoveMode.KeepAnchor)
     window.input.setTextCursor(cursor)
-    window.theme_selector.setCurrentIndex(window.theme_selector.findData("ocean"))
+    window.theme_selector.setCurrentIndex(window.theme_selector.findData("conformist"))
     qt.processEvents()
-    assert window.theme_controller.current.identity == "ocean"
-    assert window._preferences_store.load() == before | {"theme_id": "ocean"}
+    assert window.theme_controller.current.identity == "conformist"
+    assert window._preferences_store.load() == before | {"theme_id": "conformist"}
     assert window.input.toPlainText() == "Keep this draft\nAnd its second line"
     assert window.input.textCursor().selectedText() == "this"
     assert window.notifications is not None
@@ -123,11 +123,69 @@ def test_selecting_from_open_dropdown_keeps_settings_usable(window, qt):
     selector = window.theme_selector
     selector.showPopup()
     view = selector.view()
-    view.setCurrentIndex(selector.model().index(selector.findData("ocean"), 0))
+    view.setCurrentIndex(selector.model().index(selector.findData("conformist"), 0))
     QTest.keyClick(view, Qt.Key.Key_Return)
     qt.processEvents()
-    assert selector.currentData() == "ocean" and window.theme_controller.current.identity == "ocean"
+    assert selector.currentData() == "conformist" and window.theme_controller.current.identity == "conformist"
     assert window.settings_panel.isVisible() and window.settings_panel.theme_controls.add.isEnabled()
+
+
+@pytest.mark.parametrize("font", [
+    {"weight": True}, {"weight": 901}, {"greeting": {"file": "../outside.ttf"}},
+    {"code": {"family": 'Bad"; color:red'}}, {"code": {"greeting": {}}},
+    {"greeting": {"url": "https://example.com/font.ttf"}},
+])
+def test_role_fonts_remain_bounded_inert_data(font):
+    with pytest.raises(ThemeError):
+        validate_manifest({"version": 1, "id": "custom", "name": "Custom", "font": font})
+
+
+@pytest.mark.parametrize("background", [
+    {"type": "solid", "color": "#bdb5a6", "finish": "script"},
+    {"type": "solid", "color": "#bdb5a6", "finish": "archive-paper"},
+    {"type": "solid", "color": "#bdb5a6", "texture": "grain.png"},
+    {"type": "solid", "color": "#bdb5a6", "finish": "archive-paper", "atmosphere": "tone.png", "texture": "../grain.png", "shadow": "shadow.png"},
+    {"type": "solid", "color": "#bdb5a6", "finish": "archive-paper", "atmosphere": "tone.png", "texture": "https://example.com/grain.png", "shadow": "shadow.png"},
+    {"type": "solid", "color": "#bdb5a6", "finish": "archive-paper", "atmosphere": "tone.png", "texture": "grain.png", "shadow": "shadow.svg"},
+])
+def test_paper_finish_is_bounded_inert_local_data(background):
+    with pytest.raises(ThemeError):
+        validate_manifest({"version": 1, "id": "custom", "name": "Custom", "background": background})
+
+
+def test_imported_theme_descriptions_are_inert_tooltip_text_and_refresh(qt):
+    window = MainWindow(None, "SYNTHETIC")
+    try:
+        controls = window.settings_panel.theme_controls
+        package = {"manifest": {"version": 1, "id": "description", "name": "Description",
+                   "description": '<img src="file:///do-not-read.png">'}, "assets": {}}
+        window.theme_controller.repository.add(package)
+        controls.refresh()
+        index = window.theme_selector.findData("description")
+        tip = window.theme_selector.itemData(index, Qt.ItemDataRole.ToolTipRole)
+        assert "<img" not in tip and "&lt;img" in tip
+        package["manifest"]["description"] = "Updated description"
+        window.theme_controller.repository.add(package)
+        controls.refresh()
+        assert "Updated description" in window.theme_selector.itemData(index, Qt.ItemDataRole.ToolTipRole)
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("identity", ["an-idea", "ocean"])
+def test_retired_theme_falls_back_without_rewriting_preferences(qt, tmp_path, identity):
+    prefs = JsonStore(tmp_path / "ui.json")
+    prefs.save({"theme_id": identity, "unrelated": 1})
+    before = prefs.path.read_bytes()
+    window = MainWindow(None, "TEST", preferences_store=prefs)
+    try:
+        assert window.theme_selector.findData(identity) == -1
+        assert window.theme_controller.current.identity == "original"
+        assert prefs.path.read_bytes() == before
+        window.theme_controller.select("conformist")
+        assert prefs.load() == {"theme_id": "conformist", "unrelated": 1}
+    finally:
+        window.close()
 
 
 def test_restart_missing_theme_and_unreadable_preferences_preserve_selection(qt, tmp_path):
@@ -145,7 +203,7 @@ def test_restart_missing_theme_and_unreadable_preferences_preserve_selection(qt,
     value = MainWindow(None, "TEST", preferences_store=prefs)
     try:
         with pytest.raises(Exception):
-            value.theme_controller.select("ocean")
+            value.theme_controller.select("conformist")
         assert value.theme_controller.current.identity == "original"
         assert prefs.path.read_text() == "not JSON"
     finally:
@@ -327,7 +385,7 @@ def test_switch_while_streaming_preserves_scroll_timer_and_copy_feedback(window,
     copy = window.chat._message_bands[-1].copy_button
     copy.copy_text("original source")
     timer = copy._feedback_timer.remainingTime()
-    window.theme_controller.select("ocean")
+    window.theme_controller.select("conformist")
     qt.processEvents()
     assert bar.value() == value
     assert not window.chat._follow_tail

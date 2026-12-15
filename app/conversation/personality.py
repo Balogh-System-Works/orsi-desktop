@@ -11,7 +11,7 @@ from yaml.nodes import MappingNode, ScalarNode
 log = logging.getLogger(__name__)
 PERSONALITY_DIRECTORY = Path(__file__).with_name("personalities")
 DEFAULT_PERSONALITY_ID = "orsi-default"
-_BUNDLED_FILES = {f"{DEFAULT_PERSONALITY_ID}.md", "original.md", "choom.md"}
+_BUNDLED_FILES = {f"{DEFAULT_PERSONALITY_ID}.md", "choom.md"}
 MAX_PERSONALITY_BYTES = 32_768
 _ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 

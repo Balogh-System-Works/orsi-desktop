@@ -111,7 +111,7 @@ def themed_stylesheet(widget, source):
     family = controller.family
     if "dialog_surface" in theme.palette:
         source = re.sub(r'image:\s*url\("[^"\n]*/(?:settings_chevron|chevron-up).svg"\);', 'image: none;', source)
-        check = (ASSETS / "themes" / "an-idea" / "icons" / "control-check.svg").as_posix()
+        check = (ASSETS / "control-check.svg").as_posix()
         source = re.sub(r'image:\s*url\("[^"\n]*/assets/check.svg"\);', f'image: url("{check}");', source)
     source = source.replace("font-family: Saira", f'font-family: "{family}"') if family != "Saira" else source
     fonts = theme.font_roles
@@ -288,14 +288,6 @@ def themed_stylesheet(widget, source):
                          f'QWidget#personalProfilePage QLineEdit:focus {{ border-color: {_css(palette["accent"])}; }}'
                          f'QWidget#personalProfilePage QPushButton:focus {{ border-color: {_css(palette["accent"])}; }}'
                          f'QWidget#personalProfilePage QPushButton#loginMore:focus {{ color: {_css(palette["accent"])}; }}')
-            if theme.identity == "an-idea":
-                password = 'QWidget#personalProfilePage QLineEdit[profileUnlockControl="true"]'
-                unlock = 'QWidget#personalProfilePage QPushButton#loginPrimary[profileUnlockControl="true"]'
-                password_focus = _css(color(palette["dialog_input"]).lighter(115))
-                unlock_focus = _css(color(palette["accent"]).lighter(115))
-                rendered += (f'{password}, {unlock} {{ border: none; }}'
-                             f'{password}:focus {{ background: {password_focus}; }}'
-                             f'{unlock}:focus:!pressed {{ background: {unlock_focus}; }}')
     return rendered
 
 

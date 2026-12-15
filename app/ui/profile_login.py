@@ -52,9 +52,6 @@ class ProfileLoginPanel(QFrame):
         self.shutter = None
         if page.compact_login:
             self._center_login_controls(page)
-            if page.manager.encrypted:
-                page.password.setProperty("profileUnlockControl", True)
-                page.unlock_button.setProperty("profileUnlockControl", True)
         font = self.font()
         font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
         font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)

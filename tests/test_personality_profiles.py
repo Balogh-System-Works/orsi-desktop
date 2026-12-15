@@ -29,10 +29,10 @@ from tests.test_vault_controls import PASSWORD
     compact_agent_system_prompt(HostReadScope.PORTABLE_ROOT, ("filesystem.stat",))])
 def test_personality_changes_only_voice_and_preserves_operational_policy(prompt):
     assert "Be stoic" not in prompt and "SELECTED PERSONALITY" not in prompt
-    original = with_personality(prompt, get_personality("original"))
+    choom = with_personality(prompt, get_personality("choom"))
     default = get_personality("orsi-default").guidance
     changed = with_personality(prompt, get_personality("orsi-default"))
-    assert original.removesuffix(get_personality("original").guidance) == changed.removesuffix(default)
+    assert choom.removesuffix(get_personality("choom").guidance) == changed.removesuffix(default)
     assert changed.startswith(prompt) and "Be stoic" not in changed
     assert changed.count(default) == 1
     assert "soul of a poet" in default and "put precision first" in default
@@ -92,7 +92,7 @@ def test_new_chat_restart_and_failed_save_preserve_choice_history_and_preference
         with monkeypatch.context() as patch:
             patch.setattr(settings._store, "save", Mock(side_effect=OSError("synthetic private error")))
             with pytest.raises(OSError):
-                service.select_personality("original")
+                service.select_personality("orsi-default")
         assert settings.current_id == "choom" and path.read_bytes() == saved
         service.new_session()
         assert settings.current_id == "choom"
@@ -101,7 +101,7 @@ def test_new_chat_restart_and_failed_save_preserve_choice_history_and_preference
         service._run_lock.acquire()
         try:
             with pytest.raises(RuntimeError, match="current response"):
-                service.select_personality("original")
+                service.select_personality("orsi-default")
         finally:
             service._run_lock.release()
         with pytest.raises(ValueError):
@@ -109,11 +109,11 @@ def test_new_chat_restart_and_failed_save_preserve_choice_history_and_preference
     finally:
         service.shutdown()
     with pytest.raises(RuntimeError, match="closed"):
-        service.select_personality("original")
+        service.select_personality("orsi-default")
     restored = PersonalitySettings(JsonStore(path))
     assert restored.current_id == "choom"
-    restored.select("original")
-    assert PersonalitySettings(JsonStore(path)).current == get_personality("original")
+    restored.select("orsi-default")
+    assert PersonalitySettings(JsonStore(path)).current == get_personality("orsi-default")
 
 
 @pytest.mark.parametrize("encrypted", [False, True])
@@ -155,13 +155,13 @@ def test_larger_personality_is_counted_and_never_expands_actual_context_limit(tm
         service.shutdown()
 
 
-@pytest.mark.parametrize("payload", [b"null", b"not JSON", b'{"schema_version":true,"personality_id":"original"}',
-    b'{"schema_version":2,"personality_id":"original"}', b'{"schema_version":1,"personality_id":"missing"}'])
-def test_invalid_saved_preferences_keep_original_chat_and_preserve_bytes(tmp_path, payload):
+@pytest.mark.parametrize("payload", [b"null", b"not JSON", b'{"schema_version":true,"personality_id":"orsi-default"}',
+    b'{"schema_version":2,"personality_id":"orsi-default"}', b'{"schema_version":1,"personality_id":"missing"}'])
+def test_invalid_saved_preferences_use_default_and_preserve_bytes(tmp_path, payload):
     path = tmp_path / "personality.json"
     path.write_bytes(payload)
     settings = PersonalitySettings(JsonStore(path))
-    assert settings.current_id == "original" and settings.load_error
+    assert settings.current_id == "orsi-default" and settings.load_error
     with pytest.raises(ValueError, match="preserved"):
         settings.select("choom")
     assert path.read_bytes() == payload
@@ -188,7 +188,7 @@ def test_general_control_changes_real_request_and_restores_failed_selection(tmp_
         app.processEvents()
         assert selector.isVisible() and selector.isEnabled()
         assert scroll.viewport().rect().contains(selector.rect().translated(selector.mapTo(scroll.viewport(), QPoint())))
-        assert [selector.itemText(i) for i in range(selector.count())] == ["O.R.S.I.", "Choom", "Original"]
+        assert [selector.itemText(i) for i in range(selector.count())] == ["O.R.S.I.", "Choom"]
         window.input.setPlainText("Keep unsent draft")
         selector.setFocus()
         QTest.keyClick(selector, Qt.Key.Key_Down)
@@ -198,16 +198,16 @@ def test_general_control_changes_real_request_and_restores_failed_selection(tmp_
         assert get_personality("choom").guidance in service.inference.requests[-1][0][0]["content"]
         with monkeypatch.context() as patch:
             patch.setattr(settings._store, "save", Mock(side_effect=OSError("synthetic private error")))
-            selector.setCurrentIndex(selector.findData("original"))
+            selector.setCurrentIndex(selector.findData("orsi-default"))
         assert selector.currentData() == settings.current_id == "choom"
         assert "synthetic private error" not in window.chat._messages[-1]._content
         window._set_busy(True)
         assert not selector.isEnabled()
         window._set_busy(False)
         assert selector.isEnabled()
-        selector.setCurrentIndex(selector.findData("original"))
-        service.run("Synthetic original request")
-        assert get_personality("original").guidance in service.inference.requests[-1][0][0]["content"]
+        selector.setCurrentIndex(selector.findData("orsi-default"))
+        service.run("Synthetic default request")
+        assert get_personality("orsi-default").guidance in service.inference.requests[-1][0][0]["content"]
     finally:
         window.close()
         app.processEvents()

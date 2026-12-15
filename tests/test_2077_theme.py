@@ -48,7 +48,7 @@ def test_missing_2077_does_not_hide_other_builtins(monkeypatch):
 
     monkeypatch.setattr(themes, "import_folder", missing)
     repository = ThemeRepository()
-    assert set(repository.packages) == {"original", "ocean", "conformist", "an-idea"}
+    assert set(repository.packages) == {"original", "conformist"}
     assert "2077 could not be loaded" in repository.error
 
 
@@ -145,25 +145,7 @@ def test_2077_switch_away_back_and_restart_preserve_draft_and_preferences(qt, tm
         qt.processEvents()
 
 
-def test_optional_roles_preserve_ocean_control_and_switch_colors(qt):
-    window = MainWindow(None, "SYNTHETIC")
-    try:
-        window.theme_controller.select("ocean", persist=False)
-        window.show()
-        window.settings_panel.show()
-        qt.processEvents()
-        assert window.greeting_input.palette().color(QPalette.ColorRole.Text).name() == "#e0f5f4"
-        switch = NotificationSwitch(window.settings_panel)
-        for checked, track in ((False, "#3c6a78"), (True, "#44bbb7")):
-            switch.setChecked(checked)
-            picture = switch.grab().toImage()
-            assert picture.pixelColor(22, 12).name() == track
-    finally:
-        window.close()
-        qt.processEvents()
-
-
-@pytest.mark.parametrize("theme", ["original", "ocean", "conformist", "cyber2077"])
+@pytest.mark.parametrize("theme", ["original", "conformist", "cyber2077"])
 def test_profile_containers_are_outline_only_in_2077(qt, theme):
     from PySide6.QtCore import QPoint
     from PySide6.QtWidgets import QFrame, QLineEdit, QListWidget, QWidget

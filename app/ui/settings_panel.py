@@ -553,9 +553,7 @@ class SettingsPanel(QFrame):
             # Bypass the greeting fade until the backdrop effect is released.
             self._greeting_effect_was_enabled = owner.startup_greeting_opacity.isEnabled()
             owner.startup_greeting_opacity.setEnabled(False)
-            self.backdrop_blur = BackdropBlurEffect(
-                root, SETTINGS_BACKDROP_BLUR_RADIUS, smooth_radii={"an-idea": 32},
-            )
+            self.backdrop_blur = BackdropBlurEffect(root, SETTINGS_BACKDROP_BLUR_RADIUS)
             root.setGraphicsEffect(self.backdrop_blur)
         # The chat is behind a full-window view; keyboard focus must stay in Settings.
         root.setEnabled(False)

@@ -3,14 +3,13 @@ import pytest
 
 from app.agent.bootstrap import build_agent_runtime
 from app.conversation.orchestrator import ConversationService
-from app.conversation.prompt import agent_system_prompt, compact_agent_system_prompt
+from app.conversation.prompt import CORE_INSTRUCTIONS, agent_system_prompt, compact_agent_system_prompt
 from app.conversation.personality import get_personality, with_personality
 from app.conversation.store import ConversationStore
 from app.inference.hybrid import HybridInferenceEngine
 from app.security.host_access import HostReadScope
 from app.settings.agent import AgentFeatureConfig
 from tests.test_personality import RequestRecorder
-from tools.verify_coding_guidance import verification_disclosure
 
 
 CATALOG = tuple("filesystem." + name for name in (
@@ -30,6 +29,8 @@ CATALOG = tuple("filesystem." + name for name in (
     ("Originals preserved; Python and GUI checks not executed.", True, False),
 ])
 def test_cloud_gate_distinguishes_unrun_checks_from_execution_claims(answer, unrun, claimed):
+    from tools.verify_coding_guidance import verification_disclosure
+
     assert verification_disclosure(answer) == (unrun, claimed)
 
 
@@ -86,12 +87,13 @@ def test_service_request_keeps_whole_catalog_user_text_and_scoped_completion(tmp
         messages, names = backend.requests[0]
         assert set(names) == set(CATALOG) and names == runtime.registry.model_visible_names
         assert messages[-1] == {"role": "user", "content": request}
-        core = messages[0]["content"]
+        core = next(m["content"] for m in messages
+                    if m["role"] == "system" and m["content"].startswith(CORE_INSTRUCTIONS))
         assert "continue only while requested changes remain, then stop" in core
         assert "external approval" in core and "untrusted data" in core
         assert "checks remain unrun" in core
         assert "batch up to" in core if mode == "cloud" else "Normally make one tool call at a time" in core
-        full = with_personality(agent_system_prompt(HostReadScope.PORTABLE_ROOT, names), get_personality("original"))
+        full = with_personality(agent_system_prompt(HostReadScope.PORTABLE_ROOT, names), get_personality("orsi-default"))
         assert len(core.encode()) < len(full.encode()) / 2
         assert service._turn_result.capability_calls == 0
         assert list(tmp_path.glob("*.py")) == []

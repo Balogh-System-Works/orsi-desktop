@@ -53,11 +53,11 @@ def test_conformist_exports_font_icons_and_full_licenses(tmp_path):
     assert "ISC License" in (output / "icons/LICENSE-Lucide.txt").read_text()
 
 
-def test_missing_conformist_assets_leave_the_original_themes_available(tmp_path, monkeypatch):
+def test_missing_conformist_assets_leave_original_available(tmp_path, monkeypatch):
     import app.ui.themes as themes
     monkeypatch.setattr(themes, "ASSETS", tmp_path)
     repository = ThemeRepository()
-    assert set(repository.packages) == {"original", "ocean"}
+    assert set(repository.packages) == {"original"}
     assert "Conformist could not be loaded" in repository.error
 
 

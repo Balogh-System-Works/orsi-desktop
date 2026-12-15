@@ -40,15 +40,15 @@ class RequestRecorder(InferenceEngine):
 
 
 @pytest.mark.parametrize("mode", ["chat", "conversation", "agent", "compact"])
-@pytest.mark.parametrize("personality_id", ["orsi-default", "original", "choom"])
+@pytest.mark.parametrize("personality_id", ["orsi-default", "choom"])
 def test_personality_survives_request_selection_without_changing_catalog_or_user_text(tmp_path, mode, personality_id):
     # Leave room for the task context and completion assessment while still
     # forcing the compact system prompt (asserted below).
     # Preserve the same synthetic task/review headroom for each voice; production
     # model context limits remain untouched and admission counts the whole prompt.
-    extra_voice_tokens = ceil(max(0, len(get_personality(personality_id).guidance) - len(get_personality("original").guidance)) / 4)
+    voice_tokens = ceil(len(get_personality(personality_id).guidance) / 4)
     language_tokens = ceil(len(with_response_language("", "auto")) / 4)
-    model = RequestRecorder(2250 + extra_voice_tokens + language_tokens if mode == "compact" else 16384)
+    model = RequestRecorder(1880 + voice_tokens + language_tokens if mode == "compact" else 16384)
     runtime = None
     if mode != "chat":
         runtime = build_agent_runtime(model, config=AgentFeatureConfig(filesystem_stat_enabled=True),
@@ -67,6 +67,7 @@ def test_personality_survives_request_selection_without_changing_catalog_or_user
             assert service.run(user_text) == "Rendben."
         messages, catalog = model.requests[0]
         system = next(m["content"] for m in messages if m["role"] == "system" and m["content"].startswith(CORE_INSTRUCTIONS))
+        assert system.startswith("You are O.R.S.I., a portable agent harness developed by Balogh System Works.")
         assert system.count(get_personality(personality_id).guidance) == 1
         assert messages[-1] == {"role": "user", "content": user_text}
         assert service._model_request(capability_turn=mode != "conversation").budget.fits

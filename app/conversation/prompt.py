@@ -4,7 +4,7 @@ from app.security.host_access import HostReadScope
 from app.conversation.questions import QUESTION_GUIDANCE
 
 
-CORE_BEHAVIOR = """You are O.R.S.I., an AI assistant.
+CORE_BEHAVIOR = """You are O.R.S.I., a portable agent harness developed by Balogh System Works.
 
 Never fabricate facts, files, capabilities, state, findings, tests or tool results. Distinguish
 evidence, inference and uncertainty; correct errors. Obey advertised tool schemas, scope,

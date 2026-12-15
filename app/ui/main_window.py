@@ -82,6 +82,7 @@ from app.ui.live_caption import LiveCaption
 from app.voice.ptt import PushToTalk, State as PttState
 from app.voice.models import ENGLISH_PACK, GPT_TRANSCRIBE, LIVE_MODELS
 from app.voice.skills import resolve_spoken_skill
+from app.conversation.personality import DEFAULT_PERSONALITY_ID
 from app.settings.personality import PersonalitySettings
 from app.settings.response_language import ResponseLanguageSettings
 from app.ui.theme_runtime import (ThemeController, apply_theme_style, paint_theme_background,
@@ -1687,7 +1688,7 @@ class MainWindow(QMainWindow):
     def _sync_personality_selector(self, *, busy=None):
         settings = getattr(self.service, "personality_settings", None)
         available = isinstance(settings, PersonalitySettings)
-        selected = "original"
+        selected = DEFAULT_PERSONALITY_ID
         if available:
             try:
                 selected = settings.current_id
@@ -1701,7 +1702,7 @@ class MainWindow(QMainWindow):
         self.personality_selector.setEnabled(bool(available and not busy and not settings.load_error
                                                   and not getattr(self, "_closing", False)))
         self.personality_hint.setText(
-            ui_text('Saved personality could not be loaded. Original is active; your saved preference is preserved.')
+            ui_extra('Could not load the saved personality. O.R.S.I. is active. Your preference was preserved.')
             if available and settings.load_error else
             " · ".join(filter(None, (
                 settings.current.name + (" " + settings.current.version if settings.current.version else ""),

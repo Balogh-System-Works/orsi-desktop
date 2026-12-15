@@ -63,7 +63,7 @@ def test_larger_question_text_wraps_and_stays_reachable_across_themes(app, size)
     fill(panel)
     expected = panel.answer_text()
     try:
-        for theme in ("original", "conformist", "ocean", "original"):
+        for theme in ("original", "conformist", "cyber2077", "original"):
             window.theme_controller.select(theme)
             app.processEvents()
             viewport = panel.scroll.viewport()

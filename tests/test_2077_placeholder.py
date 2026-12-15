@@ -52,8 +52,6 @@ def test_glitch_theme_roundtrip_restores_other_placeholder_styles_exactly(scene,
     assert still(placeholder, 360) == glitch
     window.theme_controller.select("conformist")
     assert still(placeholder, 360) == dots
-    window.theme_controller.select("ocean")
-    assert still(placeholder, 360) == original
     window.theme_controller.select("original")
     assert still(placeholder, 360) == original
 

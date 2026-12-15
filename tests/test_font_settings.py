@@ -84,7 +84,7 @@ def test_each_bundled_family_overrides_themes_and_preserves_text(window, qt, tmp
     stem = FONT_FILES[identity][0].removesuffix(".ttf")
     assert "SIL OPEN FONT LICENSE" in (FONT_DIRECTORY / f"OFL-{stem}.txt").read_text(encoding="utf-8")
     assert window._preferences_store.path.read_bytes() == original
-    for theme in ("conformist", "ocean", "original", "conformist"):
+    for theme in ("conformist", "cyber2077", "original", "conformist"):
         controller.select(theme)
         qt.processEvents()
         assert controller.family == label.font().family() == family

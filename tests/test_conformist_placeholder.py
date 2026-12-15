@@ -71,8 +71,6 @@ def test_switching_themes_restores_the_existing_cloud_visual_exactly(scene, qt):
     window.theme_controller.select("conformist")
     dots = still(placeholder, 2500)
     assert dots != before
-    window.theme_controller.select("ocean")
-    assert still(placeholder, 2500) == before
     window.theme_controller.select("original")
     assert still(placeholder, 2500) == before
 

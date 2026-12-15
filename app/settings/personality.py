@@ -24,13 +24,14 @@ class PersonalitySettings:
                             or type(data["schema_version"]) is not int or data["schema_version"] != 1
                             or not isinstance(data["personality_id"], str)):
                         raise ValueError("Invalid personality preference.")
-                    selected = get_personality(data["personality_id"])
+                    # Retired selections use the default until the next explicit save.
+                    identity = data["personality_id"]
+                    selected = get_personality(DEFAULT_PERSONALITY_ID if identity == "original" else identity)
                     selected.guidance  # Check the installed definition before activating it.
                     self._id = selected.id
             except (OSError, ValueError, TypeError):
-                self._id = "original"
                 self.load_error = True
-                log.warning("Saved personality could not be loaded; Original is active and the preference is preserved.")
+                log.warning("Saved personality could not be loaded; the default is active and the preference is preserved.")
         if self._session is not None:
             self._unregister = self._session.register(clear=self.close)
 

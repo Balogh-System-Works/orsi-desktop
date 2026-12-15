@@ -43,21 +43,16 @@ def gaussian_backdrop(source: QPixmap, radius: float) -> QPixmap:
 class BackdropBlurEffect(QGraphicsBlurEffect):
     """Keep a widget backdrop live while Settings is open."""
 
-    def __init__(self, source, radius, *, smooth=False, smooth_radii=None):
+    def __init__(self, source, radius, *, smooth=False):
         super().__init__(source)
         self.setBlurRadius(radius)
         self.setBlurHints(QGraphicsBlurEffect.BlurHint.QualityHint)
         self._smooth = smooth
-        self._smooth_radii = smooth_radii or {}
         self._blurred_source = None
 
     def draw(self, painter):
         radius = self.blurRadius()
-        if not self._smooth:
-            theme = _theme_identity(self.parent())
-            if theme != "conformist":
-                radius = self._smooth_radii.get(theme)
-        if radius is None:
+        if not self._smooth and not uses_smooth_backdrop(self.parent()):
             self._blurred_source = None
             super().draw(painter)
             return

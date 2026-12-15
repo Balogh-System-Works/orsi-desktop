@@ -31,7 +31,7 @@ def owner(tmp_path):
 
 
 @pytest.mark.parametrize("theme,speed", [
-    ("original", 1.), ("ocean", .5), ("conformist", 2.), ("cyber2077", 4.), ("an-idea", 1.5),
+    ("original", 1.), ("original", .5), ("conformist", 2.), ("cyber2077", 4.), ("conformist", 1.5),
 ])
 def test_shutter_closes_in_panel_color_over_splash_background(qt, tmp_path, monkeypatch, theme, speed):
     manager = owner(tmp_path)
@@ -244,7 +244,7 @@ def test_close_cancels_unlock_before_profile_is_published(qt, tmp_path, monkeypa
         close_controller(qt, controller)
 
 
-@pytest.mark.parametrize("theme", ["original", "ocean", "conformist"])
+@pytest.mark.parametrize("theme", ["original", "cyber2077", "conformist"])
 def test_login_is_minimal_and_remembers_the_theme_after_lock_and_restart(qt, tmp_path, theme):
     manager = owner(tmp_path)
     calls = []
