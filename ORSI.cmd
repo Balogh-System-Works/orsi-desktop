@@ -33,6 +33,7 @@ if errorlevel 1 goto failed
 exit /b 0
 
 :failed
+if /I "%~1"=="--gui" exit /b 1
 echo O.R.S.I. could not start. Review any error shown above.
 echo Setup log, if setup could write it: "%ORSI_ROOT%runtime\.bootstrap\install.log"
 pause

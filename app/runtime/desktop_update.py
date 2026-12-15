@@ -107,7 +107,7 @@ def _source_path(name):
         return False
     if len(parts) > 1:
         return parts[0] in SOURCE or name in DEFAULTS
-    return (name in {"ORSI.cmd", "Create shortcut.cmd", ".gitignore", ".gitattributes", "LICENSE",
+    return (name in {"ORSI.cmd", "ORSI.exe", "Create shortcut.cmd", ".gitignore", ".gitattributes", "LICENSE",
                      "NOTICE", "pyproject.toml"} or bool(re.fullmatch(r"[\w-]+\.md|requirements[-\w]*\.(txt|lock)", name)))
 
 

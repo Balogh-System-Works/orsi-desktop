@@ -169,7 +169,7 @@ def test_protected_and_ignored_collisions(repo, name):
 def test_preview_apply_and_preserve_profile(repo, monkeypatch):
     root, remote = repo
     old = git(root, "rev-parse", "HEAD")
-    commit(remote, body="<b>first</b>")
+    commit(remote, name="ORSI.exe", body="<b>first</b>")
     target = commit(remote, body="second")
     result = update.check(root)
     assert result == update.Revision(old, target, 2, ("second", "<b>first</b>"))

@@ -135,6 +135,28 @@ def test_inventory_rejects_junction(inventory, tmp_path):
         (runtime / "redirect").rmdir()
 
 
+def test_gui_launcher_runs_bootstrap_without_a_visible_console(tmp_path):
+    source = tmp_path / "O.R.S.I. & élan"
+    (source / "packaging").mkdir(parents=True)
+    for name in ("ORSI.exe", "ORSI.cmd"):
+        shutil.copyfile(ROOT / name, source / name)
+    # Probe the same console a native verification child would inherit.
+    (source / "packaging/build-portable-runtime.ps1").write_text("""
+param([switch]$Launch)
+if ($Launch) { & $env:PROBE_PYTHON -I -B probe.py }
+exit 0
+""")
+    (source / "probe.py").write_text("""
+import ctypes
+from pathlib import Path
+window = ctypes.windll.kernel32.GetConsoleWindow()
+Path("visible").write_text(str(ctypes.windll.user32.IsWindowVisible(window)))
+""")
+    subprocess.run([source / "ORSI.exe"], cwd=tmp_path, env=dict(os.environ, PROBE_PYTHON=sys.executable),
+                   check=True, timeout=30)
+    assert (source / "visible").read_text() == "0"
+
+
 def test_source_launcher_reports_incomplete_checkout_from_foreign_directory(tmp_path):
     source = tmp_path / "ORSI source élan"
     (source / "packaging").mkdir(parents=True)

@@ -4,11 +4,15 @@ The public bootstrap targets Windows 11 x64 with Windows PowerShell 5.1 and the 
 
 ## Start O.R.S.I.
 
-Clone `https://github.com/poetaservus/orsi-desktop.git` or extract the source ZIP, then double-click `ORSI.cmd`. The launcher prepares the portable CPython 3.12 runtime and dependencies and then opens the existing profile screen. The installed runtime includes MinGit for agent Git operations. A Git client is only needed in advance if you choose to clone the source. The launcher scopes PowerShell execution policy to its installer process. An enforced organizational policy can still block it.
+Clone `https://github.com/poetaservus/orsi-desktop.git` or extract the source ZIP, then double-click `ORSI.exe`. It runs the same setup and verification as `ORSI.cmd` without showing a terminal. The first download or a repair can take several minutes before the splash appears. Use `ORSI.cmd` for visible progress and diagnostics.
+
+The launcher prepares the portable CPython 3.12 runtime and dependencies and then opens the existing profile screen. The installed runtime includes MinGit for agent Git operations. A Git client is only needed in advance if you choose to clone the source. The launcher scopes PowerShell execution policy to its installer process. An enforced organizational policy can still block it.
 
 Allow 2 GiB of free space for downloads, temporary staging, and the cloud runtime. The first setup or a repair needs HTTPS access to GitHub Releases, PyPI, and the Playwright browser CDN, including their download hosts. Browser preview inspection uses the application-local Chromium shell installed by the launcher. A valid runtime can be reused offline. Online provider, web search, and Live voice features still require network access.
 
 ## Update a Git clone
+
+Versions released before `ORSI.exe` may block this new file during an in-app update. For a clean clone on `main` with the original upstream, close O.R.S.I. and run `git pull --ff-only` once to pick up launcher support.
 
 Use a regular Windows checkout of [poetaservus/orsi-desktop](https://github.com/poetaservus/orsi-desktop) with its own `.git` folder, a clean `main` branch and the original `origin`. Source ZIPs, linked worktrees and exported portable nodes do not support in-app updates. The app uses bundled Git. You need no terminal or system Git for this workflow.
 
@@ -70,6 +74,12 @@ Stopping the O.R.S.I. process abruptly during restore can leave an inactive encr
 To start without the app's cloud connectors or general execution, set ORSI_RESTRICTED_LOCAL=1 in the launch environment for that session. Local inference needs the optional model runtime. Exact permissions and operating-system boundaries are described in [security architecture](security-architecture.md).
 
 ## Develop
+
+To rebuild the unsigned GUI launcher from the repository root, use a Visual Studio Developer Command Prompt with the .NET Framework C# compiler (Roslyn 5.13 for the included build).
+
+```bat
+csc /nologo /target:winexe /platform:x64 /deterministic+ /optimize+ /win32icon:app\ui\assets\orsi-app.ico /out:ORSI.exe packaging\Launcher.cs
+```
 
 The [contributing guide](../CONTRIBUTING.md) describes the focused offline test selection. Review commands before enabling shell tools or running project code supplied by others.
 
