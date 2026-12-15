@@ -463,16 +463,24 @@ class SettingsPanel(QFrame):
         voice.addStretch()
 
         self._heading(about, ui_extra("About"), "")
+        from app.runtime.desktop_update import installed_revision
+        from app.settings.paths import PATHS
+        from app.ui.desktop_update import UpdateControls
+
         build = settings_group(about, "O.R.S.I.")
-        for title, value in (
-            (ui_extra("Version"), _APP_VERSION),
-            (ui_extra("License"), "Apache 2.0"),
-        ):
+
+        def about_row(title, value):
             label = QLabel(value)
             label.setObjectName("settingsLabel")
             label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self._row(build, title, "", label)
+
+        revision = installed_revision(PATHS.root)
+        about_row(ui_extra("Version"), f"{_APP_VERSION} · {revision[:12]}" if revision else _APP_VERSION)
+        self.updates = UpdateControls(window)
+        build.addWidget(self.updates)
+        about_row(ui_extra("License"), "Apache 2.0")
         about.addStretch()
 
     def _future(self, layout, name, description):

@@ -8,6 +8,24 @@ Clone `https://github.com/poetaservus/orsi-desktop.git` or extract the source ZI
 
 Allow 2 GiB of free space for downloads, temporary staging, and the cloud runtime. The first setup or a repair needs HTTPS access to GitHub Releases, PyPI, and the Playwright browser CDN, including their download hosts. Browser preview inspection uses the application-local Chromium shell installed by the launcher. A valid runtime can be reused offline. Online provider, web search, and Live voice features still require network access.
 
+## Update a Git clone
+
+Use a regular Windows checkout of [poetaservus/orsi-desktop](https://github.com/poetaservus/orsi-desktop) with its own `.git` folder, a clean `main` branch and the original `origin`. Source ZIPs, linked worktrees and exported portable nodes do not support in-app updates. The app uses bundled Git. You need no terminal or system Git for this workflow.
+
+1. Open **Settings → About**. The version shows the installed revision when available. **Not checked** means no comparison has run.
+2. Select **Check for updates**. Git contacts GitHub directly over public HTTPS, downloads repository objects and refreshes `origin/main`. The app compares revisions locally. Checking leaves the branch, application files, runtime and profile alone.
+3. Review the current and available revisions, incoming count and up to eight recent commit summaries. Finish tasks and voice sessions and save other work. Choose **Update and restart** and confirm. Cancel leaves the app open.
+4. Leave the maintenance window open. The app closes normally and releases the profile. Windows PowerShell rechecks GitHub, fast-forwards to the exact approved commit and runs the launcher's runtime verification. Changed dependencies may require the same downloads and disk space as setup. After verification, `ORSI.cmd` opens the desktop with normal profile selection and sign-in. A locked profile still requires unlocking.
+
+O.R.S.I. never checks automatically, sends update telemetry or uses a model for updates. GitHub receives ordinary connection and Git protocol information. The updater does not send profile data or credentials. Application source is kept separate from the profile locator, vaults, settings, conversations, custom skills, models and workspace. The updater refuses overlapping changes and leaves profile contents encrypted where applicable.
+
+### If an update stops
+
+- **Blocked before installation.** Verify the origin and branch. Finish other Git operations, setup or updates. Have local edits, untracked files, unusual Git settings, protected paths or diverging history reviewed. Preserve your work. The app never switches branches, stashes, discards edits or rolls back data.
+- **Connection failed or revision changed.** Check GitHub access and check again to review the latest revision. For missing bundled Git, close the app and reopen `ORSI.cmd`.
+- **Interrupted or locked files.** Wait for the maintenance window to finish and close programs using the folder. The local text file `.git/orsi-update` records the previous revision, approved revision and last completed stage. Nothing resumes automatically. For `approved` or `closed`, check that the checkout is clean and at either recorded revision before retrying. If Git reports partial changes or a stale lock, preserve the folder and get help reviewing the checkout before restarting. Avoid a hard reset or cleanup.
+- **Setup or restart failed.** For `updated`, check disk space, network access and `runtime/.bootstrap/install.log`, then open `ORSI.cmd` to retry runtime verification. For `verified` or `launched`, reopen the same launcher if the app did not appear. Keep your existing profile and recovery material. Never create a replacement profile as a repair step.
+
 ## Troubleshoot setup
 
 - **Download failed.** Check the connection to GitHub and PyPI. Reopen `ORSI.cmd` to retry.

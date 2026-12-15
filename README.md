@@ -6,6 +6,8 @@ O.R.S.I. is a portable Windows desktop assistant for chat, document review, and 
 
 Clone the repository or extract the [source ZIP](https://github.com/poetaservus/orsi-desktop/archive/refs/heads/main.zip) to a writable folder, then double-click `ORSI.cmd`. On first launch, it downloads portable Python and the pinned dependencies into `runtime/python` before opening the profile screen. Later launches reuse that runtime.
 
+For a Git clone, open **Settings → About → Check for updates**. Review incoming commits and confirm **Update and restart** to update in place. Checks are manual. See [updates and recovery](docs/getting-started.md#update-a-git-clone).
+
 The source bootstrap targets Windows 11 x64 with built-in Windows PowerShell 5.1. It installs the portable Chromium shell for browser preview inspection and MinGit for agent Git operations. Allow 2 GiB of free space and an internet connection for initial setup. If setup fails, reopen `ORSI.cmd` to retry. Diagnostics are in `runtime/.bootstrap/install.log`. See the [setup guide](docs/getting-started.md) for troubleshooting and optional runtimes.
 
 ## Features

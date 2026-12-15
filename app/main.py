@@ -44,6 +44,9 @@ def main(*, profile_session=None) -> int:
     try:
         if not instance.claim():
             return 0
+        from app.runtime.desktop_update import maintenance_active
+        if maintenance_active(PATHS.root):
+            return 1
         from app.ui.profile_loading import ProfileLoadingCover
         from app.ui.login_appearance import startup_motion_policy
         from app.vault.profiles import ProfileManager
@@ -82,6 +85,18 @@ def main(*, profile_session=None) -> int:
                 owner.shutdown()
         finally:
             instance.close()
+    approved = getattr(owner.window, "pending_update", None)
+    if approved:
+        from PySide6.QtWidgets import QMessageBox
+        from app.runtime.desktop_update import launch_maintenance
+        if result or owner.shutdown_failed or not owner.window._close_complete:
+            QMessageBox.warning(None, "Update stopped", "Shutdown did not finish safely. Reopen ORSI.cmd and check again.")
+            return 1
+        try:
+            launch_maintenance(PATHS.root, approved)
+        except OSError:
+            QMessageBox.warning(None, "Update stopped", "Check Windows PowerShell access, then reopen ORSI.cmd and retry.")
+            return 1
     return result or int(owner.shutdown_failed)
 
 
