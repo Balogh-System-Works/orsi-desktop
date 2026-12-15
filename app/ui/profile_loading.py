@@ -51,11 +51,13 @@ class ProfileBackdrop(QWidget):
 
 
 class ProfileLoadingWindow(ProfileBackdrop):
-    def __init__(self, previous=None, *, geometry=None, policy=None, animate_handoff=True):
+    def __init__(self, previous=None, *, geometry=None, policy=None, animate_handoff=True,
+                 fade_in_ms=_FADE_IN_MS, fade_out_ms=_FADE_OUT_MS):
         super().__init__(None, Qt.WindowType.SplashScreen | Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.WindowStaysOnTopHint)
         self._motion_policy = _policy_snapshot(previous, policy)
-        self._animate_handoff = animate_handoff
+        self._fade_in_ms = fade_in_ms if animate_handoff else 0
+        self._fade_out_ms = fade_out_ms if animate_handoff else 0
         self.setObjectName("profileLoadingWindow")
         self.setWindowTitle(ui_text('O.R.S.I'))
         from app.ui.branding import app_icon
@@ -78,7 +80,7 @@ class ProfileLoadingWindow(ProfileBackdrop):
         self.update()
 
     def present(self, *, paint=True):
-        self.setWindowOpacity(1. if not self._animate_handoff or self._motion_policy.reduced_motion else 0.)
+        self.setWindowOpacity(1. if not self._fade_in_ms or self._motion_policy.reduced_motion else 0.)
         self.show()
         self.raise_()
         self.pulse.start()
@@ -86,7 +88,7 @@ class ProfileLoadingWindow(ProfileBackdrop):
         if paint:
             QApplication.processEvents(_PAINT_EVENTS)
             self.repaint()
-        self._fade_to(1.)
+        self._fade_to(1., self._fade_in_ms)
 
     def dismiss(self, reveal=None):
         try:
@@ -99,20 +101,20 @@ class ProfileLoadingWindow(ProfileBackdrop):
                     QApplication.processEvents(_PAINT_EVENTS)
                     reveal.repaint()
                     QApplication.processEvents(_PAINT_EVENTS)
-                self._fade_to(0.)
+                self._fade_to(0., self._fade_out_ms)
         finally:
             self.pulse.stop()
             self.close()
 
-    def _fade_to(self, opacity):
+    def _fade_to(self, opacity, duration_ms):
         # Profile composition blocks the UI thread. Finish fading in before it
         # starts, then fade out over the replacement view after it is ready.
-        if not self._animate_handoff or self._motion_policy.reduced_motion:
+        if not duration_ms or self._motion_policy.reduced_motion:
             self.setWindowOpacity(opacity)
             return
         loop = QEventLoop()
         animation = QPropertyAnimation(self, b"windowOpacity", self)
-        animation.setDuration(_FADE_IN_MS if opacity else _FADE_OUT_MS)
+        animation.setDuration(duration_ms)
         animation.setStartValue(self.windowOpacity())
         animation.setEndValue(opacity)
         animation.setEasingCurve(QEasingCurve.Type.InOutCubic)

@@ -88,18 +88,15 @@ def test_fast_unlock_waits_for_shutter(qt, tmp_path, monkeypatch, completion):
     manager.lock()
     events = []
 
-    class Cover:
-        def __init__(self, previous, *, animate_handoff):
-            assert not animate_handoff
-
+    class Cover(ProfileLoadingWindow):
         def present(self, *, paint):
+            super().present(paint=paint)
+            assert self.windowOpacity() == 1. and self._fade_out_ms == 400
             events.append(("splash", paint))
 
         def dismiss(self, reveal):
             events.append(("reveal", reveal.isVisible()))
-
-        def deleteLater(self):
-            pass
+            super().dismiss(reveal)
 
     monkeypatch.setattr("app.ui.profile_application.ProfileLoadingWindow", Cover)
     controller = ProfileApplication(qt, manager.application_root, build_synthetic, manager=manager)

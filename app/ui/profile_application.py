@@ -193,12 +193,18 @@ class ProfileApplication(QObject):
         if self._unlock_worker is None or self._shutting_down:
             return
         if not self._close_after_unlock:
-            self._unlock_cover = ProfileLoadingWindow(self.window, animate_handoff=False)
+            # Continue the shutter's backdrop unchanged until the workspace paints.
+            self._unlock_cover = ProfileLoadingWindow(self.window, fade_in_ms=0, fade_out_ms=400)
             # A fast worker can finish during the exit. In that case paint the
             # splash before synchronous application composition blocks Qt.
             self._unlock_cover.present(paint=self._unlock_waiting)
         if self._unlock_waiting and self._unlock_worker is not None:
-            self._finish_unlock()
+            if self._close_after_unlock or self.window.motion_controller.reduced_motion:
+                self._finish_unlock()
+            else:
+                # Let Qt finish the shutter's animation tick before the fade runs
+                # its own event loop. Recheck the worker in case of shutdown.
+                QTimer.singleShot(0, self._unlock_finished)
 
     @Slot()
     def _unlock_finished(self):
