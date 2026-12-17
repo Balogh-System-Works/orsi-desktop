@@ -325,6 +325,7 @@ class _Dictation:
 
 class MainWindow(QMainWindow):
     _follow_up_ready = Signal(object, object)
+    _title_changed = Signal()
     approval_requested = Signal(object)
     gui_language_changed = Signal(str)
 
@@ -423,6 +424,9 @@ class MainWindow(QMainWindow):
         self._question_exit = False
         self._question_context_pending = False
         self._follow_up_ready.connect(self._finish_follow_up, Qt.ConnectionType.QueuedConnection)
+        if getattr(service, "titles", None) is not None:
+            self._title_changed.connect(self._refresh_titles, Qt.ConnectionType.QueuedConnection)
+            service.titles.changed = self._title_changed.emit
         self.approval_requested.connect(self._show_approval, Qt.ConnectionType.QueuedConnection)
         bind_approval = getattr(service, "set_approval_requester", None)
         if callable(bind_approval):
@@ -3416,6 +3420,13 @@ class MainWindow(QMainWindow):
             if not self._history_loaded and self._history_list_thread is None:
                 self._refresh_history()
             self.history_sidebar.search.setFocus()
+
+    @Slot()
+    def _refresh_titles(self):
+        # A page may be opening while the title arrives. Its completion must
+        # refresh the catalog instead of reusing the previously loaded titles.
+        self._history_loaded = False
+        self._refresh_history()
 
     def _refresh_history(self):
         if getattr(self, "_closing", False) or not self.history_button.isEnabled():

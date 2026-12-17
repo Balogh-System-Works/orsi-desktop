@@ -110,10 +110,12 @@ def test_prepared_sidebar_opens_without_listing_and_stays_fresh_while_hidden(app
         window.input.setPlainText("Newest topic")
         window.submit()
         wait_for(lambda: window.thread is None and window._history_list_thread is None)
-        count = len(calls)
-        assert count == 2 and all(thread != app.thread() for thread in calls[1:])
+        # Hidden lists are invalidated without competing with the next turn.
+        assert len(calls) == 1 and not window._history_loaded
         window.history_button.click()
-        assert len(calls) == count and window._history_list_thread is None
+        wait_for(lambda: window._history_list_thread is None)
+        assert len(calls) == 2 and all(thread != app.thread() for thread in calls[1:])
+        assert window._history_loaded
         assert "Newest topic" in window.history_sidebar.list.item(0).text()
         window._clear_profile_view()
         assert not window._history_loaded and window.history_sidebar.list.count() == 0

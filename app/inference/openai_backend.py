@@ -689,13 +689,16 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
 
     def project_follow_up(self, messages, *, cancellation):
         """Use the bound recipient and existing rate limiter without streaming into chat."""
-        return normalize_text_response(self._request(messages, follow_up_token=cancellation))
+        return normalize_text_response(self._request(messages, projection_token=cancellation))
+
+    def project_title(self, messages, *, cancellation):
+        return normalize_text_response(self._request(messages, projection_token=cancellation, title=True))
 
     def _request(self, inputs: list[dict], *, tools: list[dict] | None = None,
                  attachment_estimate: int | None = None, count_only: bool = False,
                  image_generation: bool = False, request_phase: str | None = None,
-                 source_messages=None, follow_up_token=None) -> dict:
-        follow_up = follow_up_token is not None
+                 source_messages=None, projection_token=None, title=False) -> dict:
+        projection = projection_token is not None
         with self._lock:
             self._ensure_open()
             recipient = require_recipient(self)
@@ -707,7 +710,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             except ImportError:
                 raise CloudInferenceError("The OpenAI SDK is missing from this runtime.", code=CloudErrorCode.PROVIDER_UNAVAILABLE) from None
             api_key, observer = self._api_key, self._text_observer
-            cancellation = follow_up_token if follow_up else self._request_cancellation
+            cancellation = projection_token if projection else self._request_cancellation
             pacer = self._rate_pacer
             activity = getattr(self, "_activity_observer", None)
             context_revision = self.context_revision
@@ -733,15 +736,16 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             "max_output_tokens": profile.max_output_tokens,
         }
         effort = profile.reasoning_effort
-        if follow_up:
+        if projection:
             observer = activity = None
-            body["max_output_tokens"] = min(512, profile.max_output_tokens)
+            body["max_output_tokens"] = min(128 if title else 512, profile.max_output_tokens)
             effort = contract.efforts[0]
+            field = "title" if title else "suggestion"
             body["text"] = {"format": {
-                "type": "json_schema", "name": "follow_up", "strict": True,
+                "type": "json_schema", "name": "conversation_title" if title else "follow_up", "strict": True,
                 "schema": {"type": "object", "additionalProperties": False,
-                           "properties": {"suggestion": {"type": ["string", "null"]}},
-                           "required": ["suggestion"]},
+                           "properties": {field: {"type": ["string", "null"]}},
+                           "required": [field]},
             }}
         if contract.efforts != ("none",):
             body["reasoning"] = {"effort": effort}
@@ -773,7 +777,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         phase = 'image_generation' if image_generation else request_phase or current_request_phase()
         phase = phase if phase in {'reply', 'completion_review', 'image_generation', 'context_compaction'} else None
         usage_scope, estimated_input = None, None
-        if turn_id and phase == "reply" and attachment_estimate is None and not count_only and not follow_up:
+        if turn_id and phase == "reply" and attachment_estimate is None and not count_only and not projection:
             # Match the actual wire prefix plus input-shaping options and recipient.
             # Count-only, review, summary and image calls cannot calibrate a reply.
             options = {key: value for key, value in body.items() if key != "input"}
@@ -950,7 +954,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                     failure_reason, safe_code = _stream_error_diagnostic(_error_code(exc.body))
                     log.warning("OpenAI SDK stream error: category=%s code=%s", failure_reason, safe_code)
                     record_stream_failure(log, state, origin="sdk_envelope", reason=failure_reason, code=safe_code)
-                    if (follow_up or phase != "reply" or failure_reason != "provider_unavailable"
+                    if (projection or phase != "reply" or failure_reason != "provider_unavailable"
                             or not state.only_empty_lifecycle_events):
                         raise state.interrupted(failure_reason=failure_reason) from None
                 else:
@@ -981,7 +985,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             measurement.start()
             try:
                 # One deadline includes connection, SDK backoff and stream reads.
-                timeout = min(12, self.config.timeout_seconds) if follow_up else self.config.timeout_seconds
+                timeout = min(12, self.config.timeout_seconds) if projection else self.config.timeout_seconds
                 async with asyncio.timeout(timeout):
                     if cancellation is not None and cancellation.is_cancelled:
                         raise state.interrupted("cancelled")
@@ -1106,7 +1110,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                         runner.image_client = private_sdk_client(openai, api_key=api_key, base_url=self.config.base_url,
                             timeout=self.config.timeout_seconds, max_retries=0, http_client=runner.http_client)
                     client = runner.image_client if image_generation else runner.client
-                    if follow_up and client.max_retries:
+                    if projection and client.max_retries:
                         client = client.with_options(max_retries=0)
                     if not body["stream"]:
                         return await terminal_response(client, body)
@@ -1180,7 +1184,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         cloud_error = None
         payload = None
         try:
-            payload = runner.run(suggestion_request if follow_up else request)
+            payload = runner.run(suggestion_request if projection else request)
             outcome = "completed" if payload.get("status") in {"completed", "counted"} else "incomplete"
             usage = _token_usage(payload)
         except CancelledError:
@@ -1227,7 +1231,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                 token_rate_ceiling=token_ceiling, request_phase=state.request_phase,
                 turn_id=state.turn_id, request_id=state.request_id, terminal_reason=terminal)
             if not count_only:
-                if not follow_up:
+                if not projection:
                     with self._lock:
                         self.last_request_metrics = metrics
                 record_request_metrics(log, metrics, usage)

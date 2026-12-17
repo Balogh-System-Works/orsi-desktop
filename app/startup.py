@@ -304,6 +304,7 @@ def build_application(
             service = ConversationService(
                 inference,
                 store,
+                automatic_titles=True,
                 skill_registry=skill_registry,
                 automatic_skills_enabled=False,
                 agent_runtime=agent_runtime,

@@ -208,6 +208,7 @@ class ConversationService:
         interactive_settings=None,
         voice_settings: VoiceSettings | None = None,
         workspace_switch_settings: WorkspaceSwitchSettings | None = None,
+        automatic_titles: bool = False,
     ):
         if type(automatic_skills_enabled) is not bool:
             raise TypeError("Automatic skill selection must be an explicit boolean.")
@@ -243,6 +244,10 @@ class ConversationService:
         )
         self._irui_requested = False
         self.store = store
+        self.titles = None
+        if automatic_titles:
+            from app.conversation.titles import ConversationTitles
+            self.titles = ConversationTitles(inference, store)
         self._documents = LocalDocuments(store.attachment_store)
         attachment_setter = getattr(inference, "set_attachment_store", None)
         if callable(attachment_setter):
@@ -622,6 +627,7 @@ class ConversationService:
         source = cancellation_source or CancellationSource()
         self._turn_result = None
         turn_id = None
+        title_job = None
         answer = None
         auxiliary = []
         self._auxiliary_completions = auxiliary
@@ -686,6 +692,8 @@ class ConversationService:
                     self._cancellation = source
                 source.token.raise_if_cancelled()
                 validate_bound_recipient(self.inference)
+                if self.titles is not None:
+                    self.titles.yield_to_reply()
                 command = text.split(maxsplit=1)
                 if not scoped and command and command[0] == "/skill" and skill_name is None and not submitted_references:
                     # Local skill controls do not admit a turn or prepare a saved source.
@@ -808,6 +816,11 @@ class ConversationService:
                             "New user input superseded the interrupted task. Its checkpoint and settled evidence remain available.")
                 turn_id = _resume_turn_id or self.store.begin_turn(text, attachments=references, cancellation=source.token,
                                                                    processing_scope=processing_scope)
+                if self.titles is not None and _resume_turn_id is None and not live_delegated:
+                    try:
+                        title_job = self.titles.prepare(turn_id, text)
+                    except Exception:
+                        log.warning("Skipped optional conversation title.")
                 if admission_observer is not None:
                     try:
                         admission_observer()
@@ -1024,7 +1037,15 @@ class ConversationService:
             except Exception:
                 log.warning("Conversation state could not be refreshed after the turn ended.")
             finally:
-                self._run_lock.release()
+                try:
+                    # Release the shared provider only after the reply stream
+                    # and evidence have settled. Never retry a failed reply.
+                    if title_job is not None and committed:
+                        title_job(allow_model=turn_error is None and not source.token.is_cancelled)
+                except Exception:
+                    log.warning("Skipped optional conversation title.")
+                finally:
+                    self._run_lock.release()
 
     @staticmethod
     def _outcome_for_error(error):
@@ -1591,6 +1612,8 @@ class ConversationService:
                 if self._closed:
                     return
                 self._closed = True
+            if self.titles is not None:
+                self.titles.stop()
             try:
                 try:
                     self.cancel_current_task()
@@ -1603,6 +1626,8 @@ class ConversationService:
             self._shutdown_complete = True
 
     def _finish_shutdown(self):
+        if self.titles is not None:
+            self.titles.drain()
         # A cancelled turn owns its final durable outcome until it releases the
         # run lock. Keep its store and runtime alive through that settlement.
         if not self._run_lock.acquire(timeout=30):
@@ -1641,11 +1666,15 @@ class ConversationService:
             return
         with self._cancellation_lock:
             self._closed = True
+        if self.titles is not None:
+            self.titles.stop()
         self.cancel_current_task()
         if self.agent_runtime is not None:
             self.agent_runtime.shutdown()
 
     def drain_for_profile(self):
+        if self.titles is not None:
+            self.titles.drain()
         # The cancelling worker owns this lock through its final persistence
         # attempt. Revoked storage rejects that attempt rather than rebinding it.
         if not self._run_lock.acquire(timeout=30):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from copy import deepcopy
 import hashlib
@@ -197,6 +198,7 @@ class Conversation(BaseModel):
                                 pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
     created_at: str = Field(default_factory=_now)
     updated_at: str = Field(default_factory=_now)
+    title: str | None = Field(default=None, min_length=1, max_length=28)
     messages: list[ChatMessage] = Field(default_factory=list)
     session_status: Literal["active", "closed"] = "active"
     working_directory: str | None = None
@@ -482,7 +484,9 @@ class ConversationStore:
 
     def begin_turn(self, text: str, *, attachments=(), cancellation=None, processing_scope=None) -> str:
         references = attachment_references(attachments)
-        with self.attachment_store.protect_drafts(), self._lock:
+        # Background metadata writes take the conversation lock before drafts,
+        # as do archive and checkpoint writes.
+        with self._lock, self.attachment_store.protect_drafts():
             self._require_text_resumable(self._conversation)
             self.check_new_attachments(references)
             for reference in references:
@@ -665,7 +669,7 @@ class ConversationStore:
 
     def finish_turn(self, turn_id: str, outcome: AgentRunResult, answer: str | None = None, *, auxiliary_completions=()) -> str:
         """Publish the first terminal outcome and its assistant message together."""
-        with self.attachment_store.protect_drafts(), self._lock:
+        with self._lock, self.attachment_store.protect_drafts():
             existing = self._turn(self._conversation, turn_id)
             if existing.outcome is not None:
                 # Some older stopped records have no assistant message.
@@ -1478,10 +1482,61 @@ class ConversationStore:
                 "next_cursor": f"{generation}/{start}" if start else None,
             }
 
+    def title_origin(self, turn_id):
+        """Only a newly admitted first user turn can request a title."""
+        with self._lock:
+            chat = self._conversation
+            if chat.title or len(chat.turns) != 1 or chat.turns[0].turn_id != turn_id:
+                return None
+            first = next((message for message in chat.messages if message.role == "user"), None)
+            if first is None or first.turn_id != turn_id:
+                return None
+            return (chat.conversation_id, chat.created_at, chat.processing_scope, first.timestamp)
+
+    def rename_session(self, session_id, title, *, origin=None, usage=()):
+        """Apply a manual name or compare and set a generated name on its original record."""
+        from app.vault.session import PersonalPath
+
+        if not isinstance(title, str) or not title.strip() or len(title) > 28:
+            raise ValueError("Invalid conversation title.")
+        # Keep a protected archive read and update in one session operation.
+        operation = self.path.session.operation() if isinstance(self.path, PersonalPath) else nullcontext()
+        with self._lock, self.attachment_store.protect_drafts(), operation:
+            active = session_id == self.session_id
+            path = self.path if active else self._archive_path(session_id)
+            if not path.is_file() or isinstance(path, Path) and path.is_symlink():
+                return False
+            signature = self._saved_signature if active else self._archive_signature(path)
+            chat = self._conversation if active else self._read_archive(path)
+            if chat.conversation_id != session_id:
+                return False
+            if origin is not None:
+                first = next((message for message in chat.messages if message.role == "user"), None)
+                if (chat.title or first is None or origin != (
+                        session_id, chat.created_at, chat.processing_scope, first.timestamp)):
+                    return False
+            # Never checkpoint over a turn's pending tool receipts.
+            if active and self._evidence_head is not None:
+                return False
+            proposed = chat.model_copy(update={"title": title,
+                "auxiliary_completions": [*chat.auxiliary_completions, *usage]})
+            encoded = proposed.model_dump_json(exclude_none=True)
+            if len(encoded.encode("utf-8")) > _MAX_CONVERSATION_BYTES:
+                return False
+            proposed = Conversation.model_validate_json(encoded)
+            if self._archive_signature(path) != signature:
+                return False
+            # Metadata alone must not reorder history or invalidate page cursors.
+            self._save_document(path, proposed)
+            if active:
+                self._conversation = proposed
+                self._status_cache = None
+            return True
+
     @staticmethod
     def _session_summary(document):
         return {"session_id": document.conversation_id,
-            "title": next((" ".join(message.content.split())[:90] or "Attached files"
+            "title": document.title or next((" ".join(message.content.split())[:90] or "Attached files"
                 for message in document.messages if message.role == "user"), "New conversation"),
             "updated_at": document.updated_at}
 
@@ -1498,8 +1553,11 @@ class ConversationStore:
         value = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(value, dict) or not isinstance(value.get("messages"), list):
             raise ValueError("Invalid archive metadata.")
-        header = Conversation(conversation_id=value["conversation_id"], updated_at=value["updated_at"])
+        header = Conversation(conversation_id=value["conversation_id"], updated_at=value["updated_at"],
+                              title=value.get("title"))
         summary = cls._session_summary(header)
+        if header.title:
+            return summary
         for message in value["messages"]:
             if isinstance(message, dict) and message.get("role") == "user":
                 if not isinstance(message.get("content"), str):
