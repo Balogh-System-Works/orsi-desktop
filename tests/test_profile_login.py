@@ -5,7 +5,6 @@ from threading import Event
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtGui import QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton
 
@@ -33,7 +32,7 @@ def owner(tmp_path):
 @pytest.mark.parametrize("theme,speed", [
     ("original", 1.), ("original", .5), ("conformist", 2.), ("cyber2077", 4.), ("conformist", 1.5),
 ])
-def test_shutter_closes_in_panel_color_over_splash_background(qt, tmp_path, monkeypatch, theme, speed):
+def test_login_crossfades_to_splash_at_selected_speed(qt, tmp_path, theme, speed):
     manager = owner(tmp_path)
     manager.lock()
     controller = ProfileApplication(qt, manager.application_root, build_synthetic, manager=manager)
@@ -44,46 +43,37 @@ def test_shutter_closes_in_panel_color_over_splash_background(qt, tmp_path, monk
         window.motion_controller.use_policy(MotionPolicy(speed=speed))
         window.activateWindow()
         panel = window.login_panel
-        panel.page.password.setText("synthetic mask")
+        panel.page.password.setText(PASSWORD.decode())
         panel.page.password.setFocus()
         qt.processEvents()
         before = panel.geometry()
         original = window.grab(before).toImage()
-        # Stop at the worker boundary so the pending state lasts until we advance it.
-        monkeypatch.setattr(controller, "_unlock_from", lambda w, action, masks: w.login_panel.prepare_unlock(masks))
         QTest.keyClick(panel.page.password, Qt.Key.Key_Return)
-        qt.processEvents()
         assert not panel.page.password.text()
         assert window.grab(before).toImage() == original
-        shutter = panel.shutter
-        shutter.start()
-        assert window.grab(before).toImage() == original
-        assert shutter.duration() == round(528 / speed)
-        for ms in (230, 360, 420):
-            shutter.setCurrentTime(round(ms / speed))
-            panel.grab()
+        assert controller._unlock_worker.wait(8000)
+        qt.sendPostedEvents(controller, QEvent.Type.MetaCall)
+        fade = controller._unlock_fade
+        splash = controller._unlock_cover
+        assert fade.duration() == round(528 / speed)
+        assert window.windowOpacity() == 1. and splash.windowOpacity() == 0.
+        for fraction in (.25, .5, .75):
+            previous = window.windowOpacity(), splash.windowOpacity()
+            fade.setCurrentTime(round(fraction * fade.duration()))
+            assert window.isVisible() and splash.isVisible()
+            assert 0 < window.windowOpacity() < previous[0]
+            assert previous[1] < splash.windowOpacity() < 1
             assert panel.geometry() == before and not panel.page.status.isVisible()
-            image = shutter.layer.toImage()
-            x, y = image.width() // 2, image.height() // 2
-            middle = image.pixelColor(x, y)
-            assert 0 < middle.alpha() <= shutter.tint.alpha()
-            assert max(abs(a - b) for a, b in zip(middle.getRgb()[:3], shutter.tint.getRgb()[:3])) <= 1
-        assert not image.pixelColor(x // 2, y).alpha()
-        shutter.setCurrentTime(shutter.duration())
-        # Compare the exposed login background to the actual splash without its logo or the login header.
-        splash = ProfileLoadingWindow(window)
-        try:
-            splash._logo = QPixmap()
-            background = window.rect().adjusted(0, 64, 0, 0)
-            assert window.grab(background).toImage() == splash.grab(background).toImage()
-        finally:
-            splash.close()
+            assert window.grab(before).toImage() == original
+        fade.setCurrentTime(fade.duration())
+        assert window.windowOpacity() == 0. and splash.windowOpacity() == 1.
+        wait_for_unlock(controller)
     finally:
         close_controller(qt, controller)
 
 
 @pytest.mark.parametrize("completion", ["normal", "reduce", "close"])
-def test_fast_unlock_waits_for_shutter(qt, tmp_path, monkeypatch, completion):
+def test_fast_unlock_waits_for_crossfade(qt, tmp_path, monkeypatch, completion):
     manager = owner(tmp_path)
     manager.lock()
     events = []
@@ -91,10 +81,11 @@ def test_fast_unlock_waits_for_shutter(qt, tmp_path, monkeypatch, completion):
     class Cover(ProfileLoadingWindow):
         def present(self, *, paint):
             super().present(paint=paint)
-            assert self.windowOpacity() == 1. and self._fade_out_ms == 400
+            assert self.windowOpacity() == 0. and self._fade_out_ms == 400
             events.append(("splash", paint))
 
         def dismiss(self, reveal):
+            assert self.windowOpacity() == 1. and self._previous.windowOpacity() == 0.
             events.append(("reveal", reveal.isVisible()))
             super().dismiss(reveal)
 
@@ -111,8 +102,8 @@ def test_fast_unlock_waits_for_shutter(qt, tmp_path, monkeypatch, completion):
         # Deliver both worker signals together without advancing Qt's animation clock.
         assert controller._unlock_worker.wait(8000)
         qt.sendPostedEvents(controller, QEvent.Type.MetaCall)
-        assert manager.active and controller.window is old and not events
-        assert panel.shutter.state() == panel.shutter.State.Running
+        assert manager.active and controller.window is old and events == [("splash", False)]
+        assert controller._unlock_fade.state() == controller._unlock_fade.State.Running
         if completion == "reduce":
             old.motion_controller.use_policy(MotionPolicy(reduced_motion=True))
             assert not controller._transitioning
@@ -120,10 +111,10 @@ def test_fast_unlock_waits_for_shutter(qt, tmp_path, monkeypatch, completion):
             assert not old.close()
         wait_for_unlock(controller)
         if completion == "close":
-            assert not events and not manager.active
+            assert events == [("splash", False)] and not manager.active
             wait_for_profile(lambda: not old.isVisible())
             return
-        assert events == [("splash", True), ("reveal", True)]
+        assert events == [("splash", False), ("reveal", True)]
         assert controller.window is not old and not hasattr(controller.window, "login_panel")
     finally:
         close_controller(qt, controller)

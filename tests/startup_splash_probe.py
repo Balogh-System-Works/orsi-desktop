@@ -141,6 +141,12 @@ def run(root, selection, action):
             super().present(**kwargs)
             assert self.winId() and self.isVisible()
             assert self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+            self.entry = []
+            def sample_entry(*_):
+                self.entry.append((self._previous.windowHandle().opacity(), self.windowHandle().opacity(),
+                                   self._previous.isVisible() and self.isVisible()))
+            sample_entry()
+            self._previous.windowHandle().opacityChanged.connect(sample_entry)
             report["covers"].append({"phase": phase, "native_visible": True, "topmost": True, "finished": False})
             active_cover = self
 
@@ -148,6 +154,13 @@ def run(root, selection, action):
             nonlocal active_cover
             verify_reveal(reveal, self.geometry())
             assert self.backdrop_visible_at_first_paint, "Login disappeared before splash exposure"
+            assert self.entry[0] == (1., 0., True)
+            assert self.entry[-1] == (0., 1., True)
+            frames = [(login, splash) for login, splash, visible in self.entry
+                      if visible and 0 < login < 1 and 0 < splash < 1]
+            assert len(frames) >= 3, "Missing simultaneous login fade-out and splash fade-in"
+            assert all(a >= c and b <= d for (a, b), (c, d) in zip(frames, frames[1:]))
+            report["covers"][-1]["crossfade_frames"] = len(frames)
             opacity = []
             self.windowHandle().opacityChanged.connect(opacity.append)
             super().dismiss(reveal)

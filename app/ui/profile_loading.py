@@ -74,7 +74,7 @@ class ProfileLoadingWindow(ProfileBackdrop):
     state_changed = Signal(int)
     closed_by_user = Signal()
 
-    def __init__(self, previous=None, *, geometry=None, policy=None, reveal_only=False):
+    def __init__(self, previous=None, *, geometry=None, policy=None, reveal_only=False, login_fade=None):
         super().__init__(None, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint
                          | Qt.WindowType.WindowStaysOnTopHint)
@@ -83,6 +83,9 @@ class ProfileLoadingWindow(ProfileBackdrop):
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self.close_requested = False
         self._previous = previous
+        self._crossfading = login_fade is not None
+        if self._crossfading:
+            login_fade.valueChanged.connect(self._crossfade_login)
         self._reveal = None
         self._painted = False
         self._motion_policy = _policy_snapshot(previous, policy)
@@ -153,21 +156,35 @@ class ProfileLoadingWindow(ProfileBackdrop):
         self._breath = (1.0 - cos(2.0 * pi * progress)) / 2.0
         self.update()
 
+    def _crossfade_login(self, progress):
+        if self.close_requested:
+            return
+        # Overlap the two fades so the desktop barely shows through even at
+        # the midpoint. Raise the splash opacity before lowering the login's.
+        self.setWindowOpacity(1. - (1. - progress) ** 3)
+        self._previous.setWindowOpacity(1. - progress ** 3)
+        if progress == 1.:
+            # Reduced motion may have just completed the fade early.
+            self._motion_policy = _policy_snapshot(self._previous)
+
     def present(self, *, paint=True):
-        self.setWindowOpacity(1. if not self._fade_in_ms or self._motion_policy.reduced_motion else 0.)
+        fade_in = self._crossfading or (self._fade_in_ms and not self._motion_policy.reduced_motion)
+        self.setWindowOpacity(0. if fade_in else 1.)
         self.show()
         if not self.isMinimized():
             self.raise_()
         self.pulse.start()
         if paint:
             self.ensure_painted()
+        if self._crossfading:
+            return  # The unlock controller drives both windows without a nested event loop.
         if not self.close_requested and not self.isMinimized():
             self._fade_to(1., self._fade_in_ms)
         else:
             self.setWindowOpacity(1.)
 
     def ensure_painted(self):
-        # Native exposure can lag show(). Keep the shutter backdrop underneath
+        # Native exposure can lag show(). Keep the login window underneath
         # until the cover has painted, even if unlock finished in the same tick.
         if self.isVisible() and not self.isMinimized() and not self._painted:
             QApplication.processEvents(_PAINT_EVENTS)

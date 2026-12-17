@@ -1,11 +1,10 @@
 """Profile setup and login, separate from the settings navigation."""
 from app.ui.localization import ui_text, QFrame, QLabel, QScrollArea, QWidget
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF, QSignalBlocker, Qt
 from PySide6.QtGui import QFont, QPainter
 from PySide6.QtWidgets import QVBoxLayout
 
-from app.ui.login_shutter import LoginShutter
 from app.ui.profile_loading import ProfileBackdrop
 from app.ui.theme_runtime import apply_theme_style, apply_theme_tree, controller_for, theme_color
 from app.vault.types import ProfileNotFound, RecoveryRequired
@@ -43,13 +42,36 @@ QWidget#personalProfilePage QPushButton#loginMore:focus { color: #e4e5eb; }
 """
 
 
+def _render_form(panel, masks):
+    """Keep the original panel pixels in memory, after both credentials have been cleared."""
+    page = panel.page
+    with QSignalBlocker(page.password), QSignalBlocker(page.recovery):
+        try:
+            # Let the original edits paint their own mask glyphs, focus, selection
+            # and scrolling. Only inert stand-ins exist during this synchronous render.
+            for edit, (length, cursor, start, selected) in zip((page.password, page.recovery), masks):
+                edit.setText("•" * length)
+                if selected and cursor == start:
+                    edit.setSelection(start + selected, -selected)
+                elif selected:
+                    edit.setSelection(start, selected)
+                else:
+                    edit.setCursorPosition(cursor)
+            # Capture only the login rectangle. Qt composites the caret and
+            # antialiased glyphs against their actual backgrounds here.
+            return panel.window().grab(panel.geometry())
+        finally:
+            page.password.setText("")
+            page.recovery.setText("")
+
+
 class ProfileLoginPanel(QFrame):
     def __init__(self, page, parent):
         super().__init__(parent)
         self.setObjectName("profileLoginPanel")
         self.setAccessibleName(ui_text('Profile login'))
         self.page = page
-        self.shutter = None
+        self._masked_form = None
         if page.compact_login:
             self._center_login_controls(page)
         font = self.font()
@@ -153,7 +175,7 @@ class ProfileLoginPanel(QFrame):
 
     def fit_to_parent(self):
         parent = self.parentWidget()
-        if self.shutter is None:
+        if self._masked_form is None:
             self._fit_content(parent)
         self.move((parent.width() - self.width()) // 2, max(44, (parent.height() - self.height()) // 2))
 
@@ -181,7 +203,7 @@ class ProfileLoginPanel(QFrame):
     def prepare_unlock(self, masks):
         self.setAccessibleDescription(ui_text('Opening personal profile'))
         if self.page.compact_login and self.page.manager.encrypted:
-            self.shutter = LoginShutter(self, masks)
+            self._masked_form = _render_form(self, masks)
             self.scroll.hide()
         self.setEnabled(False)
 
@@ -196,8 +218,8 @@ class ProfileLoginPanel(QFrame):
 
     def paintEvent(self, event):  # noqa: N802
         painter = QPainter(self)
-        if self.shutter is not None:
-            self.shutter.paint(painter, QRectF(self.rect()))
+        if self._masked_form is not None:
+            painter.drawPixmap(0, 0, self._masked_form)
             return
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setBrush(self.surface_color())

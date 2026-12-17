@@ -4,11 +4,12 @@ from app.ui.localization import ui_text
 import logging
 from time import monotonic
 
-from PySide6.QtCore import QEvent, QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QThread, QTimer, Signal, Slot
 
 from app.runtime.cancellation import CancellationSource, TaskCancelled
 from app.state.storage import JsonStore
 from app.ui.main_window import MainWindow, shutdown_composition
+from app.ui.motion_runtime import MotionVariantAnimation
 from app.ui.personal_profile import PersonalProfilePage, restore_dialog
 from app.ui.profile_loading import ProfileLoadingCover, ProfileLoadingWindow
 from app.ui.profile_login import ProfileLoginPanel
@@ -59,6 +60,7 @@ class ProfileApplication(QObject):
         self._shutting_down = False
         self._unlock_worker = None
         self._unlock_cover = None
+        self._unlock_fade = None
         self._unlock_waiting = False
         self._close_after_unlock = False
         self.shutdown_failed = False
@@ -182,42 +184,44 @@ class ProfileApplication(QObject):
     def _show_unlock_progress(self):
         if self._unlock_worker is None or self._close_after_unlock or self._shutting_down:
             return
-        shutter = self.window.login_panel.shutter
-        if shutter is not None and not self.window.motion_controller.reduced_motion:
-            shutter.finished.connect(self._present_unlock_cover)
-            shutter.start()
+        if self.manager.encrypted and not self.window.motion_controller.reduced_motion:
+            # Use the login window's motion policy and keep the worker free to
+            # finish while both native windows are animating.
+            fade = self._unlock_fade = MotionVariantAnimation(self.window)
+            fade.setStartValue(0.)
+            fade.setEndValue(1.)
+            fade.setDuration(528)
+            fade.setEasingCurve(QEasingCurve.Type.InOutSine)
+            fade.finished.connect(self._unlock_fade_finished)
+        self._unlock_cover = ProfileLoadingWindow(self.window, reveal_only=True, login_fade=self._unlock_fade)
+        self._unlock_cover.present(paint=self._unlock_waiting)
+        if self._unlock_fade is not None:
+            self._unlock_fade.start()
         else:
-            self._present_unlock_cover()
+            self._unlock_fade_finished()
 
     @Slot()
-    def _present_unlock_cover(self):
+    def _unlock_fade_finished(self):
         if self._unlock_worker is None or self._shutting_down:
             return
-        if not self._close_after_unlock:
-            # Keep the shutter's backdrop until the workspace or login error paints.
-            self._unlock_cover = ProfileLoadingWindow(self.window, reveal_only=True)
-            # A fast worker can finish during the exit. In that case paint the
-            # splash before synchronous application composition blocks Qt.
-            self._unlock_cover.present(paint=self._unlock_waiting)
-        if self._unlock_waiting and self._unlock_worker is not None:
+        self._unlock_fade = None
+        if self._unlock_waiting:
             if self._close_after_unlock or self.window.motion_controller.reduced_motion:
                 self._finish_unlock()
             else:
-                # Let Qt finish the shutter's animation tick before the fade runs
-                # its own event loop. Recheck the worker in case of shutdown.
+                # Leave the animation tick before the workspace reveal runs its event loop.
                 QTimer.singleShot(0, self._unlock_finished)
 
     @Slot()
     def _unlock_finished(self):
         if self._unlock_worker is None:
             return
-        shutter = self.window.login_panel.shutter
-        if not self._close_after_unlock and shutter is not None and shutter.state() == shutter.State.Running:
+        if not self._close_after_unlock and self._unlock_fade is not None:
             self._unlock_waiting = True
             return
         if self._unlock_worker.error and self._unlock_cover is None and not self._close_after_unlock:
             # Rejected credentials never emit authenticated, so start the
-            # shutter here before replacing the locked window.
+            # fade here before replacing the locked window.
             self._unlock_waiting = True
             self._show_unlock_progress()
             return
