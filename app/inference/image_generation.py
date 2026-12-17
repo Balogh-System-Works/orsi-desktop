@@ -11,7 +11,8 @@ from app.inference.completion import CompletionText, IncompleteResponseError
 
 _CREATE_VERBS = r"(?:generate|genereate|create|make|design|render)"
 _CREATE = re.compile(rf"\b{_CREATE_VERBS}\b", re.I)
-_DRAW = re.compile(r"\b(?:draw|paint|sketch|illustrate)\b", re.I)
+_DRAW_VERBS = r"(?:draw|paint|sketch|illustrate|rajzolj|fess|illusztrálj)"
+_DRAW = re.compile(rf"\b{_DRAW_VERBS}\b", re.I)
 _OUTPUT_CONTEXT = re.compile(
     r"\b(?:using|based\s+on|inspired\s+by|with|without|from|about|for|of|in|on|to|like|"
     r"showing|featuring|including|containing|"
@@ -30,6 +31,12 @@ _REFERENCE_SHEET = re.compile(r"\breference[ -]+sheets?\b", re.I)
 _VISUAL_REFERENCE = re.compile(r"\b(?:character|model(?:l?ing)?|sprite|turnaround|costume|pose|anatomy|manga|art|design)\b", re.I)
 _TEXT_OUTPUT_WORDS = r"(?:lists?|scripts?|code|programs?|functions?|reports?|documents?|tables?|spreadsheets?|files?|instructions|prompts?|descriptions?|explanations?|captions?|summar(?:y|ies))"
 _TEXT_OUTPUT = re.compile(rf"\b{_TEXT_OUTPUT_WORDS}\b", re.I)
+_DISCOURSE_OUTPUT = re.compile(
+    r"\b(?:conclusions?|inferences?|comparisons?|parallels?|distinctions?|analogies?|"
+    r"attention|inspiration|insights?|lessons?|poems?|stories|story|essays?)\b[\s.,:]*$", re.I)
+_PROGRAMMING_MEDIUM = re.compile(
+    r"\b(?:in|using|with|via)\s+(?:python|javascript|typescript|html|css|java|matplotlib|turtle|p5\.js)\b"
+    r"|\b(?:pythonban|javascriptben|kóddal)\b", re.I)
 _EDIT = re.compile(r"\b(?:edit|change|replace|remove|add|make|darken|brighten|crop|resize|turn|adjust|give|put|transform)\b", re.I)
 _IMAGE_REFERENCE = re.compile(r"\b(?:it|this|that|them|these|those)\b", re.I)
 _VISUAL_SUBJECT = re.compile(r"\b(?:character|subject|image|picture|photo|photograph|portrait|background|view)\b", re.I)
@@ -60,13 +67,13 @@ _IMAGE_EDIT_SOURCE = re.compile(
 _REQUEST_BREAK = r"[,\s]+"
 _REQUEST_PREFIX = (
     rf"(?:(?:hey\s+)?o\.?r\.?s\.?i\.?(?:,\s*|\s+))?"
-    rf"(?:(?:please|now|also|then|and|instead|yes|ok(?:ay)?|sure|alright){_REQUEST_BREAK}|no,\s*|"
+    rf"(?:(?:please|kérlek|now|also|then|and|instead|yes|ok(?:ay)?|sure|alright){_REQUEST_BREAK}|no,\s*|"
     rf"(?:can|could|would|will){_REQUEST_BREAK}you{_REQUEST_BREAK}|"
     rf"(?:i\s+(?:want|need|would\s+like)|i['’]d\s+like){_REQUEST_BREAK}(?:you\s+to\s+|to\s+)?)*")
 _ANALYSIS = re.compile(rf"^{_REQUEST_PREFIX}(?:how\s+(?:do|can|to)|explain|describe|analy[sz]e|what|inspect|review|compare|show)\b", re.I)
 _ACTION = re.compile(
     rf"^{_REQUEST_PREFIX}"
-    rf"(?P<verb>{_CREATE_VERBS}|draw|paint|sketch|illustrate|edit|change|replace|remove|add|"
+    rf"(?P<verb>{_CREATE_VERBS}|{_DRAW_VERBS}|edit|change|replace|remove|add|"
     r"darken|brighten|crop|resize|turn|adjust|give|put|transform|write|draft|compose|fix|debug)\b(?=\s|$)", re.I)
 _NEGATED_VISUAL = re.compile(
     r"\b(?:(?:do\s+not|don't|dont|never|stop)\s+(?:\w+\s+){0,3}"
@@ -232,8 +239,15 @@ def image_intent(text, *, has_image=False, skill_name=None, image_task=False):
         if (has_image and image_task and visual is None and (_CREATE.fullmatch(verb) or _EDIT.fullmatch(verb))
                 and _PHOTO_ADJUSTMENT.search(output) and not _CODE_TARGET.search(output)):
             return ImageIntent("image_generation", "visual_edit", True)
-        if _CREATE.fullmatch(verb) or _DRAW.fullmatch(verb):
-            if visual is not None or _DRAW.fullmatch(verb) and not _CODE_TARGET.search(output):
+        drawing = _DRAW.fullmatch(verb)
+        if drawing or _CREATE.fullmatch(verb):
+            # Classify the requested object separately from its subject or source.
+            # "An illustration of a conclusion" still asks for pixels.
+            if _PROGRAMMING_MEDIUM.search(output):
+                return ImageIntent("agent", "coding_request")
+            if drawing and visual is None and _DISCOURSE_OUTPUT.search(deliverable):
+                return ImageIntent("agent", "written_request")
+            if visual is not None or drawing and re.search(r"\w", output) and not _CODE_TARGET.search(output):
                 return ImageIntent("image_generation", "visual_creation", creation_followup(clause))
         direct_target = _DIRECT_IMAGE_TARGET.match(output.strip())
         source = _IMAGE_EDIT_SOURCE.search(output)

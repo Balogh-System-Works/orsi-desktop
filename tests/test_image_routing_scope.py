@@ -11,6 +11,28 @@ from tests.test_image_generation import image_payload
 from tests.test_openai_phase1 import response
 from tests.test_routing_intent_fix import make_service
 
+
+@pytest.mark.parametrize("prompt,expected", [
+    ("Write a short poem and draw inspiration from Petőfi Sándor.", "agent"),
+    ("Draw a conclusion from this dataset.", "agent"),
+    ("Draw attention to the most important paragraph.", "agent"),
+    ("Explain how to draw a circle using Python.", "agent"),
+    ("Write a JavaScript function that draws a chart.", "agent"),
+    ("Meríts ihletet Petőfi Sándor költészetéből.", "agent"),
+    ("What can we learn from this drawing?", "agent"),
+    ("Draw a chart with Python.", "agent"),
+    ("Please draw some useful conclusions from this image.", "agent"),
+    ("Draw a medieval castle surrounded by fog.", "image_generation"),
+    ("Generate an image of a futuristic Budapest.", "image_generation"),
+    ("Rajzolj egy macskát.", "image_generation"),
+    ("Create an illustration of an abandoned railway station.", "image_generation"),
+    ("Draw a poster about drawing conclusions from data.", "image_generation"),
+    ("Kérlek, rajzolj egy várat!", "image_generation"),
+])
+def test_requested_deliverable_controls_drawing_intent(prompt, expected):
+    assert image_route(prompt).route == expected
+
+
 REPORTED = "rename this section to simply 'What', change all the whites for the on we've been using. give the section a flat colored background - #090C15. the copy can stay for now"
 REFERENCE_TASKS = [REPORTED, "Give the section a flat colored background - #090C15.",
     "Change the background color in styles.css", "Change the background color in index.html",
