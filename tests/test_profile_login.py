@@ -32,7 +32,7 @@ def owner(tmp_path):
 @pytest.mark.parametrize("theme,speed", [
     ("original", 1.), ("original", .5), ("conformist", 2.), ("cyber2077", 4.), ("conformist", 1.5),
 ])
-def test_login_crossfades_to_splash_at_selected_speed(qt, tmp_path, theme, speed):
+def test_login_shutter_finishes_before_crossfade_at_selected_speed(qt, tmp_path, theme, speed):
     manager = owner(tmp_path)
     manager.lock()
     controller = ProfileApplication(qt, manager.application_root, build_synthetic, manager=manager)
@@ -53,7 +53,24 @@ def test_login_crossfades_to_splash_at_selected_speed(qt, tmp_path, theme, speed
         assert window.grab(before).toImage() == original
         assert controller._unlock_worker.wait(8000)
         qt.sendPostedEvents(controller, QEvent.Type.MetaCall)
-        fade = controller._unlock_fade
+        shutter = panel.shutter
+        assert controller._unlock_animation is shutter
+        assert shutter.duration() == round(528 / speed)
+        for ms in (230, 360, 420):
+            shutter.setCurrentTime(round(ms / speed))
+            assert window.grab(before).toImage() != original
+            assert window.windowOpacity() == 1. and controller._unlock_cover is None
+            image = shutter.layer.toImage()
+            x, y = image.width() // 2, image.height() // 2
+            middle = image.pixelColor(x, y)
+            assert 0 < middle.alpha() <= shutter.tint.alpha()
+            assert max(abs(a - b) for a, b in zip(middle.getRgb()[:3], shutter.tint.getRgb()[:3])) <= 1
+        assert not image.pixelColor(x // 2, y).alpha()
+        shutter.setCurrentTime(shutter.duration())
+        background = window.grab(before).toImage()
+        assert background != original
+        fade = controller._unlock_animation
+        assert fade is not shutter
         splash = controller._unlock_cover
         assert fade.duration() == round(528 / speed)
         assert window.windowOpacity() == 1. and splash.windowOpacity() == 0.
@@ -64,7 +81,7 @@ def test_login_crossfades_to_splash_at_selected_speed(qt, tmp_path, theme, speed
             assert 0 < window.windowOpacity() < previous[0]
             assert previous[1] < splash.windowOpacity() < 1
             assert panel.geometry() == before and not panel.page.status.isVisible()
-            assert window.grab(before).toImage() == original
+            assert window.grab(before).toImage() == background
         fade.setCurrentTime(fade.duration())
         assert window.windowOpacity() == 0. and splash.windowOpacity() == 1.
         wait_for_unlock(controller)
@@ -72,8 +89,8 @@ def test_login_crossfades_to_splash_at_selected_speed(qt, tmp_path, theme, speed
         close_controller(qt, controller)
 
 
-@pytest.mark.parametrize("completion", ["normal", "reduce", "close"])
-def test_fast_unlock_waits_for_crossfade(qt, tmp_path, monkeypatch, completion):
+@pytest.mark.parametrize("completion", ["normal", "reduce-panel", "reduce-fade", "close-panel", "close-fade"])
+def test_fast_unlock_waits_for_both_animations(qt, tmp_path, monkeypatch, completion):
     manager = owner(tmp_path)
     manager.lock()
     events = []
@@ -81,11 +98,14 @@ def test_fast_unlock_waits_for_crossfade(qt, tmp_path, monkeypatch, completion):
     class Cover(ProfileLoadingWindow):
         def present(self, *, paint):
             super().present(paint=paint)
-            assert self.windowOpacity() == 0. and self._fade_out_ms == 400
+            assert self.windowOpacity() == (1. if completion == "reduce-panel" else 0.)
+            assert self._fade_out_ms == 400
             events.append(("splash", paint))
 
         def dismiss(self, reveal):
-            assert self.windowOpacity() == 1. and self._previous.windowOpacity() == 0.
+            assert self.windowOpacity() == 1.
+            if completion != "reduce-panel":
+                assert self._previous.windowOpacity() == 0.
             events.append(("reveal", reveal.isVisible()))
             super().dismiss(reveal)
 
@@ -102,19 +122,24 @@ def test_fast_unlock_waits_for_crossfade(qt, tmp_path, monkeypatch, completion):
         # Deliver both worker signals together without advancing Qt's animation clock.
         assert controller._unlock_worker.wait(8000)
         qt.sendPostedEvents(controller, QEvent.Type.MetaCall)
-        assert manager.active and controller.window is old and events == [("splash", False)]
-        assert controller._unlock_fade.state() == controller._unlock_fade.State.Running
-        if completion == "reduce":
+        assert manager.active and controller.window is old and not events
+        assert panel.shutter.state() == panel.shutter.State.Running
+        if completion.endswith("-fade"):
+            panel.shutter.setCurrentTime(panel.shutter.duration())
+            assert events == [("splash", True)]
+            assert controller._unlock_animation.state() == panel.shutter.State.Running
+        if completion.startswith("reduce"):
             old.motion_controller.use_policy(MotionPolicy(reduced_motion=True))
             assert not controller._transitioning
-        elif completion == "close":
+        elif completion.startswith("close"):
             assert not old.close()
         wait_for_unlock(controller)
-        if completion == "close":
-            assert events == [("splash", False)] and not manager.active
+        if completion.startswith("close"):
+            assert events == ([] if completion == "close-panel" else [("splash", True)])
+            assert not manager.active
             wait_for_profile(lambda: not old.isVisible())
             return
-        assert events == [("splash", False), ("reveal", True)]
+        assert events == [("splash", True), ("reveal", True)]
         assert controller.window is not old and not hasattr(controller.window, "login_panel")
     finally:
         close_controller(qt, controller)

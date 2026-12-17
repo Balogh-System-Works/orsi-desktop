@@ -72,6 +72,7 @@ def run(root, selection, action):
     desktop_owner = None
     phase = "launch"
     prepared = []
+    panel_frames = []
     interactive = action in {"maximize", "minimize", "close"}
 
     def verify_reveal(reveal, geometry):
@@ -138,6 +139,11 @@ def run(root, selection, action):
 
         def present(self, **kwargs):
             nonlocal active_cover
+            shutter = self._previous.login_panel.shutter
+            assert shutter.state() == shutter.State.Stopped and shutter.currentTime() == shutter.duration()
+            assert len(set(panel_frames)) >= 3, "Missing password panel animation"
+            assert all(opaque and alone for _, opaque, alone in panel_frames), "Splash overlapped the panel"
+            report["panel_frames"] = len(panel_frames)
             super().present(**kwargs)
             assert self.winId() and self.isVisible()
             assert self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
@@ -234,6 +240,16 @@ def run(root, selection, action):
                 elif action == "unlock":
                     page.password.setText(PASSWORD.decode())
                     page._unlock()
+                    shutter = old.login_panel.shutter
+                    paint = shutter.paint
+
+                    def observe_panel(painter, bounds):
+                        paint(painter, bounds)
+                        if 0 < shutter.currentTime() < shutter.duration():
+                            panel_frames.append((shutter.currentTime(), old.windowHandle().opacity() == 1.,
+                                                 self._unlock_cover is None))
+
+                    shutter.paint = observe_panel
                     assert self._unlock_worker is not None and not self.manager.active
                     waiting = True
                     QTimer.singleShot(10, lambda: self.finish_unlock(old))

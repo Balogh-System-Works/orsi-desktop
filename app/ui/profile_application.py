@@ -60,7 +60,7 @@ class ProfileApplication(QObject):
         self._shutting_down = False
         self._unlock_worker = None
         self._unlock_cover = None
-        self._unlock_fade = None
+        self._unlock_animation = None
         self._unlock_waiting = False
         self._close_after_unlock = False
         self.shutdown_failed = False
@@ -184,19 +184,37 @@ class ProfileApplication(QObject):
     def _show_unlock_progress(self):
         if self._unlock_worker is None or self._close_after_unlock or self._shutting_down:
             return
+        shutter = self.window.login_panel.shutter
+        if shutter is not None and not self.window.motion_controller.reduced_motion:
+            # Keep the whole login window opaque until the panel has closed.
+            self._unlock_animation = shutter
+            shutter.finished.connect(self._start_unlock_fade)
+            shutter.start()
+        else:
+            self._start_unlock_fade()
+
+    @Slot()
+    def _start_unlock_fade(self):
+        self._unlock_animation = None
+        if self._unlock_worker is None or self._shutting_down:
+            return
+        if self._close_after_unlock:
+            if self._unlock_waiting:
+                self._finish_unlock()
+            return
         if self.manager.encrypted and not self.window.motion_controller.reduced_motion:
             # Use the login window's motion policy and keep the worker free to
             # finish while both native windows are animating.
-            fade = self._unlock_fade = MotionVariantAnimation(self.window)
+            fade = self._unlock_animation = MotionVariantAnimation(self.window)
             fade.setStartValue(0.)
             fade.setEndValue(1.)
             fade.setDuration(528)
             fade.setEasingCurve(QEasingCurve.Type.InOutSine)
             fade.finished.connect(self._unlock_fade_finished)
-        self._unlock_cover = ProfileLoadingWindow(self.window, reveal_only=True, login_fade=self._unlock_fade)
+        self._unlock_cover = ProfileLoadingWindow(self.window, reveal_only=True, login_fade=self._unlock_animation)
         self._unlock_cover.present(paint=self._unlock_waiting)
-        if self._unlock_fade is not None:
-            self._unlock_fade.start()
+        if self._unlock_animation is not None:
+            self._unlock_animation.start()
         else:
             self._unlock_fade_finished()
 
@@ -204,7 +222,7 @@ class ProfileApplication(QObject):
     def _unlock_fade_finished(self):
         if self._unlock_worker is None or self._shutting_down:
             return
-        self._unlock_fade = None
+        self._unlock_animation = None
         if self._unlock_waiting:
             if self._close_after_unlock or self.window.motion_controller.reduced_motion:
                 self._finish_unlock()
@@ -216,12 +234,12 @@ class ProfileApplication(QObject):
     def _unlock_finished(self):
         if self._unlock_worker is None:
             return
-        if not self._close_after_unlock and self._unlock_fade is not None:
+        if not self._close_after_unlock and self._unlock_animation is not None:
             self._unlock_waiting = True
             return
         if self._unlock_worker.error and self._unlock_cover is None and not self._close_after_unlock:
             # Rejected credentials never emit authenticated, so start the
-            # fade here before replacing the locked window.
+            # panel animation here before replacing the locked window.
             self._unlock_waiting = True
             self._show_unlock_progress()
             return
