@@ -159,10 +159,9 @@ class ProfileLoadingWindow(ProfileBackdrop):
     def _crossfade_login(self, progress):
         if self.close_requested:
             return
-        # Overlap the two fades so the desktop barely shows through even at
-        # the midpoint. Raise the splash opacity before lowering the login's.
-        self.setWindowOpacity(1. - (1. - progress) ** 3)
-        self._previous.setWindowOpacity(1. - progress ** 3)
+        # With an opaque login underneath, the compositor shows (1 - progress)
+        # of the login and progress of the splash. Fading both exposes the desktop.
+        self.setWindowOpacity(progress)
         if progress == 1.:
             # Reduced motion may have just completed the fade early.
             self._motion_policy = _policy_snapshot(self._previous)

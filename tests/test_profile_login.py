@@ -72,18 +72,17 @@ def test_login_shutter_finishes_before_crossfade_at_selected_speed(qt, tmp_path,
         fade = controller._unlock_animation
         assert fade is not shutter
         splash = controller._unlock_cover
-        assert fade.duration() == round(528 / speed)
+        assert fade.duration() == round(720 / speed)
         assert window.windowOpacity() == 1. and splash.windowOpacity() == 0.
-        for fraction in (.25, .5, .75):
-            previous = window.windowOpacity(), splash.windowOpacity()
+        for fraction, expected in ((.25, .1464), (.5, .5), (.75, .8536)):
             fade.setCurrentTime(round(fraction * fade.duration()))
             assert window.isVisible() and splash.isVisible()
-            assert 0 < window.windowOpacity() < previous[0]
-            assert previous[1] < splash.windowOpacity() < 1
+            assert window.windowOpacity() == 1.
+            assert splash.windowOpacity() == pytest.approx(expected, abs=1 / 255)
             assert panel.geometry() == before and not panel.page.status.isVisible()
             assert window.grab(before).toImage() == background
         fade.setCurrentTime(fade.duration())
-        assert window.windowOpacity() == 0. and splash.windowOpacity() == 1.
+        assert window.windowOpacity() == 1. and splash.windowOpacity() == 1.
         wait_for_unlock(controller)
     finally:
         close_controller(qt, controller)
@@ -104,8 +103,7 @@ def test_fast_unlock_waits_for_both_animations(qt, tmp_path, monkeypatch, comple
 
         def dismiss(self, reveal):
             assert self.windowOpacity() == 1.
-            if completion != "reduce-panel":
-                assert self._previous.windowOpacity() == 0.
+            assert not self._previous.isVisible()
             events.append(("reveal", reveal.isVisible()))
             super().dismiss(reveal)
 

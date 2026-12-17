@@ -11,7 +11,7 @@ sys.path.append(str(SOURCE_ROOT / "runtime/python/Lib/site-packages"))
 if __name__ == "__main__" and len(sys.argv) > 4:
     sys.path.append(sys.argv.pop(4))
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QEvent, QTimer, Qt
 from PySide6.QtWidgets import QLineEdit, QPushButton
 from shiboken6 import isValid
 
@@ -130,6 +130,22 @@ def run(root, selection, action):
 
     class ObservedUnlockProgress(loading_ui.ProfileLoadingWindow):
         backdrop_visible_at_first_paint = None
+        covered_at_login_hide = False
+
+        def eventFilter(self, watched, event):
+            if watched is self._previous and event.type() == QEvent.Type.Hide:
+                self.covered_at_login_hide = (
+                    self.isVisible() and self._painted and self.windowHandle().opacity() == 1.
+                    and self.geometry() == watched.geometry())
+                self.windowHandle().opacityChanged.disconnect(self.sample_entry)
+                watched.windowHandle().opacityChanged.disconnect(self.sample_entry)
+                watched.removeEventFilter(self)
+            return super().eventFilter(watched, event)
+
+        def sample_entry(self, *_):
+            covered = (self._previous.isVisible() and self._previous.windowHandle().opacity() == 1.
+                       and self._previous.geometry() == self.geometry())
+            self.entry.append((self.windowHandle().opacity(), covered))
 
         def paintEvent(self, event):
             if self.backdrop_visible_at_first_paint is None:
@@ -148,11 +164,10 @@ def run(root, selection, action):
             assert self.winId() and self.isVisible()
             assert self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
             self.entry = []
-            def sample_entry(*_):
-                self.entry.append((self._previous.windowHandle().opacity(), self.windowHandle().opacity(),
-                                   self._previous.isVisible() and self.isVisible()))
-            sample_entry()
-            self._previous.windowHandle().opacityChanged.connect(sample_entry)
+            self.sample_entry()
+            self._previous.installEventFilter(self)
+            self._previous.windowHandle().opacityChanged.connect(self.sample_entry)
+            self.windowHandle().opacityChanged.connect(self.sample_entry)
             report["covers"].append({"phase": phase, "native_visible": True, "topmost": True, "finished": False})
             active_cover = self
 
@@ -160,13 +175,13 @@ def run(root, selection, action):
             nonlocal active_cover
             verify_reveal(reveal, self.geometry())
             assert self.backdrop_visible_at_first_paint, "Login disappeared before splash exposure"
-            assert self.entry[0] == (1., 0., True)
-            assert self.entry[-1] == (0., 1., True)
-            frames = [(login, splash) for login, splash, visible in self.entry
-                      if visible and 0 < login < 1 and 0 < splash < 1]
-            assert len(frames) >= 3, "Missing simultaneous login fade-out and splash fade-in"
-            assert all(a >= c and b <= d for (a, b), (c, d) in zip(frames, frames[1:]))
-            report["covers"][-1]["crossfade_frames"] = len(frames)
+            assert self.covered_at_login_hide, "Login hidden before full splash coverage"
+            assert all(covered for _, covered in self.entry), "Desktop exposed during crossfade"
+            frames = [alpha for alpha, _ in self.entry]
+            assert frames[0] == 0. and frames[-1] == 1. and frames == sorted(frames)
+            assert len(set(frames)) >= 5 and any(.4 < alpha < .6 for alpha in frames)
+            report["covers"][-1]["crossfade_frames"] = len(frames) - 2
+            report["covers"][-1]["covered_at_login_hide"] = self.covered_at_login_hide
             opacity = []
             self.windowHandle().opacityChanged.connect(opacity.append)
             super().dismiss(reveal)

@@ -203,12 +203,11 @@ class ProfileApplication(QObject):
                 self._finish_unlock()
             return
         if self.manager.encrypted and not self.window.motion_controller.reduced_motion:
-            # Use the login window's motion policy and keep the worker free to
-            # finish while both native windows are animating.
+            # Use the login window's motion policy while the unlock worker finishes.
             fade = self._unlock_animation = MotionVariantAnimation(self.window)
             fade.setStartValue(0.)
             fade.setEndValue(1.)
-            fade.setDuration(528)
+            fade.setDuration(720)
             fade.setEasingCurve(QEasingCurve.Type.InOutSine)
             fade.finished.connect(self._unlock_fade_finished)
         self._unlock_cover = ProfileLoadingWindow(self.window, reveal_only=True, login_fade=self._unlock_animation)
