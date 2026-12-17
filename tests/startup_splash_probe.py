@@ -128,6 +128,14 @@ def run(root, selection, action):
                 QTimer.singleShot(0, callback)
 
     class ObservedUnlockProgress(loading_ui.ProfileLoadingWindow):
+        backdrop_visible_at_first_paint = None
+
+        def paintEvent(self, event):
+            if self.backdrop_visible_at_first_paint is None:
+                self.backdrop_visible_at_first_paint = (
+                    self._previous.isVisible() and self._previous.geometry() == self.geometry())
+            super().paintEvent(event)
+
         def present(self, **kwargs):
             nonlocal active_cover
             super().present(**kwargs)
@@ -139,7 +147,11 @@ def run(root, selection, action):
         def dismiss(self, reveal=None):
             nonlocal active_cover
             verify_reveal(reveal, self.geometry())
+            assert self.backdrop_visible_at_first_paint, "Login disappeared before splash exposure"
+            opacity = []
+            self.windowHandle().opacityChanged.connect(opacity.append)
             super().dismiss(reveal)
+            assert any(0 < value < 1 for value in opacity), "Missing intermediate reveal frames"
             verify_ready(reveal)
             assert not self.isVisible()
             report["covers"][-1]["finished"] = True

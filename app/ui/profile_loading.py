@@ -84,6 +84,7 @@ class ProfileLoadingWindow(ProfileBackdrop):
         self.close_requested = False
         self._previous = previous
         self._reveal = None
+        self._painted = False
         self._motion_policy = _policy_snapshot(previous, policy)
         self._fade_in_ms = 0 if reveal_only else _FADE_IN_MS
         self._fade_out_ms = _REVEAL_MS if reveal_only else _FADE_OUT_MS
@@ -94,6 +95,7 @@ class ProfileLoadingWindow(ProfileBackdrop):
         self.setAccessibleName(ui_text('Opening personal profile'))
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         if previous is not None:
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
             self.setGeometry(previous.normalGeometry() or previous.geometry())
             self.setWindowState(previous.windowState() & _STATES)
         else:
@@ -130,6 +132,8 @@ class ProfileLoadingWindow(ProfileBackdrop):
             state = self.windowState() & _STATES
             if self._reveal is not None:
                 self._reveal.setWindowState(state)
+            elif self._previous is not None and self.isMinimized():
+                self._previous.hide()
             self.state_changed.emit(state.value)
 
     def closeEvent(self, event):  # noqa: N802
@@ -154,17 +158,21 @@ class ProfileLoadingWindow(ProfileBackdrop):
         self.show()
         if not self.isMinimized():
             self.raise_()
-        if self._previous is not None and not self.close_requested:
-            self._previous.hide()
         self.pulse.start()
-        # Deliver native exposure/paint before synchronous profile composition.
-        if paint and not self.isMinimized():
-            QApplication.processEvents(_PAINT_EVENTS)
-            self.repaint()
+        if paint:
+            self.ensure_painted()
         if not self.close_requested and not self.isMinimized():
             self._fade_to(1., self._fade_in_ms)
         else:
             self.setWindowOpacity(1.)
+
+    def ensure_painted(self):
+        # Native exposure can lag show(). Keep the shutter backdrop underneath
+        # until the cover has painted, even if unlock finished in the same tick.
+        if self.isVisible() and not self.isMinimized() and not self._painted:
+            QApplication.processEvents(_PAINT_EVENTS)
+            if not self._painted:
+                self.repaint()
 
     def dismiss(self, reveal=None):
         try:
@@ -206,6 +214,7 @@ class ProfileLoadingWindow(ProfileBackdrop):
 
     def paintEvent(self, event):  # noqa: N802
         super().paintEvent(event)
+        self._painted = True
         if not self._logo.isNull():
             painter = QPainter(self)
             side = min(64.0, self.width() * .24, self.height() * .36)

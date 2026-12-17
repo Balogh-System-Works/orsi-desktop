@@ -302,6 +302,8 @@ class ProfileApplication(QObject):
                     and old_session._vault.root == self.manager.locator.root):
                 section = tuple(old_page.sections)[old_page.tabs.currentIndex()]
         if old is not None:
+            if hasattr(cover, "ensure_painted"):
+                cover.ensure_painted()
             old._closing = True
             old.setEnabled(False)
             old._greeting_save_timer.stop()
