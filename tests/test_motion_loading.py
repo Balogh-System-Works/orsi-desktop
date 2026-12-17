@@ -3,7 +3,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QAbstractAnimation
+from PySide6.QtCore import QAbstractAnimation, QRect, QTimer
 from PySide6.QtWidgets import QWidget
 
 from app.settings.motion import MotionSettings
@@ -15,6 +15,34 @@ from app.ui.profile_loading import ProfileLoadingCover, ProfileLoadingWindow, ru
 from app.vault.profiles import ProfileManager
 from tests.test_profile_onboarding import close_controller
 from tests.test_vault_controls import PASSWORD, build_synthetic, qt, wait_for_unlock
+
+
+@pytest.mark.parametrize("operation", ["maximize", "minimize", "close"])
+def test_window_buttons_remain_live_during_reveal(qt, operation):
+    cover = ProfileLoadingWindow(geometry=QRect(20, 20, 760, 600),
+                                 policy=MotionPolicy(False, 4.0), reveal_only=True)
+    window = QWidget()
+    try:
+        cover.present()
+        cover.prepare_reveal(window)
+        window.show()
+        controls = cover.window_controls
+        assert controls.isVisible()
+        controls.maximize.click()
+        assert cover.isMaximized() and window.isMaximized()
+        controls.maximize.click()
+        assert not cover.isMaximized() and not window.isMaximized()
+        button = controls.close_button if operation == "close" else getattr(controls, operation)
+        QTimer.singleShot(0, button.click)
+        cover.dismiss(window)
+        assert not cover.isVisible()
+        assert cover.close_requested == (operation == "close")
+        assert window.isMaximized() == (operation == "maximize")
+        assert window.isMinimized() == (operation == "minimize")
+    finally:
+        cover.hide()
+        cover.deleteLater()
+        window.close()
 
 
 def test_reduced_loading_fallback_never_enters_fade_loop_and_freezes_logo(qt, monkeypatch):

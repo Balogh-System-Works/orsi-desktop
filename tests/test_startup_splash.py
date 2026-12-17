@@ -13,6 +13,9 @@ import pytest
     ("fresh", "none", 0),
     ("fresh", "create", 1),
     ("plain", "none", 1),
+    ("plain", "maximize", 1),
+    ("plain", "minimize", 1),
+    ("plain", "close", 1),
     ("locked", "none", 0),
     ("locked", "unlock", 1),
     ("locked", "legacy", 1),
@@ -36,5 +39,6 @@ def test_real_desktop_launch_and_login_show_native_splash(tmp_path, selection, a
     report = json.loads((root / "report.json").read_text(encoding="utf-8"))
     assert "error" not in report, report
     assert report["exit_code"] == 0 and report["compositions"] == compositions
-    assert [cover["phase"] for cover in report["covers"]] == (["launch"] if action == "none" else ["launch", action])
+    expected = ["launch", action] if action in {"create", "unlock", "legacy"} else ["launch"]
+    assert [cover["phase"] for cover in report["covers"]] == expected
     assert all(cover["native_visible"] and cover["topmost"] and cover["finished"] for cover in report["covers"])

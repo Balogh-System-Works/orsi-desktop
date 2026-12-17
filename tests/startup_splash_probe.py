@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 import sys
-from time import sleep
+from time import monotonic, sleep
 
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE_ROOT))
@@ -25,6 +25,38 @@ from tests.test_settings_presentation import helper_window
 from tests.test_vault_controls import PASSWORD, build_synthetic
 
 
+def exercise_controls(handle, cover, action):
+    """Target only the synthetic helper's HWND, without moving the system cursor."""
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32")
+    user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user.GetDpiForWindow.argtypes = [wintypes.HWND]
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user.IsZoomed.argtypes = user.IsIconic.argtypes = [wintypes.HWND]
+
+    def click(offset, completed):
+        bounds = wintypes.RECT()
+        assert user.GetClientRect(handle, ctypes.byref(bounds))
+        scale = user.GetDpiForWindow(handle) / 96
+        point = bounds.right - round(offset * scale) + (round(22 * scale) << 16)
+        assert user.PostMessageW(handle, 0x0201, 1, point)
+        assert user.PostMessageW(handle, 0x0202, 0, point)
+        deadline = monotonic() + 2
+        while not completed() and monotonic() < deadline:
+            sleep(.005)
+        assert completed(), (offset, action, cover._state)
+
+    click(70, lambda: user.IsZoomed(handle) and cover._state == Qt.WindowState.WindowMaximized)
+    click(70, lambda: not user.IsZoomed(handle) and cover._state == Qt.WindowState.WindowNoState)
+    if action == "maximize":
+        click(70, lambda: user.IsZoomed(handle) and cover._state == Qt.WindowState.WindowMaximized)
+    elif action == "minimize":
+        click(114, lambda: user.IsIconic(handle) and cover._state == Qt.WindowState.WindowMinimized)
+    else:
+        click(26, lambda: cover.close_requested)
+
+
 def run(root, selection, action):
     root.mkdir()
     report = {"selection": selection, "action": action, "covers": [], "compositions": 0}
@@ -40,17 +72,26 @@ def run(root, selection, action):
     desktop_owner = None
     phase = "launch"
     prepared = []
+    interactive = action in {"maximize", "minimize", "close"}
 
     def verify_reveal(reveal, geometry):
         assert reveal is not None and reveal.isVisible() and reveal.geometry() == geometry
+        assert reveal.window_controls.isVisible()
+        assert not reveal.app_controls.isVisible()
+        assert not any(button.isEnabled() or button.hasFocus() for button in (
+            reveal.new_session_button, reveal.settings_button, reveal.history_button))
         if reveal.service is not None:
             assert reveal._history_loaded and reveal.history_sidebar.list.count() == 2
             assert prepared[-1] is reveal.service
+        else:
+            assert reveal.history_sidebar.list.count() == 0
+
+    def verify_ready(reveal):
+        assert reveal.app_controls.isVisible() == (reveal.service is not None)
+        if reveal.service is not None:
             reveal.history_button.click()
             assert reveal._history_list_thread is None, "Opening the prepared sidebar started another read"
             reveal.history_button.click()
-        else:
-            assert reveal.history_sidebar.list.count() == 0
 
     class ObservedCover(loading_ui.ProfileLoadingCover):
         def present(self):
@@ -68,13 +109,22 @@ def run(root, selection, action):
 
         def dismiss(self, reveal=None):
             nonlocal active_cover
-            verify_reveal(reveal, self.geometry)
+            if interactive:
+                assert not reveal.app_controls.isVisible()
+            else:
+                verify_reveal(reveal, self.geometry)
             super().dismiss(reveal)
+            if interactive:
+                assert reveal.isMaximized() == (action == "maximize")
+                assert reveal.isMinimized() == (action == "minimize")
+                assert reveal.isVisible() == (action != "close")
+            else:
+                verify_ready(reveal)
             assert self.observed_process.poll() == 0 and self.process is None
             report["covers"][-1]["finished"] = True
             active_cover = None
             if phase == "launch":
-                callback = desktop_owner.application.quit if action == "none" else desktop_owner.continue_login
+                callback = desktop_owner.application.quit if action == "none" or interactive else desktop_owner.continue_login
                 QTimer.singleShot(0, callback)
 
     class ObservedUnlockProgress(loading_ui.ProfileLoadingWindow):
@@ -90,19 +140,24 @@ def run(root, selection, action):
             nonlocal active_cover
             verify_reveal(reveal, self.geometry())
             super().dismiss(reveal)
+            verify_ready(reveal)
             assert not self.isVisible()
             report["covers"][-1]["finished"] = True
             active_cover = None
 
     def require_visible_cover():
         assert active_cover is not None
-        if isinstance(active_cover, ObservedCover):
+        if action == "close" and active_cover.close_requested:
+            assert active_cover.close_requested
+        elif isinstance(active_cover, ObservedCover):
             helper_window(active_cover.process.pid)
         else:
             assert active_cover.isVisible()
 
     def build(**kwargs):
         require_visible_cover()
+        if interactive:
+            exercise_controls(helper_window(active_cover.process.pid), active_cover, action)
         sleep(.2)  # Composition deliberately blocks the parent's Qt event loop.
         report["compositions"] += 1
         composition = build_synthetic(**kwargs)

@@ -9,11 +9,11 @@ import subprocess
 import sys
 from threading import Event, Thread
 
-from PySide6.QtCore import QEasingCurve, QEventLoop, QObject, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QEventLoop, QObject, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication)
 
-from app.ui.window_frame import DEFAULT_WINDOW_SIZE
+from app.ui.window_frame import DEFAULT_WINDOW_SIZE, WindowControls, WindowsFrame
 from app.settings.motion import SPEEDS
 from app.ui.motion_runtime import (MotionPolicy, MotionPropertyAnimation as QPropertyAnimation,
                                    MotionVariantAnimation as QVariantAnimation, motion_policy)
@@ -30,6 +30,25 @@ log = logging.getLogger(__name__)
 def _policy_snapshot(previous, policy=None):
     source = motion_policy(previous) if policy is None else policy
     return MotionPolicy(source.reduced_motion, source.speed)
+
+
+_STATES = Qt.WindowState.WindowMinimized | Qt.WindowState.WindowMaximized
+
+
+def _show_navigation(window):
+    if (window is not None and hasattr(window, "app_controls")
+            and not getattr(window, "_profile_locked", False) and not getattr(window, "_closing", False)):
+        window.app_controls.setEnabled(True)
+        window.app_controls.show()
+
+
+def _paint_reveal(window):
+    if window is not None and window.isVisible() and not window.isMinimized():
+        window.raise_()
+        window.activateWindow()
+        QApplication.processEvents(_PAINT_EVENTS)
+        window.repaint()
+        QApplication.processEvents(_PAINT_EVENTS)
 
 
 class ProfileBackdrop(QWidget):
@@ -52,9 +71,19 @@ class ProfileBackdrop(QWidget):
 
 
 class ProfileLoadingWindow(ProfileBackdrop):
+    state_changed = Signal(int)
+    closed_by_user = Signal()
+
     def __init__(self, previous=None, *, geometry=None, policy=None, reveal_only=False):
-        super().__init__(None, Qt.WindowType.SplashScreen | Qt.WindowType.FramelessWindowHint
-                         | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.WindowStaysOnTopHint)
+        super().__init__(None, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint
+                         | Qt.WindowType.WindowStaysOnTopHint)
+        self._window_frame = WindowsFrame(self)
+        self.window_controls = WindowControls(self, self)
+        self.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self.close_requested = False
+        self._previous = previous
+        self._reveal = None
         self._motion_policy = _policy_snapshot(previous, policy)
         self._fade_in_ms = 0 if reveal_only else _FADE_IN_MS
         self._fade_out_ms = _REVEAL_MS if reveal_only else _FADE_OUT_MS
@@ -64,8 +93,11 @@ class ProfileLoadingWindow(ProfileBackdrop):
         self.setWindowIcon(app_icon())
         self.setAccessibleName(ui_text('Opening personal profile'))
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setGeometry(previous.geometry() if previous is not None else geometry)
+        if previous is not None:
+            self.setGeometry(previous.normalGeometry() or previous.geometry())
+            self.setWindowState(previous.windowState() & _STATES)
+        else:
+            self.setGeometry(geometry)
         self._logo = QPixmap(str(Path(__file__).with_name("assets") / "bsw_o.png"))
         self._breath = 0.0
         self.pulse = QVariantAnimation(self)
@@ -75,6 +107,44 @@ class ProfileLoadingWindow(ProfileBackdrop):
         self.pulse.setLoopCount(-1)
         self.pulse.valueChanged.connect(self._pulse_frame)
 
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self._window_frame.configure()
+
+    def nativeEvent(self, event_type, message):  # noqa: N802
+        frame = getattr(self, "_window_frame", None)
+        if frame is not None:
+            handled, result = frame.handle(message)
+            if handled:
+                return True, result
+        return super().nativeEvent(event_type, message)
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        self.window_controls.move(self.width() - self.window_controls.width() - 8, 8)
+
+    def changeEvent(self, event):  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "_reveal"):
+            self.window_controls.refresh()
+            state = self.windowState() & _STATES
+            if self._reveal is not None:
+                self._reveal.setWindowState(state)
+            self.state_changed.emit(state.value)
+
+    def closeEvent(self, event):  # noqa: N802
+        self.close_requested = True
+        self.pulse.stop()
+        self.closed_by_user.emit()
+        if self._previous is not None and self._reveal is None and getattr(self._previous, "_profile_locked", False):
+            self._previous.close()
+        super().closeEvent(event)
+
+    def prepare_reveal(self, window):
+        self._reveal = window
+        window.setGeometry(self.normalGeometry() or self.geometry())
+        window.setWindowState(self.windowState() & _STATES)
+
     def _pulse_frame(self, progress):
         self._breath = (1.0 - cos(2.0 * pi * progress)) / 2.0
         self.update()
@@ -82,29 +152,30 @@ class ProfileLoadingWindow(ProfileBackdrop):
     def present(self, *, paint=True):
         self.setWindowOpacity(1. if not self._fade_in_ms or self._motion_policy.reduced_motion else 0.)
         self.show()
-        self.raise_()
+        if not self.isMinimized():
+            self.raise_()
+        if self._previous is not None and not self.close_requested:
+            self._previous.hide()
         self.pulse.start()
         # Deliver native exposure/paint before synchronous profile composition.
-        if paint:
+        if paint and not self.isMinimized():
             QApplication.processEvents(_PAINT_EVENTS)
             self.repaint()
-        self._fade_to(1., self._fade_in_ms)
+        if not self.close_requested and not self.isMinimized():
+            self._fade_to(1., self._fade_in_ms)
+        else:
+            self.setWindowOpacity(1.)
 
     def dismiss(self, reveal=None):
         try:
-            if self.isVisible():
-                if reveal is not None and reveal.isVisible():
-                    # Native show/exposure is asynchronous. Paint the replacement
-                    # before reducing the cover's opacity.
-                    reveal.raise_()
-                    reveal.activateWindow()
-                    QApplication.processEvents(_PAINT_EVENTS)
-                    reveal.repaint()
-                    QApplication.processEvents(_PAINT_EVENTS)
+            if self.isVisible() and not self.isMinimized():
+                _paint_reveal(reveal)
                 self._fade_to(0., self._fade_out_ms)
         finally:
             self.pulse.stop()
-            self.close()
+            self.hide()
+            if not self.close_requested:
+                _show_navigation(reveal)
 
     def _fade_to(self, opacity, duration_ms):
         # Profile composition blocks the UI thread. Finish fading in before it
@@ -119,16 +190,18 @@ class ProfileLoadingWindow(ProfileBackdrop):
         animation.setEndValue(opacity)
         animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
         animation.finished.connect(loop.quit)
+        self.closed_by_user.connect(loop.quit)
         application = QApplication.instance()
         application.aboutToQuit.connect(loop.quit)
         try:
             animation.start()
-            # Keep painting/timers alive without admitting queued user input.
-            loop.exec(_PAINT_EVENTS)
+            # Application modality keeps input on the cover during the fade.
+            loop.exec()
         finally:
             animation.stop()
             animation.deleteLater()
             application.aboutToQuit.disconnect(loop.quit)
+            self.closed_by_user.disconnect(loop.quit)
         self.setWindowOpacity(opacity)
 
     def paintEvent(self, event):  # noqa: N802
@@ -146,12 +219,21 @@ class ProfileLoadingWindow(ProfileBackdrop):
 
 class ProfileLoadingCover(QObject):
     """Keep the public artwork animating while startup or profile composition blocks Qt."""
+    changed = Signal()
+    finished = Signal()
+
     def __init__(self, previous=None, *, policy=None):
         super().__init__(QApplication.instance())
         self._motion_policy = _policy_snapshot(previous, policy)
         self._startup = previous is None
+        self._previous = previous
+        self._state = Qt.WindowState.WindowNoState
+        self._reveal = None
+        self.close_requested = False
+        self.changed.connect(self._sync_state)
         if previous is not None:
-            self.geometry = previous.geometry()
+            self.geometry = previous.normalGeometry() or previous.geometry()
+            self._state = previous.windowState() & _STATES
         else:
             available = QApplication.primaryScreen().availableGeometry()
             self.geometry = QRect(0, 0, min(DEFAULT_WINDOW_SIZE[0], available.width()),
@@ -168,6 +250,8 @@ class ProfileLoadingCover(QObject):
         if self._startup:
             # Show the artwork immediately, then fade over the first painted window.
             arguments.append("startup")
+        elif self._state.value:
+            arguments.append(str(self._state.value))
         compiled = getattr(sys, "frozen", False) or "__compiled__" in globals()
         command = [sys.executable, *([] if compiled else ["-m", "app.main"]), "--profile-loading", *arguments]
         ready = Event()
@@ -178,42 +262,84 @@ class ProfileLoadingCover(QObject):
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, env=process_environment(EXECUTION | PROFILE), creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             process = self.process
-            def read_ready():
+            def read_events():
                 try:
                     acknowledged.append(process.stdout.readline().strip() == "ready")
+                    ready.set()
+                    # The UI thread may be composing the desktop. Keep the latest
+                    # state for first show, then notify Qt during the reveal.
+                    for line in process.stdout:
+                        value = line.strip()
+                        if value == "close":
+                            self.close_requested = True
+                        elif value in {"0", "1", "2", "3"}:
+                            self._state = Qt.WindowState(int(value))
+                        else:
+                            continue
+                        self.changed.emit()
                 except (OSError, ValueError):
-                    acknowledged.append(False)
+                    pass
                 finally:
                     ready.set()
-            Thread(target=read_ready, daemon=True).start()
+                    self.finished.emit()
+            self._reader = Thread(target=read_events, daemon=True)
+            self._reader.start()
             if not ready.wait(8) or not acknowledged or not acknowledged[0] or self.process.poll() is not None:
                 raise RuntimeError("Loading cover unavailable")
+            if self._previous is not None:
+                self._previous.hide()
         except (OSError, RuntimeError):
             self.abort()
             # A failed presentation helper must never prevent profile access.
-            self.fallback = ProfileLoadingWindow(geometry=self.geometry, policy=self._motion_policy,
+            self.fallback = ProfileLoadingWindow(self._previous, geometry=self.geometry, policy=self._motion_policy,
                                                  reveal_only=self._startup)
             self.fallback.present()
+
+    def prepare_reveal(self, window):
+        if self.fallback is not None:
+            self.fallback.prepare_reveal(window)
+            self.close_requested = self.fallback.close_requested
+        else:
+            self._reveal = window
+            window.setGeometry(self.geometry)
+            self._sync_state()
+
+    def _sync_state(self):
+        if self._reveal is not None:
+            if self.close_requested:
+                self._reveal.hide()
+            elif self._reveal.windowState() & _STATES != self._state:
+                self._reveal.setWindowState(self._state)
 
     def dismiss(self, reveal=None):
         try:
             if self.fallback is not None:
                 self.fallback.dismiss(reveal)
+                self.close_requested = self.fallback.close_requested
                 self.fallback.deleteLater()
                 self.fallback = None
             elif self.process is not None:
-                if reveal is not None and reveal.isVisible():
-                    reveal.raise_()
-                    reveal.activateWindow()
-                    QApplication.processEvents(_PAINT_EVENTS)
-                    reveal.repaint()
-                    QApplication.processEvents(_PAINT_EVENTS)
+                _paint_reveal(reveal)
+                loop = QEventLoop()
+                self.finished.connect(loop.quit)
+                timeout = QTimer(loop)
+                timeout.setSingleShot(True)
+                timeout.timeout.connect(loop.quit)
                 try:
                     self.process.stdin.write("fade\n")
                     self.process.stdin.flush()
-                    self.process.wait(timeout=3)
-                except (OSError, subprocess.TimeoutExpired) as error:
+                    timeout.start(3000)
+                    if self._reader.is_alive():
+                        loop.exec(_PAINT_EVENTS)
+                    self.process.wait(timeout=0.5)
+                except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                     log.warning("Loading helper did not exit gracefully (%s).", type(error).__name__)
+                finally:
+                    self.finished.disconnect(loop.quit)
+                    self._sync_state()
+                    self._reveal = None
+                if not self.close_requested:
+                    _show_navigation(reveal)
         finally:
             self.abort()
 
@@ -226,7 +352,7 @@ class ProfileLoadingCover(QObject):
                         process.stdin.write("abort\n")
                         process.stdin.flush()
                         process.wait(timeout=0.5)
-                    except (OSError, subprocess.TimeoutExpired):
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
                         if process.poll() is None:
                             log.warning("Terminating owned loading helper (pid %d).", process.pid)
                             process.terminate()
@@ -243,12 +369,12 @@ class ProfileLoadingCover(QObject):
                     process.stdout.close()
         if self.fallback is not None:
             self.fallback.pulse.stop()
-            self.fallback.close()
+            self.fallback.hide()
 
 
 def run_loading_helper(arguments):
     """Private presentation entrypoint: public assets, geometry and motion flags."""
-    if len(arguments) not in (4, 6, 7) or len(arguments) == 7 and arguments[6] != "startup":
+    if len(arguments) not in (4, 6, 7) or len(arguments) == 7 and arguments[6] not in {"startup", "1", "2", "3"}:
         return 2
     try:
         geometry = QRect(*(int(value) for value in arguments[:4]))
@@ -265,7 +391,10 @@ def run_loading_helper(arguments):
     application = QApplication([sys.argv[0]])
     from app.ui.branding import configure_application
     configure_application(application)
-    loading = ProfileLoadingWindow(geometry=geometry, policy=policy, reveal_only=len(arguments) == 7)
+    mode = arguments[6] if len(arguments) == 7 else None
+    loading = ProfileLoadingWindow(geometry=geometry, policy=policy, reveal_only=mode == "startup")
+    if mode and mode != "startup":
+        loading.setWindowState(Qt.WindowState(int(mode)))
     class Commands(QObject):
         received = Signal(str)
     commands = Commands()
@@ -279,7 +408,7 @@ def run_loading_helper(arguments):
             loading.dismiss()
         else:
             loading.pulse.stop()
-            loading.close()
+            loading.hide()
         application.quit()
     commands.received.connect(receive)
     def listen():
@@ -290,4 +419,10 @@ def run_loading_helper(arguments):
     if finished:
         return 0
     print("ready", flush=True)
+    loading.state_changed.connect(lambda state: print(state, flush=True))
+    loading.closed_by_user.connect(lambda: print("close", flush=True))
+    if loading.close_requested:
+        print("close", flush=True)
+    elif loading.windowState() & _STATES:
+        print((loading.windowState() & _STATES).value, flush=True)
     return application.exec()

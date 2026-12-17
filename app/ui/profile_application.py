@@ -40,7 +40,7 @@ class ProfileUnlockWorker(QThread):
 
 class ProfileApplication(QObject):
     def __init__(self, application, application_root, builder, *, manager=None, initial_session=None,
-                 legacy_logging=None, window_factory=None, initial_geometry=None):
+                 legacy_logging=None, window_factory=None, initial_geometry=None, initial_cover=None):
         super().__init__(application)
         self.application, self.builder = application, builder
         self.manager = manager or ProfileManager(application_root)
@@ -49,6 +49,7 @@ class ProfileApplication(QObject):
         self.legacy_logging = legacy_logging
         self.window_factory = window_factory or MainWindow
         self.initial_geometry = initial_geometry
+        self.initial_cover = initial_cover
         self._composition = (None, None)
         self.window = None
         self._retired = []
@@ -236,6 +237,8 @@ class ProfileApplication(QObject):
                         cover.close()
                         cover.deleteLater()
                     self.window.close()
+                    if not self.window.isVisible():
+                        self.application.quit()
             else:
                 if self.manager.active:
                     self._legacy_selected = False
@@ -271,19 +274,25 @@ class ProfileApplication(QObject):
                                                   or getattr(self.window, "_profile_session", None) is not None)))):
                 loading = ProfileLoadingCover(self.window)
                 loading.present()
-            self._render(message, show_profile=show_profile)
+            cover = loading or self.initial_cover
+            self.initial_cover = None
+            self._render(message, show_profile=show_profile, cover=cover)
         finally:
             try:
                 if loading is not None:
                     try:
                         loading.dismiss(reveal=self.window)
+                        if getattr(loading, "close_requested", False) and self.window is not None:
+                            self.window.close()
+                            if not self.window.isVisible():
+                                self.application.quit()
                     finally:
                         loading.deleteLater()
             finally:
                 # Retired views must survive the fade's local event loop.
                 self._collect_retired()
 
-    def _render(self, message="", *, show_profile=False):
+    def _render(self, message="", *, show_profile=False, cover=None):
         old = self.window
         section = None
         if old is not None and self.manager.active:
@@ -400,10 +409,18 @@ class ProfileApplication(QObject):
             page._buttons(((ui_text('Restore encrypted backup…'), lambda: restore_dialog(page, self.manager, page.transition_requested.emit)),))
         if not locked:
             self.window.prepare_conversation_history()
-        if old is not None and old.isMaximized():
-            self.window.showMaximized()
-        else:
-            self.window.show()
+        # Prepare history before disabling the parent of the history button.
+        # Keep navigation out of the first frame and out of keyboard traversal.
+        if locked or cover is not None:
+            self.window.app_controls.hide()
+            self.window.app_controls.setEnabled(False)
+        if hasattr(cover, "prepare_reveal"):
+            cover.prepare_reveal(self.window)
+        elif old is not None:
+            self.window.setWindowState(old.windowState())
+        if getattr(cover, "close_requested", False) is True:
+            return
+        self.window.show()
         if locked:
             self.window.settings_panel.hide()
             self.window.login_panel.show()

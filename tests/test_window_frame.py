@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.ui.main_window import MainWindow
 from app.ui.window_frame import resize_edges
+from tests.test_application_shutdown import wait_for_close
 
 
 class WindowFrameTests(unittest.TestCase):
@@ -80,7 +81,7 @@ class WindowFrameTests(unittest.TestCase):
         self.assertTrue(window.isMinimized())
         window.showNormal()
         window.window_controls.close_button.click()
-        self.app.processEvents()
+        wait_for_close(window, self.app)
         self.assertFalse(window.isVisible())
         self.assertEqual(service.shutdown_count, 1)
         self.assertEqual(inference.close_count, 1)

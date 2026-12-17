@@ -56,6 +56,8 @@ def main(*, profile_session=None) -> int:
         loading = ProfileLoadingCover(policy=startup_motion_policy(manager, PATHS.state, profile_session))
         try:
             loading.present()
+            if getattr(loading, "close_requested", False) is True:
+                return 0
             from app.ui.profile_application import ProfileApplication
             try:
                 startup_agent_config = load_agent_feature_config()
@@ -69,16 +71,17 @@ def main(*, profile_session=None) -> int:
                 return build_application(agent_config_override=startup_agent_config,
                     full_local_read_acknowledged=full_local_read_acknowledged, **kwargs)
             owner = ProfileApplication(app, PATHS.root, compose, manager=manager, initial_session=profile_session,
-                initial_geometry=loading.geometry,
+                initial_geometry=loading.geometry, initial_cover=loading,
                 legacy_logging=lambda: configure_logging(PATHS.state / "orsi.log"))
             instance.activation_requested.connect(owner.activate)
-            owner.start()
+            if getattr(loading, "close_requested", False) is not True:
+                owner.start()
         finally:
             try:
                 loading.dismiss(reveal=owner.window if owner is not None else None)
             finally:
                 loading.deleteLater()
-        result = app.exec()
+        result = 0 if getattr(loading, "close_requested", False) is True else app.exec()
     finally:
         try:
             if owner is not None:
