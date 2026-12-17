@@ -37,9 +37,9 @@ vault = ["PyNaCl==1.6.2"]
 orsi = "app.main:main"
 
 [project.urls]
-Repository = "https://github.com/poetaservus/orsi-desktop"
-Issues = "https://github.com/poetaservus/orsi-desktop/issues"
-Documentation = "https://github.com/poetaservus/orsi-desktop/blob/main/docs/README.md"
+Repository = "https://github.com/Balogh-System-Works/orsi-desktop"
+Issues = "https://github.com/Balogh-System-Works/orsi-desktop/issues"
+Documentation = "https://github.com/Balogh-System-Works/orsi-desktop/blob/main/docs/README.md"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

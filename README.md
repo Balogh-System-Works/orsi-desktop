@@ -4,7 +4,7 @@ O.R.S.I. is a portable Windows desktop assistant for chat, document review, and 
 
 ## Quick Start
 
-Clone the repository or extract the [source ZIP](https://github.com/poetaservus/orsi-desktop/archive/refs/heads/main.zip) to a writable folder, then double-click `ORSI.exe`. The first launch downloads portable Python and the pinned dependencies into `runtime/python` before the splash appears. Later launches verify and reuse that runtime. Open `ORSI.cmd` for the same setup with visible progress and diagnostics.
+Clone the repository or extract the [source ZIP](https://github.com/Balogh-System-Works/orsi-desktop/archive/refs/heads/main.zip) to a writable folder, then double-click `ORSI.exe`. The first launch downloads portable Python and the pinned dependencies into `runtime/python` before the splash appears. Later launches verify and reuse that runtime. Open `ORSI.cmd` for the same setup with visible progress and diagnostics.
 
 For a Git clone, open **Settings → About → Check for updates**. Review incoming commits and confirm **Update and restart** to update in place. Checks are manual. See [updates and recovery](docs/getting-started.md#update-a-git-clone).
 

@@ -23,10 +23,10 @@ from app.vault.types import StorageUnavailable
 
 
 REPOSITORY_ID = 1483823659
-FETCH_URLS = {name: f"https://github.com/{name}.git" for name in (
-    "poetaservus/orsi-desktop", "Balogh-System-Works/orsi-desktop",
-)}
-ORIGINS = {prefix + name.lower() for name in FETCH_URLS
+REPOSITORY = "Balogh-System-Works/orsi-desktop"
+FETCH_URL = f"https://github.com/{REPOSITORY}.git"
+# The former name identifies existing installations only. Never fetch from it.
+ORIGINS = {prefix + name.lower() for name in (REPOSITORY, "poetaservus/orsi-desktop")
            for prefix in ("https://github.com/", "git@github.com:", "ssh://git@github.com/")}
 MAX_METADATA = 64 * 1024
 IDENTITY_FAILED = "Update blocked. Could not verify the official GitHub repository. Check GitHub access and retry later."
@@ -88,10 +88,11 @@ def _verified_endpoint():
             or data.get("visibility") != "public" or data.get("default_branch") != "main"):
         raise UpdateError(IDENTITY_FAILED)
     # Never pass a URL supplied by the API or local Git configuration to Git.
-    for name, endpoint in FETCH_URLS.items():
-        if data.get("full_name") == name and data.get("clone_url") == endpoint:
-            return endpoint
-    raise UpdateError(IDENTITY_FAILED)
+    for field, expected in (("full_name", REPOSITORY), ("clone_url", FETCH_URL)):
+        value = data.get(field)
+        if not isinstance(value, str) or not value.isascii() or value.lower() != expected.lower():
+            raise UpdateError(IDENTITY_FAILED)
+    return FETCH_URL
 
 
 @dataclass(frozen=True)
@@ -214,8 +215,8 @@ class Checkout:
             raise UpdateError(UNAVAILABLE)
         # NUL delimiters keep multiple values and embedded newlines unambiguous.
         urls = self.run("config", "--local", "-z", "--get-all", "remote.origin.url", optional=True)
-        origin = urls.removesuffix("\0").removesuffix("/").removesuffix(".git")
-        if not origin.isascii() or origin.lower() not in ORIGINS:
+        origin = urls.removesuffix("\0").removesuffix("/")
+        if not origin.isascii() or origin.lower().removesuffix(".git") not in ORIGINS:
             raise UpdateError("Update blocked. Verify that origin points to the official O.R.S.I. repository.")
         if self.run("symbolic-ref", "-q", MAIN, optional=True):
             raise UpdateError("Update blocked. Review the redirected origin/main tracking reference.")

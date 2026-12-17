@@ -26,12 +26,12 @@ from app.state.storage import JsonStore
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows source maintenance")
 GIT = update.bundled_git_executable(PATHS.root)
 LEGACY = "poetaservus/orsi-desktop"
-FUTURE = "Balogh-System-Works/orsi-desktop"
+CANONICAL = "Balogh-System-Works/orsi-desktop"
 OLD_URL = f"https://github.com/{LEGACY}.git"
-NEW_URL = f"https://github.com/{FUTURE}.git"
+NEW_URL = f"https://github.com/{CANONICAL}.git"
 
 
-def metadata(name=LEGACY, **changes):
+def metadata(name=CANONICAL, **changes):
     fields = {"id": 1483823659, "full_name": name, "clone_url": f"https://github.com/{name}.git",
               "private": False, "fork": False, "visibility": "public", "default_branch": "main"}
     return json.dumps({**fields, **changes}).encode()
@@ -140,24 +140,23 @@ def test_zip_never_starts_git(tmp_path, monkeypatch, api):
     api.assert_not_called()
 
 
-@pytest.mark.parametrize("name", [LEGACY, FUTURE])
+@pytest.mark.parametrize("name", [LEGACY.upper(), CANONICAL.swapcase()])
 @pytest.mark.parametrize("form", ["https://github.com/{}.git", "https://github.com/{}/",
-                                  "git@github.com:{}.git", "ssh://git@github.com/{}"])
-def test_official_origins_before_and_after_transfer(repo, api, fetches, name, form):
+                                  "git@github.com:{}.GIT", "ssh://git@github.com/{}"])
+def test_official_origins_fetch_only_from_organization(repo, api, fetches, name, form):
     root, _ = repo
     origin = form.format(name)
     git(root, "remote", "set-url", "origin", origin)
-    api.return_value.getresponse.side_effect = [response(metadata()), response(metadata(FUTURE))]
+    api.return_value.getresponse.side_effect = [response(metadata(CANONICAL.upper(), clone_url=NEW_URL.lower()))]
     assert update.check(root).count == 0
-    assert update.check(root).count == 0
-    assert fetches == [OLD_URL, NEW_URL]
+    assert fetches == [NEW_URL]
     assert git(root, "config", "--get-all", "remote.origin.url") == origin
 
 
 @pytest.mark.parametrize("origin", [
     "https://github.com/fork/orsi-desktop", "git@github.com:Balogh-System-Works/another",
-    "https://github.com.example.invalid/" + LEGACY, "https://user@github.com/" + FUTURE,
-    "ssh://git@github.com:22/" + FUTURE, "http://github.com/" + LEGACY, NEW_URL + "?ref=main",
+    "https://github.com.example.invalid/" + LEGACY, "https://user@github.com/" + CANONICAL,
+    "ssh://git@github.com:22/" + CANONICAL, "http://github.com/" + LEGACY, NEW_URL + "?ref=main",
     OLD_URL + "\n", "https://github.com/Balogh-System-WorKs/orsi-desktop", None,
 ])
 def test_untrusted_or_multiple_origins_never_contact_github(repo, api, origin):
@@ -174,7 +173,7 @@ def test_untrusted_or_multiple_origins_never_contact_github(repo, api, origin):
 def test_anonymous_direct_lookup(api, monkeypatch):
     monkeypatch.setenv("GITHUB_TOKEN", "sensitive")
     monkeypatch.setenv("HTTPS_PROXY", "https://example.invalid/sensitive")
-    assert update._verified_endpoint() == OLD_URL
+    assert update._verified_endpoint() == NEW_URL
     api.assert_called_once_with("api.github.com", timeout=10)
     api.return_value.request.assert_called_once_with("GET", "/repositories/1483823659", headers={
         "User-Agent": "ORSI-Desktop-Updater", "Accept": "application/vnd.github+json", "Cache-Control": "no-cache",
@@ -197,12 +196,14 @@ def test_http_errors_never_follow_or_fall_back(api, status):
 @pytest.mark.parametrize("body", [
     metadata(id=1), metadata(id="1483823659"), metadata(id=1483823659.0), metadata(private=True),
     metadata(fork=True), metadata(visibility="private"), metadata(default_branch="other"),
-    metadata("fork/orsi-desktop"), metadata(FUTURE, clone_url=OLD_URL),
+    metadata("fork/orsi-desktop"), metadata(clone_url=OLD_URL), metadata(LEGACY),
+    metadata(CANONICAL.replace("k", "K")), metadata(clone_url=None),
     metadata(clone_url="https://example.invalid/sensitive"), metadata(full_name=[]),
     b'{"id":1,' + metadata()[1:], b'{}', b'[]', b'{"id":', b'\xff', b'[' * 2000,
     metadata() + b' ' * update.MAX_METADATA,
 ], ids=["id", "string", "float", "private", "fork", "visibility", "branch", "owner", "inconsistent",
-        "external", "type", "duplicate", "missing", "array", "json", "utf8", "depth", "size"])
+        "former-owner", "unicode", "url-type", "external", "type", "duplicate", "missing", "array",
+        "json", "utf8", "depth", "size"])
 def test_unverified_metadata_blocks_fetch(api, body):
     api.return_value.getresponse.side_effect = [response(body)]
     checkout = Mock()
@@ -229,17 +230,20 @@ def test_identity_transport_failure_is_closed_and_redacted(api, problem):
     api.return_value.close.assert_called_once()
 
 
-def test_identity_change_at_apply_preserves_checkout(repo, api, fetches, monkeypatch):
+@pytest.mark.parametrize("body,status", [
+    (metadata(id=1), 200), (metadata(LEGACY), 200), (metadata(), 301),
+], ids=["id", "former-owner", "redirect"])
+def test_identity_change_at_apply_preserves_checkout(repo, api, fetches, monkeypatch, body, status):
     root, remote = repo
     commit(remote)
     approved = update.check(root)
-    api.return_value.getresponse.side_effect = [response(metadata(FUTURE, id=1))]
+    api.return_value.getresponse.side_effect = [response(body, status)]
     update.check(root, approved=approved)
     monkeypatch.setattr(update, "maintenance_active", lambda root: True)
     put(root, ".git/orsi-update", f"{approved.current} {approved.target} closed")
     with pytest.raises(update.UpdateError, match="verify"):
         update.maintain(root, "apply", approved.current, approved.target)
-    assert fetches == [OLD_URL] and api.call_count == 2
+    assert fetches == [NEW_URL] and api.call_count == 2
     assert git(root, "rev-parse", "HEAD") == approved.current
     assert (root / "profiles/one/vault").read_text() == "synthetic"
 
@@ -253,7 +257,8 @@ def test_checkout_and_packed_revision(repo):
 
 
 @pytest.mark.parametrize("condition,expected", [
-    ("node", "unavailable"), ("missing", "Bundled Git"), ("origin", "origin"), ("branch", "main branch"),
+    ("NODE_MANIFEST.json", "unavailable"), ("PACKAGE_MANIFEST.json", "unavailable"),
+    ("missing", "Bundled Git"), ("origin", "origin"), ("branch", "main branch"),
     ("dirty", "local changes"), ("untracked", "local changes"), ("hidden", "hidden index"),
     ("rewrite", "configuration"), ("busy", "Git operation"), ("custom-profile", "protected"),
     ("redirected", "redirected"),
@@ -262,8 +267,8 @@ def test_local_blockers_never_fetch(repo, monkeypatch, condition, expected, api)
     root, _ = repo
     fetch = Mock(side_effect=AssertionError)
     monkeypatch.setattr(update.Checkout, "fetch", fetch)
-    if condition == "node":
-        put(root, "NODE_MANIFEST.json")
+    if condition.endswith("_MANIFEST.json"):
+        put(root, condition)
     elif condition == "missing":
         monkeypatch.setattr(update, "bundled_git_executable", lambda root: None)
     elif condition == "origin":
@@ -313,8 +318,10 @@ def test_protected_and_ignored_collisions(repo, name):
 def test_preview_apply_and_preserve_profile(repo, monkeypatch, api, fetches, origin):
     root, remote = repo
     git(root, "remote", "set-url", "origin", origin)
-    if origin == NEW_URL:
-        api.return_value.getresponse.side_effect = lambda: response(metadata(FUTURE))
+    git(root, "remote", "set-url", "--push", "origin", "git@example.invalid:custom/push")
+    config = (root / ".git/config").read_bytes()
+    for path in ("profiles/one/credentials", "profiles/one/conversations"):
+        put(root, path)
     old = git(root, "rev-parse", "HEAD")
     commit(remote, name="ORSI.exe", body="<b>first</b>")
     target = commit(remote, body="second")
@@ -331,10 +338,11 @@ def test_preview_apply_and_preserve_profile(repo, monkeypatch, api, fetches, ori
     update.maintain(root, "apply", old, target)
     put(root, ".git/orsi-update", f"{old} {target} updated")
     update.maintain(root, "verify", old, target)
-    assert fetches == [origin, origin] and api.call_count == 2
-    assert git(root, "config", "--get-all", "remote.origin.url") == origin
+    assert fetches == [NEW_URL, NEW_URL] and api.call_count == 2
+    assert (root / ".git/config").read_bytes() == config
     assert (root / "app/change.py").read_text() == "second"
-    for name in ("state/profile_locator_v1.json", "profiles/one/vault", "workspace/notes", "config/api.local.json"):
+    for name in ("state/profile_locator_v1.json", "profiles/one/vault", "profiles/one/credentials",
+                 "profiles/one/conversations", "workspace/notes", "config/api.local.json"):
         assert (root / name).read_text() == "synthetic"
 
 
@@ -426,8 +434,8 @@ def test_external_process_and_recovery(repo, failure, stage, calls, legacy, api,
     assert update.check(root) == approved  # A check cannot resume an interrupted installation.
     assert record.read_text() == "interrupted"
     update.check(root, approved=approved)
-    assert fetches == [OLD_URL, OLD_URL]
-    put(root, "runtime/github.json", metadata(FUTURE).decode())
+    assert fetches == [OLD_URL if legacy else NEW_URL] * 2
+    put(root, "runtime/github.json", metadata().decode())
     put(root, "runtime/fixture.cmd", f'@echo off\n"{sys.executable}" -I -B runtime\\worker.py %5 %6 %7\nexit /b %errorlevel%\n')
     put(root, "runtime/worker.py", """
 import importlib.util

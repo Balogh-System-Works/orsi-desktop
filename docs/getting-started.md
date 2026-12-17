@@ -4,7 +4,7 @@ The public bootstrap targets Windows 11 x64 with Windows PowerShell 5.1 and the 
 
 ## Start O.R.S.I.
 
-Clone `https://github.com/poetaservus/orsi-desktop.git` or extract the source ZIP, then double-click `ORSI.exe`. It runs the same setup and verification as `ORSI.cmd` without showing a terminal. The first download or a repair can take several minutes before the splash appears. Use `ORSI.cmd` for visible progress and diagnostics.
+Clone `https://github.com/Balogh-System-Works/orsi-desktop.git` or extract the source ZIP, then double-click `ORSI.exe`. It runs the same setup and verification as `ORSI.cmd` without showing a terminal. The first download or a repair can take several minutes before the splash appears. Use `ORSI.cmd` for visible progress and diagnostics.
 
 The launcher prepares the portable CPython 3.12 runtime and dependencies and then opens the existing profile screen. The installed runtime includes MinGit for agent Git operations. A Git client is only needed in advance if you choose to clone the source. The launcher scopes PowerShell execution policy to its installer process. An enforced organizational policy can still block it.
 
@@ -12,10 +12,12 @@ Allow 2 GiB of free space for downloads, temporary staging, and the cloud runtim
 
 ## Update a Git clone
 
-Use a regular Windows checkout of [poetaservus/orsi-desktop](https://github.com/poetaservus/orsi-desktop) with its own `.git` folder, a clean `main` branch and a single official `origin`. The updater accepts HTTPS, `git@github.com:` and `ssh://git@github.com/` origins for both the current owner and the planned Balogh System Works organization. It leaves your remote unchanged. Source ZIPs, linked worktrees and exported portable nodes do not support in-app updates. The app uses bundled Git. You need no terminal or system Git for this workflow.
+Use a regular Windows checkout of [Balogh-System-Works/orsi-desktop](https://github.com/Balogh-System-Works/orsi-desktop) with its own `.git` folder, a clean `main` branch and a single official `origin`. HTTPS, `git@github.com:` and `ssh://git@github.com/` origins are supported. Existing clones can keep `poetaservus/orsi-desktop` as their local origin. The updater leaves Git configuration unchanged and fetches directly from the organization. For versions before `41fca88`, see [one-time recovery](#recover-a-clone-that-missed-an-updater-change) first.
+
+Source ZIPs, linked worktrees and exported portable nodes do not support in-app updates. The app uses bundled Git. You need no terminal or system Git for this workflow.
 
 1. Open **Settings → About**. The version shows the installed revision when available. **Not checked** means no comparison has run.
-2. Select **Check for updates**. Before each fetch, including the maintenance recheck, O.R.S.I. makes an anonymous HTTPS request to `api.github.com` for repository ID `1483823659`. It checks the public repository identity and selects the matching official HTTPS address. Git downloads repository objects and refreshes `origin/main`. The app compares revisions locally. Checking leaves the branch, application files, runtime and profile alone.
+2. Select **Check for updates**. Before each fetch, including the maintenance recheck, O.R.S.I. makes an anonymous HTTPS request to `api.github.com` for repository ID `1483823659`. The public, non-fork repository must match the organization's name, clone URL and default branch `main`. Git downloads repository objects and refreshes `origin/main`. The app compares revisions locally. Checking leaves the branch, application files, runtime and profile alone.
 3. Review the current and available revisions, incoming count and up to eight recent commit summaries. Finish tasks and voice sessions and save other work. Choose **Update and restart** and confirm. Cancel leaves the app open.
 4. Leave the maintenance window open. The app closes normally and releases the profile. Windows PowerShell rechecks GitHub, fast-forwards to the exact approved commit and runs the launcher's runtime verification. Changed dependencies may require the same downloads and disk space as setup. After verification, `ORSI.cmd` opens the desktop with normal profile selection and sign-in. A locked profile still requires unlocking.
 
@@ -31,20 +33,22 @@ O.R.S.I. never checks automatically, sends update telemetry or uses a model for 
 
 ### Recover a clone that missed an updater change
 
-Older versions may reject the addition of `ORSI.exe` or fail to follow the planned ownership move. Changing `origin` alone cannot fix those versions. Use this one-time procedure only for a standard, trusted clone. Run each step separately in PowerShell in the installation folder with Git available. Stop on any error or unexpected result.
+Check your installed revision against the history of `main` before updating.
+
+- From `41fca88` onward, use **Settings → About**. These versions check GitHub's stable repository ID and can reach the organization even with the former origin.
+- From `c601de9` through `76f23cb`, the updater only accepts the former origin and fetches from its fixed address. GitHub may still serve it, but these versions cannot verify the transfer. Use the verified procedure below for the first update, especially if you already changed your origin.
+- From `4d1d745` through `09e6cf2`, the updater blocks the addition of `ORSI.exe`. Earlier builds have no in-app updater. These clones require a manual update.
+
+Changing `origin` alone cannot upgrade an old updater. Use this procedure only for a standard, trusted clone. Run each step separately in PowerShell in the installation folder with Git available. Stop on any error or unexpected result.
 
 1. Close O.R.S.I. and wait for maintenance and setup to finish. Check the interruption guidance above. Preserve your existing installation, profiles, credentials, recovery material, workspace, models and runtime. Check that you have a current secure backup of important data. Never share credentials or private diagnostics.
 2. Run `git status --short --branch`, `git remote get-url --all origin` and `git rev-parse HEAD`. Record the current revision. Continue only on a clean `main` with one official origin and no local commits, unfinished operations, custom hooks or URL rewrites. For local work, unusual Git settings or uncertainty, leave everything in place and get help reviewing the checkout.
-3. Open [GitHub's repository identity record](https://api.github.com/repositories/1483823659) directly. Check that the address did not redirect, `id` is `1483823659`, `private` and `fork` are false, and `default_branch` is `main`. Match `full_name` and `clone_url` to **one** row below. Stop if unavailable or inconsistent. Set `$source` to that row's exact URL in single quotes. On that same GitHub repository, review the latest `main` commit and record its full 40-character hash.
-
-   | Official full name | Direct fetch URL |
-   | --- | --- |
-   | `poetaservus/orsi-desktop` | `https://github.com/poetaservus/orsi-desktop.git` |
-   | `Balogh-System-Works/orsi-desktop` | `https://github.com/Balogh-System-Works/orsi-desktop.git` |
+3. Open [GitHub's repository identity record](https://api.github.com/repositories/1483823659) directly. Check that the address did not redirect, `id` is `1483823659`, `private` and `fork` are false, `visibility` is `public` and `default_branch` is `main`. Require `full_name` to match `Balogh-System-Works/orsi-desktop` and `clone_url` to match the URL below. Stop if unavailable or inconsistent. Review the latest [main commit](https://github.com/Balogh-System-Works/orsi-desktop/commits/main/) and record its full 40-character hash.
 
 4. Fetch without following redirects or changing your configured remote. Cancel any credential prompt. Continue only if the fetch succeeds.
 
    ```powershell
+   $source = 'https://github.com/Balogh-System-Works/orsi-desktop.git'
    git -c http.followRedirects=false -c credential.helper= -c core.hooksPath=NUL -c fetch.fsckObjects=true fetch --no-tags --no-recurse-submodules $source refs/heads/main
    ```
 
