@@ -50,7 +50,7 @@ class VoiceTask:
 
     @property
     def label(self):
-        return f"Task {self.id[:6]} · {self.state}"
+        return f"Task {self.number} · {self.state}"
 
     @property
     def chat_only(self):
@@ -140,8 +140,21 @@ def has_figures(text):
     return any(char.isnumeric() for char in text)
 
 
+# A source link's destination can consume the whole speech budget or introduce
+# unrelated digits. Keep the visible label, including any figures it contains.
+_WEB_LINK = re.compile(r"(?<!!)\[([^\[\]\r\n]{1,380})\]\(https?://[^\s()]+(?:\([^\s()]*\)[^\s()]*)*\)", re.I)
+_NUMBERED_FILE = re.compile(r"(?<![\w.-])[\w-]+[_-]\d+\.[a-zA-Z]{1,8}\b")
+
+
+def has_spoken_figures(text):
+    """Filename sequence numbers alone do not request automatic numerical readback."""
+    return has_figures(_NUMBERED_FILE.sub("", text))
+
+
 def spoken_summary(text):
     summary = redact(str(text)).strip()
+    if not summary.startswith(("{", "[", "~~~", "```")) or _WEB_LINK.match(summary):
+        summary = _WEB_LINK.sub(r"\1", summary)
     # Leave room for the status and keep comfortably within Live's append limit.
     if len(summary.encode()) <= 380:
         return summary
@@ -156,7 +169,18 @@ def spoken_summary(text):
     return clipped.rsplit(" ", 1)[0] + " … See chat for details."
 
 
-def _join_request_fragments(segments):
+def _join_request_fragments(segments, *, spaced=False, privacy=False):
+    # Live deltas include their own whitespace and can split a word or number.
+    if not spaced:
+        parts = []
+        for delta in segments:
+            if privacy and parts and parts[-1].endswith((".", "!", "?", ";")) and delta.text[:1].isalpha():
+                # The next utterance may start immediately after a handoff.
+                parts.append(" ")
+            parts.append(delta.text)
+        text = "".join(parts).strip()
+        return re.sub(r"^[,;]+(?:\s+|$)", "", text)
+    # Also recognize privacy directions from independently transcribed phrases.
     parts = []
     for delta in segments:
         fragment = delta.text.strip()
@@ -242,6 +266,12 @@ def _output_restrictions(speech):
 
 def _request_from_speech(segments):
     request = _join_request_fragments(segments)
+    if _KEY.search(request):
+        return None
+    if not _CHAT_ONLY_REQUEST.search(request):
+        spaced = _join_request_fragments(segments, spaced=True)
+        if _CHAT_ONLY_REQUEST.search(spaced):
+            request = redact(spaced)
     if (not request or len(request) > 2400 or "[credential removed]" in request
             or "[speech limit exceeded]" in request or request.startswith("/")):
         return None
@@ -317,16 +347,33 @@ class VoiceOrchestrator:
         fragments = sorted(((role, delta) for role, delta in self._dialogue
                             if before_ms - 120_000 <= delta.end_ms <= before_ms),
                            key=lambda pair: (pair[1].start_ms, pair[1].end_ms))
+        # Check whole utterances before applying the context limit. Otherwise a
+        # split credential or just the tail of a figure could enter a follow-up.
+        boundaries = {handoff.end_ms for handoff in self._speech_handoffs}
+        utterances = []
+        for index, (role, delta) in enumerate(fragments):
+            if index:
+                speaker, previous = fragments[index - 1]
+                if (speaker == role and previous.end_ms not in boundaries
+                        and delta.start_ms - previous.end_ms <= 1_350):
+                    utterances[-1][1].append(delta)
+                    continue
+            utterances.append((role, [delta]))
         recent = []
         remaining = 1800
-        for role, delta in reversed(fragments[-16:]):
-            text = delta.text.strip()
-            if not text or "[credential removed]" in text or "[speech limit exceeded]" in text:
+        fragment_budget = 16
+        for role, parts in reversed(utterances):
+            fragment_budget -= len(parts)
+            if fragment_budget < 0:
+                break
+            text = _join_request_fragments(parts)
+            if (not text or text.startswith("/") or _KEY.search(text)
+                    or "[credential removed]" in text or "[speech limit exceeded]" in text):
                 continue
             # A spoken paraphrase may disagree with the actual worker turn
             # already in chat history. Never feed those figures back as evidence.
             if (role == "assistant" and self._speech_handoffs
-                    and delta.start_ms >= self._speech_handoffs[0].end_ms and has_figures(text)):
+                    and parts[-1].end_ms > self._speech_handoffs[0].end_ms and has_figures(text)):
                 continue
             if len(text) > remaining:
                 break
@@ -426,9 +473,16 @@ class VoiceOrchestrator:
 
     def _restriction_rules(self, segments, handoff):
         # Locate the handoff within the same text without removing its incomplete privacy clause.
-        matched = "" if handoff is None else _join_request_fragments(
-            delta for delta in segments if delta.end_ms <= handoff.end_ms)
-        return _output_restrictions(_join_request_fragments(segments)), len(matched)
+        # Preserve the scope of independently transcribed phrases while also
+        # recognizing instructions split inside words by the Live stream.
+        has_boundary = any(d.text[:1].isspace() or d.text[-1:].isspace() for d in segments)
+        for spaced in (not has_boundary, has_boundary):
+            matched = "" if handoff is None else _join_request_fragments(
+                (delta for delta in segments if delta.end_ms <= handoff.end_ms), spaced=spaced, privacy=True)
+            rules = _output_restrictions(_join_request_fragments(segments, spaced=spaced, privacy=True))
+            if rules:
+                return rules, len(matched)
+        return [], len(matched)
 
     def _relative_task_numbers(self):
         active = self.tasks.get(self.active_id)
@@ -488,6 +542,10 @@ class VoiceOrchestrator:
             if wait_for_transcript:
                 return None
             self._seen.add(delegation.id)
+            if self.pending() and not any(delta.end_ms > self._consumed_ms for delta in self._deltas):
+                # An unsolicited follow-up delegation during worker progress is
+                # not evidence that the caller needs to repeat an accepted task.
+                return None, ""
             if any(end < delegation.offset_ms <= end + 3_000 for _, end in self._local_images):
                 return None, ""
             self._consumed_ms = max(self._consumed_ms, delegation.offset_ms)

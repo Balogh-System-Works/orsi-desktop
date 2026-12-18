@@ -17,6 +17,87 @@ from app.voice.live import DEFAULT_LIVE_MODEL
 from app.voice.orchestrator import Delegation, TaskState, TranscriptDelta
 
 
+def test_queued_quote_supersedes_failed_attempt_and_keeps_cited_figures(native_commentary_boundary, monkeypatch):
+    voice, _, sent = native_commentary_boundary
+    clock = [10.]
+    monkeypatch.setattr("app.ui.live_voice.monotonic", lambda: clock[0])
+    voice._auto_read_numbers = True
+    files, _ = propose(voice.tasks, 2200, "files", "Create sample files.")
+    voice.begin_task()
+    quote, _ = propose(voice.tasks, 5200, "quote", "Check the share price.")
+    voice.settle(files.id, AgentRunStatus.COMPLETED, "Kész: sample_01.txt–sample_12.txt.")
+    voice._tick()
+    status = sent[-1]
+    assert status["delegation_id"] == "files" and "Status only" in status["content"]
+    assert "sample_" not in status["content"] and voice.can_readback(files.id)
+    voice._acknowledge(status["event_id"])
+    voice.speaker.speech_pending = True
+    voice.handoff(voice.begin_task(), "gpt-6-luna")
+    voice.narrate(quote.id, "Starting the lookup.")
+    clock[0] += 15
+    voice.speaker.speech_pending = False
+    voice._tick()
+    assert not voice._pending_progress and not voice._pending_handoff
+    assert not any("Starting the lookup" in event["content"] for event in sent)
+    voice.narrate(quote.id, "The first source timed out. Trying a second source.")
+    voice._tick()
+    assert sent[-1]["delegation_id"] == "quote" and "still running" in sent[-1]["content"]
+    assert voice.tasks.propose(Delegation("phantom", 12000)) == (None, "")
+    voice.speaker.speech_pending = True
+    voice.narrate(quote.id, "An outdated estimate is 99 USD.")
+    voice.narrate(quote.id, "New source: fictional-live-secret")
+    assert voice._pending_progress is None
+    voice.narrate(quote.id, "Checking another estimate of 99 USD.")
+    body = ("A részvény legutóbbi pontosan elérhető záróára 137,77 USD volt részvényenként. "
+            "Ez az előző záróár, nem élő jegyzés. Az aznapi tartomány 134,57–139,84 USD volt, "
+            "de az aktuális pillanatnyi árat az oldal nem közölte.")
+    source = "https://example.org/stocks/quotes/history/2026/12/18/latest?view=intraday"
+    answer = f"{body} [Market data]({source}) · [Analysis]({source}/analysis)"
+    assert len(answer.encode()) > 380
+    voice.settle(quote.id, AgentRunStatus.COMPLETED, answer)
+    voice._tick()
+    assert sent[-1]["type"] == "session.thinking.append" and "Discard interim" in sent[-1]["content"]
+    assert all("137,77" not in event["content"] for event in sent)
+    voice.speaker.speech_pending = False
+    clock[0] += 2
+    voice._tick()
+    result = sent[-1]
+    assert result["type"] == "session.commentary.append" and result["delegation_id"] == "quote"
+    assert result["content"].split("\n", 1)[1] == body + " Market data · Analysis"
+    voice._acknowledge(result["event_id"])
+    voice._acknowledge(status["event_id"])
+    voice._caption("137,77 USD és 134,57–139,84 USD")
+    assert not voice.status and voice._readback_check == (None, "")
+    clock[0] += 8
+    voice._tick()
+    assert sent[-1] is result and all("99 USD" not in e["content"] for e in sent)
+    assert len([e for e in sent if e["type"] == "session.commentary.append"]) == 3
+
+
+def test_manual_readback_consumes_pending_completion_once(native_commentary_boundary):
+    voice, _, sent = native_commentary_boundary
+    voice._auto_read_numbers = True
+    task, _ = propose(voice.tasks, 2400, "totals")
+    voice.begin_task()
+    voice.settle(task.id, AgentRunStatus.COMPLETED, "Total 12 units.")
+    assert voice.send_approved_readback(voice.readback_preview(task.id))
+    voice._announce(monotonic())
+    spoken, = [e for e in sent if e["type"] == "session.commentary.append"]
+    assert spoken["content"].endswith("Total 12 units.") and not voice._announcements
+
+
+def test_link_removal_never_bypasses_whole_answer_screening(native_commentary_boundary):
+    voice, _, sent = native_commentary_boundary
+    voice._auto_read_numbers = True
+    task, _ = propose(voice.tasks, 2400, "sensitive")
+    voice.begin_task()
+    answer = "Total 137.77 USD. [Source](https://example.org/fictional-live-secret)"
+    voice.settle(task.id, AgentRunStatus.COMPLETED, answer)
+    voice._announce(monotonic())
+    assert sent[-1]["content"].endswith("See chat for details.")
+    assert all("137.77" not in e["content"] and "fictional-live-secret" not in e["content"] for e in sent)
+
+
 def test_automatic_readback_is_an_explicit_saved_preference(tmp_path):
     store = JsonStore(tmp_path / "voice.json")
     prefs = VoiceSettings(store)
@@ -202,10 +283,13 @@ def test_readback_warns_on_swapped_figures_but_never_replays_or_rewrites(native_
 
 def test_follow_up_retains_user_and_earlier_dialogue_but_not_spoken_findings(native_commentary_boundary):
     voice, speech, _ = native_commentary_boundary
-    speech("The folder is Batch 3.", 0, 500, assistant=True)
+    speech("The fol", 0, 200, assistant=True)
+    speech("der is Batch 3.", 200, 500, assistant=True)
     task, _ = propose(voice.tasks, 2400, "total", "Count the units in that folder.")
     voice.begin_task()
-    speech("Roughly 1,874 units.", 2600, 3000, assistant=True)
+    speech("Roughly 1,", 2600, 2800, assistant=True)
+    speech("874", 2800, 2900, assistant=True)
+    speech(" units.", 2900, 3000, assistant=True)
     voice.settle(task.id, AgentRunStatus.COMPLETED, "The confirmed count is 1,847 units.")
     assert voice.send_approved_readback(voice.readback_preview(task.id))
     speech("There were eighteen hundred and seventy-four.", 3200, 4000, assistant=True)

@@ -97,6 +97,10 @@ class LiveSpeaker(QObject):
         self.sink.setBufferSize(fmt.bytesForDuration(_OUTPUT_BUFFER_US))
         self._prefill = fmt.bytesForDuration(_PREFILL_US)
         self.limit = fmt.bytesForDuration(2_000_000)
+        self._start_stream()
+
+    def _start_stream(self):
+        fmt = self._format
         self.converter = PcmConverter(PCM_RATE, fmt.sampleRate(), output_channels=fmt.channelCount())
         self.io = self.sink.start()
         if self.io is None or self.sink.error() != QtAudio.Error.NoError:
@@ -146,13 +150,27 @@ class LiveSpeaker(QObject):
         if not self.buffer:
             self.timer.stop()
 
-    def stop(self):
+    def _clear_stream(self):
         self.buffer.clear()
         self._prime_until = 0.0
         self._accepted_bytes = self._speech_end_us = 0
         self._levels.clear()
         self.timer.stop()
-        sink, self.sink, self.io = self.sink, None, None
+        self.io = None
+
+    def interrupt(self):
+        if self.sink is None:
+            return
+        self._clear_stream()
+        self.sink.reset()
+        try:
+            self._start_stream()
+        except RuntimeError:
+            self.failed.emit("Live audio playback could not resume. Reconnect to try again.")
+
+    def stop(self):
+        self._clear_stream()
+        sink, self.sink = self.sink, None
         if sink is not None:
             sink.reset()
             sink.deleteLater()

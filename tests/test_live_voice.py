@@ -47,7 +47,7 @@ def propose(store, offset, name, text="Read answer.txt."):
 def test_delegation_queue_and_reconnect_do_not_replay_tasks():
     tasks = VoiceOrchestrator()
     tasks.transcript(TranscriptDelta("Read", 900, 1100))
-    tasks.transcript(TranscriptDelta("answer.txt.", 1250, 1400))
+    tasks.transcript(TranscriptDelta(" answer.txt.", 1250, 1400))
     task, reason = tasks.propose(Delegation("first", 1500))
     assert not reason and task.request == "Read answer.txt."
     assert tasks.propose(Delegation("first", 1500)) == (None, "")
@@ -97,6 +97,34 @@ def test_unmatched_delegation_expires_without_reusing_its_late_transcript():
     assert task is None and "No voice tasks are waiting" in status
     task, _ = propose(tasks, 6600, "new-request", "Why did the build fail? Check the logs.")
     assert task.request == "Why did the build fail? Check the logs."
+
+
+def test_native_hungarian_deltas_keep_word_and_decimal_boundaries(native_commentary_boundary):
+    voice, speech, _ = native_commentary_boundary
+    parts = ["Tud", "nál nek", "em cs", "inál", "ni az aszt", "alomon tiz", "enkett", "ő",
+             " dar", "ab fáj", "lt 13", "7,", "77", " USD-ért", "?"]
+    for i, part in enumerate(parts):
+        speech(part, 100*i, 100*(i+1))
+    task, reason = voice.tasks.propose(Delegation("files", 1500))
+    assert not reason
+    assert task.request == "Tudnál nekem csinálni az asztalomon tizenkettő darab fájlt 137,77 USD-ért?"
+    voice.begin_task()
+    speech("Ne ol", 1800, 2000)
+    speech("vasd fel.", 2000, 2200)
+    assert not voice.tasks.allows_worker_progress(task.id)
+
+
+def test_joined_transcript_cannot_reconstitute_a_secret_or_command(native_commentary_boundary):
+    voice, speech, _ = native_commentary_boundary
+    speech("Use sk-pro", 0, 500)
+    speech("j-abcdefghijklmnop", 500, 1000)
+    assert voice.tasks.propose(Delegation("secret", 1100))[0] is None
+    speech(", /sta", 2000, 2500)
+    speech("tus", 2500, 2900)
+    assert voice.tasks.propose(Delegation("command", 3000))[0] is None
+    speech("Read the counts.", 4000, 4500)
+    task, _ = voice.tasks.propose(Delegation("counts", 4600))
+    assert task.request == "Read the counts." and not task.context
 
 
 def test_control_actions_target_one_task_and_wait_for_safe_restart():
@@ -401,6 +429,17 @@ def test_live_playback_prefills_then_preserves_pcm_order(qt, monkeypatch):
     speaker._write()
     assert played[-1] == first and not speaker.timer.isActive()
 
+    restarted = []
+    speaker.sink.reset = lambda: restarted.append("reset")
+    speaker.sink.start = lambda: SimpleNamespace(write=lambda pcm: (restarted.append(pcm), len(pcm))[1])
+    speaker.sink.error = lambda: QtAudio.Error.NoError
+    speaker.play(second, level=0.8)
+    assert speaker.buffer and speaker.speech_pending
+    speaker.interrupt()
+    assert not speaker.timer.isActive() and not speaker.buffer and not speaker.speech_pending
+    speaker.play(first + third + first)
+    assert restarted == ["reset", first + third + first]
+
 
 class FakeMic(QObject):
     audio = Signal(bytes)
@@ -422,6 +461,7 @@ class FakeSpeaker(QObject):
     speech_pending = False
     output_level = 0.0
     played = 0
+    interruptions = 0
 
     def start(self):
         self.active = True
@@ -430,6 +470,11 @@ class FakeSpeaker(QObject):
         assert self.active
         self.played += 1
         self.output_level = level
+
+    def interrupt(self):
+        self.interruptions += 1
+        self.speech_pending = False
+        self.output_level = 0.0
 
     def stop(self):
         self.active = False
@@ -836,7 +881,12 @@ def test_live_remains_responsive_during_delegated_work_and_reconnects(live_windo
         first_wire.assistant_text.emit("I can explain circular imports while the task runs.")
         wait_for(lambda: "circular imports" in window._live_caption.text())
         voice.microphone.audio.emit(pack("<960h", *([6000] * 960)))
+        voice.speaker.speech_pending = True
+        first_wire.assistant_transcript.emit(TranscriptDelta("Working.", 2500, 3100))
+        first_wire.user_text.emit(TranscriptDelta("Earlier.", 2401, 2450))
+        assert voice.speaker.interruptions == 0
         first_wire.user_text.emit(TranscriptDelta("Wait, tell me more.", 3200, 4100))
+        assert voice.speaker.interruptions == 1 and not voice.speaking and voice.connected
         first_wire.audio_received.emit(pack("<960h", *([6000] * 960)))
         assert voice.speaking and voice.speaker.played == 3 and first_wire.input_chunks > 0
         assert voice.tasks.active_id == active and not window.worker.voice_cancellation.token.is_cancelled
@@ -957,7 +1007,8 @@ def test_minimize_keeps_audio_and_prior_references_in_the_same_session(live_wind
     holder["path"] = path
     voice = window._live_voice
     wire = voice.transport
-    wire.user_text.emit(TranscriptDelta("The file is answer.txt.", 950, 1450))
+    wire.user_text.emit(TranscriptDelta("The file is ans", 950, 1200))
+    wire.user_text.emit(TranscriptDelta("wer.txt.", 1200, 1450))
     wire.assistant_transcript.emit(TranscriptDelta("The folder is the selected project.", 1500, 2100))
 
     window.showMinimized()
@@ -1104,7 +1155,7 @@ def test_live_handoff_and_chat_use_the_same_clean_request(live_window):
     voice = window._live_voice
     wire = voice.transport
     wire.user_text.emit(TranscriptDelta(", you can ask the model to read", 1100, 1750))
-    wire.user_text.emit(TranscriptDelta("answer.txt from the selected folder", 1750, 2300))
+    wire.user_text.emit(TranscriptDelta(" answer.txt from the selected folder", 1750, 2300))
     wire.user_text.emit(TranscriptDelta(", but leave it unchanged.", 2300, 2700))
     wire.delegated.emit(Delegation("read", 2800))
     wait_for(lambda: voice.tasks.recent() and window.thread is None)
@@ -1192,7 +1243,7 @@ def test_live_delegated_image_results(qt, live_media, native_sdk, monkeypatch, t
         request = "Okay, could you create an image of a blue circle?"
         if response_variant in {"no_delegation", "disabled"}:
             wire.user_text.emit(TranscriptDelta("Okay, could you create an image", 1100, 1850))
-            wire.user_text.emit(TranscriptDelta("of a blue circle?", 1950, 2400))
+            wire.user_text.emit(TranscriptDelta(" of a blue circle?", 1950, 2400))
             voice._tick()
             assert not requests and window.thread is None
         else:
@@ -1451,11 +1502,9 @@ def test_live_speaks_public_progress_while_a_task_is_still_running(live_window, 
         assert not any(update[3] for update in wire.updates)
         voice._user_until = 0
         wait_for(lambda: any(update[3] for update in wire.updates))
-        handoff = next(update for update in wire.updates if update[3])
-        assert "GPT-6.1 Sol" in handoff[1]
-        wait_for(lambda: sum(update[3] for update in wire.updates) == 2)
-        progress = next(update for update in reversed(wire.updates) if update[3])
-        assert progress[1:3] == (f"Progress while the task is still running: {note}", "voice-1")
+        progress, = [update for update in wire.updates if update[3]]
+        assert "GPT-6.1 Sol" in progress[1] and progress[2] == "voice-1"
+        assert progress[1].endswith(f"Progress while the task is still running: {note}")
         assert window.thread is not None and voice.tasks.active_id is not None
 
         worker = window.worker
@@ -1470,8 +1519,8 @@ def test_live_speaks_public_progress_while_a_task_is_still_running(live_window, 
         for text in ("I’m checking the remaining details.", finding):
             window._receive_narrative(NarrativeEvent(worker.task_id, worker.run_id, NarrativeItem(text, text)))
         voice._announce(monotonic())
-        assert [update for update in wire.updates if update[3]] == [handoff, progress]
-        voice._announce(voice._last_spoken_progress[0] + 12)
+        assert [update for update in wire.updates if update[3]] == [progress]
+        voice._announce(voice._last_spoken_progress[0] + 3)
         assert wire.updates[-1][1:4] == (f"Progress while the task is still running: {finding}", "voice-1", True)
 
         pending = NarrativeItem("pending", "I’m preparing the reply.")
@@ -1481,7 +1530,7 @@ def test_live_speaks_public_progress_while_a_task_is_still_running(live_window, 
         wait_for(lambda: window.thread is None)
         assert voice._pending_progress is None
         voice._assistant_until = 0
-        wait_for(lambda: sum(update[3] for update in wire.updates) == 4)
+        wait_for(lambda: sum(update[3] for update in wire.updates) == 3)
         assert wire.updates[-1][1].endswith("See chat for details.")
         assert all(final_answer not in text for _, text, _, _ in wire.updates)
         assert "The file says before." in voice.tasks.recent()[-1].result
@@ -1536,7 +1585,7 @@ def test_live_discards_pending_progress_when_user_says_not_to_speak(live_media, 
         assert queued is not None and not reason
         task = voice.begin_task()
         voice.narrate(task.id, note)
-        assert voice._pending_progress == (task.id, note)
+        assert voice._pending_progress[:2] == (task.id, note)
 
         if approval == "open":
             voice.approval(task.id, True)
@@ -1848,7 +1897,7 @@ def test_late_privacy_fragment_stays_with_its_task_after_a_newer_delegation(
     secret_note = "The selected claim has a private detail."
     if not busy:
         voice.narrate(restricted.id, secret_note)
-        assert voice._pending_progress == (restricted.id, secret_note)
+        assert voice._pending_progress[:2] == (restricted.id, secret_note)
     speech("speak the findings.", 2720, 3000)
     if busy:
         assert voice.tasks.allows_worker_progress(active.id)
