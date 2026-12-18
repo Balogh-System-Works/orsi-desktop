@@ -705,15 +705,17 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             profile = self.catalog.current_profile
             if not self._api_key:
                 raise CloudInferenceError("Cloud mode needs an OpenAI API key for this session.", code=CloudErrorCode.AUTHENTICATION)
-            try:
-                import openai
-            except ImportError:
-                raise CloudInferenceError("The OpenAI SDK is missing from this runtime.", code=CloudErrorCode.PROVIDER_UNAVAILABLE) from None
             api_key, observer = self._api_key, self._text_observer
             cancellation = projection_token if projection else self._request_cancellation
             pacer = self._rate_pacer
             activity = getattr(self, "_activity_observer", None)
             context_revision = self.context_revision
+        # Live checks the recipient under this lock on every microphone frame.
+        # Keep the cold SDK import outside it, then revalidate before dispatch.
+        try:
+            import openai
+        except ImportError:
+            raise CloudInferenceError("The OpenAI SDK is missing from this runtime.", code=CloudErrorCode.PROVIDER_UNAVAILABLE) from None
         from app.conversation.cloud_attachments import credential_safe_inputs
         if not credential_safe_inputs(inputs, active_key=api_key):
             raise CloudInferenceError(CLOUD_INPUT_BLOCKED, code=CloudErrorCode.CREDENTIALS_IN_INPUT)

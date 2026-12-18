@@ -600,6 +600,57 @@ def test_live_reopens_with_profile_personality_and_reply_language(live_window):
     assert "Use standard Budapest Hungarian pronunciation," in instructions
 
 
+@pytest.mark.parametrize("rotate", [False, True])
+def test_live_audio_continues_during_first_luna_sdk_import(qt, live_media, monkeypatch, rotate):
+    import builtins
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.inference.cloud_errors import CloudInferenceError
+    from tests.test_openai_phase1 import engine_with_transport
+
+    engine, _, requests, _ = engine_with_transport(monkeypatch)
+    voice = live_voice.LiveVoiceController()
+    loading, release = Event(), Event()
+    original_import = builtins.__import__
+
+    def slow_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "openai" and globals and globals.get("__name__") == "app.inference.openai_backend":
+            loading.set()
+            if not release.wait(3):
+                raise AssertionError("Live blocked behind the worker's SDK import")
+        return original_import(name, globals, locals, fromlist, level)
+
+    try:
+        voice.start(engine, VoicePreferences(model=DEFAULT_LIVE_MODEL))
+        wire = voice.transport
+        assert engine.active_model == "gpt-6-luna"
+        with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as patch:
+            patch.setattr(builtins, "__import__", slow_import)
+            worker = pool.submit(engine.respond, [{"role": "user", "content": "Synthetic first task"}])
+            try:
+                assert loading.wait(3)
+                voice.microphone.audio.emit(bytes(960))
+                voice._tick()
+                assert voice.connected and wire.input_chunks == 1
+                assert not worker.done() and not requests
+                if rotate:
+                    engine.set_api_key("fictional-replacement")
+                    voice._tick()
+                    assert not voice.connected and not voice.microphone.active
+            finally:
+                release.set()
+            if rotate:
+                with pytest.raises(CloudInferenceError, match="connection changed"):
+                    worker.result(timeout=5)
+                assert not requests
+            else:
+                assert worker.result(timeout=5) == "hello"
+                assert len(requests) == 1 and voice.transport is wire and voice.connected
+    finally:
+        voice.stop(immediate=True)
+        engine.close()
+
+
 def test_live_delegates_to_selected_chat_only_model_across_switches(qt, live_media, monkeypatch, tmp_path):
     service, inference, cloud, client, requests = make_service(monkeypatch, tmp_path)
     discovered = "gpt-4.1-mini-2025-04-14"
