@@ -42,6 +42,7 @@ class PriceVersion(PricingModel):
     source: str
     models: dict[str, ModelPrice] = Field(min_length=1, max_length=128)
     aliases: dict[str, str] = Field(default_factory=dict, max_length=128)
+    live_audio_usd_per_minute: dict[str, Rate] = Field(default_factory=dict, max_length=128)
     reference_rates: dict[str, str] = Field(default_factory=dict, max_length=128)
     long_context_above: int = Field(ge=1)
     long_input_multiplier: Rate

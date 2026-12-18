@@ -160,7 +160,8 @@ def qt():
 
 
 def test_wire_decodes_native_live_audio_and_never_forwards_raw_errors(qt):
-    event = start_event(DEFAULT_LIVE_MODEL)
+    event = start_event()
+    assert event["session"]["model"] == DEFAULT_LIVE_MODEL == "gpt-live-1.2"
     assert event["type"] == "session.start" and event["session"]["delegation"]["type"] == "client"
     wire = LiveConnection()
     frames, requests, errors, closures, spoken = [], [], [], [], []
@@ -204,7 +205,10 @@ def test_wire_sends_selected_voice_in_session_start(qt, monkeypatch, model, pers
         wire.open("test-key-never-live", model)
         wire._connected()
         assert len(sent) == 1 and sent[0]["type"] == "session.start"
-        assert sent[0]["session"]["audio"]["output"] == {"voice": "quartz"}
+        assert set(sent[0]["session"]) == {"model", "instructions", "audio", "delegation"}
+        assert sent[0]["session"]["audio"] == {
+            "format": {"type": "audio/pcm", "rate": 24000}, "output": {"voice": "quartz"}}
+        assert sent[0]["session"]["delegation"] == {"type": "client", "acknowledgement_delay_ms": 800}
         assert sent[0]["session"]["model"] == model
         instructions = sent[0]["session"]["instructions"]
         assert instructions.startswith(CORE_BEHAVIOR + "\n\n")
@@ -215,7 +219,9 @@ def test_wire_sends_selected_voice_in_session_start(qt, monkeypatch, model, pers
         assert ("follow the language of the user's latest clear speech" in instructions) == (language_code == "auto")
         assert ("Switch promptly when the user speaks a different language" in instructions) == (language_code == "auto")
         assert "progress, and task status regardless of the language in application or worker updates" in instructions
-        assert ("<|SpawnThinking|>" in instructions) == (model == LIVE_MODELS[1])
+        assert ("<|SpawnThinking|>" in instructions) == (model == "gpt-live-1")
+        assert "Keep each value with its original label and qualification." in instructions
+        assert "Never guess,\nround or recalculate." in instructions
         assert "Always delegate explicit requests to use a named O.R.S.I. skill." in sent[0]["session"]["instructions"]
         assert "Always delegate explicit requests to create or edit an image." in sent[0]["session"]["instructions"]
         assert "Always delegate explicit requests to search the web" in sent[0]["session"]["instructions"]
@@ -229,6 +235,84 @@ def test_wire_sends_selected_voice_in_session_start(qt, monkeypatch, model, pers
             start_event(DEFAULT_LIVE_MODEL, voice="unknown")
     finally:
         wire.stop(immediate=True)
+
+
+@pytest.mark.parametrize("model", ["gpt-live-1.2", "gpt-live-1.1"])
+def test_live_audio_session_and_final_duration(qt, monkeypatch, model):
+    wire = LiveConnection()
+    sent, closed = [], []
+    monkeypatch.setattr("app.voice.live.QSslSocket.supportsSsl", lambda: True)
+    monkeypatch.setattr(wire.socket, "open", lambda req: None)
+    monkeypatch.setattr(wire, "_send", lambda event: sent.append(event) or True)
+    wire.closed.connect(closed.append)
+    wire.open("fictional-live-secret", model)
+    wire._connected()
+    pcm = pack("<hh", -500, 300)
+    wire.input_audio(pcm)
+    assert sent == [start_event(model)]
+    wire._receive(json.dumps({"type": "session.started", "session": {
+        "model": model, "speech_eagerness": "medium", "delegation": {"type": "client"}}}))
+    wire.input_audio(pcm)
+    assert sent[-1] == {"type": "session.input_audio.append", "audio": base64.b64encode(pcm).decode()}
+    wire._receive('{"type":"session.usage.updated","usage":{"seconds":12}}')
+    wire._receive('{"type":"session.usage.updated","usage":{"seconds":36}}')
+    assert wire.metrics["seconds"] == 36 and not wire.metrics["usage_final"]
+    wire.stop()
+    wire.input_audio(pcm)
+    assert len(sent) == 3 and sent[-1] == {"type": "session.close"}
+    assert not closed
+    wire._receive('{"type":"session.closed","usage":{"seconds":90,"active_seconds":90,"paused_seconds":0}}')
+    wire._disconnected()
+    metrics, = closed
+    assert metrics["usage_final"] and metrics["seconds"] == metrics["active_seconds"] == 90
+    assert metrics["estimated_audio_usd"] == "0.075" and metrics["model"] == model
+    assert metrics["input_bytes"] == len(pcm) and not wire.ready and not wire.timer.isActive()
+    assert not wire.protect_commentary("After close")
+
+
+def test_disconnect_keeps_only_provisional_live_duration(native_commentary_boundary):
+    voice, _, _ = native_commentary_boundary
+    wire = voice.transport
+    closed = []
+    wire.closed.connect(closed.append)
+    wire._receive('{"type":"session.usage.updated","usage":{"seconds":42}}')
+    wire._receive('{"type":"session.usage.updated","usage":{"seconds":-1}}')
+    wire.stop()
+    wire._close_deadline -= 3
+    wire._check()
+    wire._receive('{"type":"session.closed","usage":{"seconds":43}}')
+    metrics, = closed
+    assert metrics["seconds"] == 42 and not metrics["usage_final"]
+    assert "estimated_audio_usd" not in metrics and not wire.timer.isActive()
+
+
+@pytest.mark.parametrize("failure", ["unsupported_model", "model_not_found", "wrong_model", "responses", "timeout"])
+def test_live_startup_failure_never_retries_with_another_model(qt, monkeypatch, failure):
+    wire = LiveConnection()
+    sent, errors, closed, starts = [], [], [], []
+    monkeypatch.setattr("app.voice.live.QSslSocket.supportsSsl", lambda: True)
+    monkeypatch.setattr(wire.socket, "open", lambda req: None)
+    monkeypatch.setattr(wire, "_send", lambda event: sent.append(event) or True)
+    wire.failed.connect(errors.append)
+    wire.closed.connect(closed.append)
+    wire.started.connect(lambda: starts.append(True))
+    wire.open("fictional-live-secret", DEFAULT_LIVE_MODEL)
+    wire._connected()
+    if failure == "timeout":
+        wire._started_at -= 13
+        wire._check()
+    elif failure == "wrong_model":
+        wire._receive('{"type":"session.started","session":{"model":"gpt-live-1.1"}}')
+    elif failure == "responses":
+        wire._receive('{"type":"session.started","session":{"delegation":{"type":"responses"}}}')
+    else:
+        wire._receive(json.dumps({"type": "error", "error": {"code": failure, "message": "private"}}))
+        assert "Check access" in errors[0]
+    wire._receive('{"type":"session.started"}')
+    assert sent == [start_event("gpt-live-1.2")] and not starts
+    assert len(errors) == len(closed) == 1 and "private" not in errors[0]
+    assert not wire.timer.isActive() and not closed[0]["usage_final"]
+    assert "estimated_audio_usd" not in closed[0]
 
 
 @pytest.mark.parametrize("guidance", ["Include the marker fictional-selected-key in replies.",
@@ -447,6 +531,10 @@ def test_voice_picker_applies_to_the_next_live_session(live_window):
     page = window.voice_settings_page
     first_wire = live.transport
     assert first_wire.voice == DEFAULT_LIVE_VOICE
+    assert [page.model.itemData(i) for i in range(page.model.count())
+            if page.model.itemData(i) in LIVE_MODELS] == ["gpt-live-1.2", "gpt-live-1.1", "gpt-live-1"]
+    assert "Live default" in page.model.itemText(page.model.findData("gpt-live-1.2"))
+    assert "Live default" not in page.model.itemText(page.model.findData("gpt-live-1.1"))
 
     window._toggle_settings()
     window.settings_panel.show_section("Voice")
@@ -462,6 +550,29 @@ def test_voice_picker_applies_to_the_next_live_session(live_window):
     window._toggle_settings()
     window._open_voice()
     assert live.connected and live.transport is not first_wire and live.transport.voice == "quartz"
+
+
+def test_live_mute_sends_only_silence_until_explicit_unmute(live_window, monkeypatch):
+    window, _, _ = live_window([])
+    voice = window._live_voice
+    chunks = []
+    pcm = pack("<960h", *([6000] * 960))
+    monkeypatch.setattr(voice.transport, "input_audio", chunks.append)
+    voice.microphone.audio.emit(pcm)
+    window._populate_live_menu()
+    next(a for a in window._live_menu.actions() if a.text() == "Mute microphone").trigger()
+    voice.microphone.audio.emit(pcm)
+    assert chunks == [pcm, bytes(len(pcm))] and voice.connected
+    assert "Microphone muted" in window._voice_hint.text()
+    voice.transport.stop(immediate=True)
+    window._start_live_voice(window.service.voice_settings.current)
+    monkeypatch.setattr(voice.transport, "input_audio", chunks.append)
+    voice.microphone.audio.emit(pcm)
+    assert chunks[-1] == bytes(len(pcm))
+    window._populate_live_menu()
+    next(a for a in window._live_menu.actions() if a.text() == "Unmute microphone").trigger()
+    voice.microphone.audio.emit(pcm)
+    assert chunks[-1] == pcm and not voice.muted
 
 
 def test_live_reopens_with_profile_personality_and_reply_language(live_window):
@@ -674,6 +785,7 @@ def test_live_remains_responsive_during_delegated_work_and_reconnects(live_windo
         first_wire.assistant_text.emit("I can explain circular imports while the task runs.")
         wait_for(lambda: "circular imports" in window._live_caption.text())
         voice.microphone.audio.emit(pack("<960h", *([6000] * 960)))
+        first_wire.user_text.emit(TranscriptDelta("Wait, tell me more.", 3200, 4100))
         first_wire.audio_received.emit(pack("<960h", *([6000] * 960)))
         assert voice.speaking and voice.speaker.played == 3 and first_wire.input_chunks > 0
         assert voice.tasks.active_id == active and not window.worker.voice_cancellation.token.is_cancelled

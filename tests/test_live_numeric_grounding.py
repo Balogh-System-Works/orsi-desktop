@@ -51,6 +51,41 @@ def test_automatic_answer_respects_privacy_at_dispatch(native_commentary_boundar
     assert all("17.38" not in event["content"] for event in sent)
 
 
+def test_client_delegation_defers_ack_and_preserves_final_figures(native_commentary_boundary):
+    voice, speech, sent = native_commentary_boundary
+    wire = voice.transport
+    wire.delegated.connect(voice._delegate)
+    wire.acknowledged.connect(voice._acknowledge)
+    wire.assistant_text.connect(voice._caption)
+    speech("Calculate the two rates.", 1500, 2400)
+    wire._receive(json.dumps({"type": "session.delegation.created", "offset_ms": 2400,
+                              "delegation": {"target": "client", "id": "rates"}}))
+    ack, = sent
+    assert ack["type"] == "session.thinking.append" and ack["content"] == ""
+    assert ack["delegation_id"] == "rates" and ack["event_id"]
+    voice._user_until = 0
+    proposal, _, deadline = voice._proposals["rates"]
+    voice._proposals["rates"] = proposal, 0, deadline
+    voice._tick()
+    task = voice.begin_task()
+    voice.narrate(task.id, "Estimated rate 17.83%.")
+    voice._announce(monotonic())
+    assert sent[-1]["content"].endswith("Estimated rate 17.83%.")
+    speech("Wait, are you still working?", 2800, 3600)
+    assert voice.tasks.active_id == task.id
+    answer = "North −17.38%, South +17.83%. Fee €2,419.8300."
+    voice.settle(task.id, AgentRunStatus.COMPLETED, answer)
+    assert voice.send_approved_readback(voice.readback_preview(task.id))
+    result = sent[-1]
+    assert result["type"] == "session.commentary.append" and result["delegation_id"] == "rates"
+    assert result["content"].split("\n", 1)[1] == answer
+    wire._receive(json.dumps({"type": "session.commentary.appended", "client_event_id": result["event_id"]}))
+    speech("North −17.83%", 4000, 4500, assistant=True)
+    assert "Check" in voice.status and voice.tasks.recent()[-1].result == answer
+    voice.reset_chat()
+    assert not voice.tasks.recent() and not voice.can_readback(task.id)
+
+
 def test_numeric_progress_speaks_with_manual_answer_mode(native_commentary_boundary):
     voice, _, sent = native_commentary_boundary
     task, _ = propose(voice.tasks, 2400, "rates")

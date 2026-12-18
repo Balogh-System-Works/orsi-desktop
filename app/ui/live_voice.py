@@ -63,6 +63,7 @@ class LiveVoiceController(QObject):
         self._readback_check = None
         self._auto_read_numbers = False
         self._converter = None
+        self.muted = False
         self._user_until = self._assistant_until = 0.0
         self._speaking = False
         self._approval_blocked = False
@@ -165,12 +166,23 @@ class LiveVoiceController(QObject):
         log.info("Live voice session diagnostics: %s", metrics)
         self.changed.emit()
 
+    def toggle_mute(self):
+        if self.connected:
+            self.muted = not self.muted
+            self.changed.emit()
+
     def _input(self, pcm):
         if not self.connected or self.microphone.format is None:
             return
         if self._converter is None:
             rate, channels, sample_format = self.microphone.format
             self._converter = PcmConverter(rate, PCM_RATE, channels, sample_format)
+        # Feed silence through the resampler so muted samples cannot leak on
+        # unmute. Also silence any interpolation tail from before the mute.
+        if self.muted:
+            silence = self._converter.convert(bytes(len(pcm)))
+            self.transport.input_audio(bytes(len(silence)))
+            return
         data = self._converter.convert(pcm)
         level = microphone_level(data, "<i2")
         # The microphone can pick up Live's reply during playback.

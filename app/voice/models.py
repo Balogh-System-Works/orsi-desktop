@@ -12,7 +12,8 @@ class SpeechPack:
 
 ENGLISH_PACK = "vosk-model-en-us-0.22-lgraph"
 GPT_TRANSCRIBE = "gpt-transcribe"
-LIVE_MODELS = ("gpt-live-1.1", "gpt-live-1")
+LIVE_MODELS = ("gpt-live-1.2", "gpt-live-1.1", "gpt-live-1")
+DEFAULT_LIVE_MODEL = LIVE_MODELS[0]
 DEFAULT_LIVE_VOICE = "marin"
 # Built-in names from the OpenAI Live session startup schema.
 LIVE_VOICES = (

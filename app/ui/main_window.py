@@ -1133,6 +1133,8 @@ class MainWindow(QMainWindow):
         self._voice_hint_fade.stop()
         self._voice_hint_opacity.setOpacity(1.0)
         status = live.status
+        if live.connected and live.muted:
+            status = f"Microphone muted. {status}".rstrip()
         if status and self._live_caption.property("listening"):
             self._live_caption.reset()
         else:
@@ -1156,6 +1158,8 @@ class MainWindow(QMainWindow):
             menu.addAction("Reconnect Live", lambda: self._start_live_voice(self.service.voice_settings.current))
         else:
             menu.addAction("Disconnect Live", self._close_voice_view)
+            if live.connected:
+                menu.addAction("Unmute microphone" if live.muted else "Mute microphone", live.toggle_mute)
         menu.addAction("Use push-to-talk", self._use_live_ptt_fallback)
         for task in live.tasks.pending():
             request = task.request[:36] + ("…" if len(task.request) > 36 else "")
@@ -1184,7 +1188,8 @@ class MainWindow(QMainWindow):
             dialog = QMessageBox(self)
             dialog.setWindowTitle("Send excerpt to OpenAI Live?")
             dialog.setTextFormat(Qt.TextFormat.PlainText)
-            dialog.setText("OpenAI Live will receive and speak this exact excerpt.\n\n" + preview[2])
+            dialog.setText("OpenAI Live will receive this exact excerpt for spoken readback. "
+                           "Verify important figures in chat.\n\n" + preview[2])
             send = dialog.addButton("Send this excerpt", QMessageBox.ButtonRole.AcceptRole)
             cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
             dialog.setDefaultButton(cancel)

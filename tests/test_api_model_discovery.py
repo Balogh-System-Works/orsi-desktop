@@ -523,7 +523,7 @@ def test_refresh_exposes_reviewed_chat_and_keeps_live_in_voice_settings(monkeypa
     assert cloud.model_discovery.refresh().wait(3)
     window = MainWindow(service, "SYNTHETIC-HOST", inference=inference)
     try:
-        available = tuple(CHAT_CONTRACTS) + ("gpt-live-1.1", "text-embedding-3-small", "gpt-image-2.6-flare")
+        available = tuple(CHAT_CONTRACTS) + ("gpt-live-1.2", "gpt-live-1.1", "text-embedding-3-small", "gpt-image-2.6-flare")
         account = available + tuple(f"unknown-model-{i}" for i in range(99 - len(available)))
         install_listing(monkeypatch, account)
         panel = window.api_models_panel
@@ -537,16 +537,17 @@ def test_refresh_exposes_reviewed_chat_and_keeps_live_in_voice_settings(monkeypa
         composer_ids = {window.composer_model_selector.itemData(i) for i in range(window.composer_model_selector.count())}
         assert settings_ids == CHAT_CONTRACTS.keys()
         assert {f"cloud:{model_id}" for model_id in settings_ids} <= composer_ids
-        index = window.voice_settings_page.model.findData("gpt-live-1.1")
-        assert index >= 0 and window.cloud_model_selector.findData("gpt-live-1.1") < 0
-        live_row = next(panel.models.item(i) for i in range(panel.models.count())
-                        if panel.models.item(i).data(Qt.ItemDataRole.UserRole) == "gpt-live-1.1")
-        assert live_row.text() == live_row.toolTip() == "gpt-live-1.1 · Audio · Voice settings · Listed"
+        for model in ("gpt-live-1.2", "gpt-live-1.1"):
+            index = window.voice_settings_page.model.findData(model)
+            assert index >= 0 and window.cloud_model_selector.findData(model) < 0
+            live_row = next(panel.models.item(i) for i in range(panel.models.count())
+                            if panel.models.item(i).data(Qt.ItemDataRole.UserRole) == model)
+            assert live_row.text() == live_row.toolTip() == f"{model} · Audio · Voice settings · Listed"
+            window.voice_settings_page.model.setCurrentIndex(index)
+            assert service.voice_settings.current.model == model
         unknown_row = next(panel.models.item(i) for i in range(panel.models.count())
                            if panel.models.item(i).data(Qt.ItemDataRole.UserRole) == "unknown-model-0")
         assert unknown_row.text() == unknown_row.toolTip() == "unknown-model-0 · Unknown · Compatibility unknown · Listed"
-        window.voice_settings_page.model.setCurrentIndex(index)
-        assert service.voice_settings.current.model == "gpt-live-1.1"
         assert cloud.active_model == "gpt-6-luna" and not requests
     finally:
         window.close()

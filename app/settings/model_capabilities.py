@@ -3,6 +3,7 @@ from dataclasses import dataclass, replace
 from typing import Literal, get_args
 
 from app.settings.images import ImageModel
+from app.voice.models import LIVE_MODELS
 
 CONTRACT_VERSION = 2
 VERIFIED_ON = "2026-11-22"
@@ -121,7 +122,7 @@ MODEL_ROLES = {
     **dict.fromkeys(CHAT_CONTRACTS, "Chat"),
     **dict.fromkeys(get_args(ImageModel), "Image"),
     **dict.fromkeys(("text-embedding-3-large", "text-embedding-3-small", "text-embedding-ada-002"), "Embedding"),
-    **dict.fromkeys(("gpt-live-1", "gpt-live-1.1", "gpt-realtime-2.1", "gpt-realtime-2.1-mini",
+    **dict.fromkeys((*LIVE_MODELS, "gpt-realtime-2.1", "gpt-realtime-2.1-mini",
         "gpt-realtime-2", "gpt-realtime-1.5", "gpt-realtime", "gpt-realtime-mini",
         "gpt-realtime-translate", "gpt-realtime-whisper", "gpt-live-transcribe",
         "gpt-audio-1.5", "gpt-audio", "gpt-audio-mini", "gpt-transcribe", "gpt-4o-transcribe",

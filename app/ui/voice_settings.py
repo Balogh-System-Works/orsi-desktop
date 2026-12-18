@@ -11,7 +11,8 @@ from app.ui.settings_layout import settings_group, settings_row
 from app.ui.settings_style import settings_input_style
 from app.ui.theme_runtime import apply_theme_style
 from app.voice.audio import input_devices
-from app.voice.models import DEFAULT_LIVE_VOICE, GPT_TRANSCRIBE, LIVE_MODELS, LIVE_VOICES, PACKS, model_files
+from app.voice.models import (DEFAULT_LIVE_MODEL, DEFAULT_LIVE_VOICE, GPT_TRANSCRIBE, LIVE_MODELS,
+                              LIVE_VOICES, PACKS, model_files)
 
 
 class VoiceSettingsPage(QWidget):
@@ -34,8 +35,11 @@ class VoiceSettingsPage(QWidget):
             self.model.addItem(pack.label, key)
         if not restricted_local():
             self.model.addItem("GPT Transcribe · OpenAI cloud", GPT_TRANSCRIBE)
-            self.model.addItem("GPT-Live-1.1 · Hands-free conversation", LIVE_MODELS[0])
-            self.model.addItem("GPT-Live-1 · Hands-free conversation", LIVE_MODELS[1])
+            for model in LIVE_MODELS:
+                label = model.replace("gpt-live-", "GPT-Live-")
+                if model == DEFAULT_LIVE_MODEL:
+                    label += " (Live default)"
+                self.model.addItem(f"{label} · Hands-free conversation", model)
         settings_row(controls, "Speech model", "Vosk runs offline. GPT Transcribe uploads the recording on Stop or Send. GPT-Live streams audio while connected.", self.model)
         self.live_voice = ScrollSafeComboBox()
         self.live_voice.setAccessibleName("Live voice")

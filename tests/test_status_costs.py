@@ -50,9 +50,12 @@ def test_published_snapshot_prices_use_exact_model_identity(catalog):
     assert request_cost(record, catalog) == (None, "model_unavailable")
 
 
-def test_previous_pricing_revision_remains_resolvable(catalog):
-    previous = "ff75c1ee42a441cc687d8ca42c9ebe4fd49ecf8e1dc8a89a2956f67b1759f55c"
-    assert catalog.find(previous).id == "openai-2026-11-13"
+@pytest.mark.parametrize("previous, version", [
+    ("ff75c1ee42a441cc687d8ca42c9ebe4fd49ecf8e1dc8a89a2956f67b1759f55c", "openai-2026-11-13"),
+    ("b588e6a7f8bb4c48d6b7eaeba02d4aad3ea69f37f4701db3c89346e79e302776", "openai-2026-11-23"),
+])
+def test_previous_pricing_revision_remains_resolvable(catalog, previous, version):
+    assert catalog.find(previous).id == version
     record = request_evidence(meta(catalog))
     record["pricing_revision"] = previous
     cost, reason = request_cost(record, catalog)

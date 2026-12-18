@@ -1,5 +1,6 @@
 """Primary OpenAI Live WebSocket. This is distinct from the Realtime API."""
 import base64
+from decimal import Decimal
 import json
 import re
 from time import monotonic
@@ -14,13 +15,13 @@ from app.conversation.prompt import CORE_BEHAVIOR
 from app.conversation.response_language import with_response_language
 from app.security.credential_data import contains_credential
 from app.security.tool_result_paths import ToolResultPaths
-from app.voice.models import DEFAULT_LIVE_VOICE, LIVE_MODELS, LIVE_VOICES
+from app.settings.pricing import default_pricing
+from app.voice.models import DEFAULT_LIVE_MODEL, DEFAULT_LIVE_VOICE, LIVE_MODELS, LIVE_VOICES
 from app.voice.orchestrator import Delegation, TranscriptDelta, redact
 
 
 LIVE_URL = "wss://api.openai.com/v1/live/sessions"
 PCM_RATE = 24_000
-DEFAULT_LIVE_MODEL = LIVE_MODELS[0]
 
 _INSTRUCTIONS = """You are O.R.S.I.'s voice. Use the selected personality in natural spoken conversation.
 The personality guides delivery. Follow the operating rules below for delegation, safety, and privacy.
@@ -37,6 +38,7 @@ Read final worker answers aloud only through the app's approved readback. Refer 
 when the user says things like "that file" or "that folder".
 Speak the actual figures in worker updates. Give interim findings as progress while work continues.
 For "Approved readback" speak the supplied answer directly. It supersedes earlier figures for that task.
+Keep each value with its original label and qualification. If you cannot repeat it exactly, refer to chat.
 For follow-ups use only the matching result. A status alone supplies no figures.
 Preserve entities, signs, decimals, units, currencies, dates, ranges and uncertainty. Never guess,
 round or recalculate. Acknowledge missing figures and clarify ambiguous ones.
@@ -74,7 +76,7 @@ and first-syllable stress.
 Avoid English phonetic patterns and foreign accents."""
 
 
-def start_event(model, *, voice=DEFAULT_LIVE_VOICE, personality=None, language_code="auto"):
+def start_event(model=DEFAULT_LIVE_MODEL, *, voice=DEFAULT_LIVE_VOICE, personality=None, language_code="auto"):
     if model not in LIVE_MODELS:
         raise ValueError("Choose a supported GPT-Live model.")
     if voice not in LIVE_VOICES:
@@ -133,7 +135,7 @@ class LiveConnection(QObject):
         self.timer.timeout.connect(self._check)
         self.ready = self._closing = self._finished = False
         self._last_pong = None
-        self.metrics = {"input_bytes": 0, "output_bytes": 0}
+        self.metrics = {"input_bytes": 0, "output_bytes": 0, "usage_final": False}
         self._seen: dict[str, None] = {}
 
     def open(self, api_key, model):
@@ -147,6 +149,7 @@ class LiveConnection(QObject):
             self._fail("Live voice instructions appear to contain credentials. Choose another personality or remove them.")
             return
         self._start = event
+        self.metrics["model"] = model
         self._started_at = monotonic()
         if not QSslSocket.supportsSsl():
             self._fail("Secure WebSockets are unavailable in this runtime. Use push-to-talk or chat.")
@@ -187,9 +190,11 @@ class LiveConnection(QObject):
     def update(self, text, delegation_id=None, *, speak=False):
         if not self.ready or self._closing:
             return None
-        text = self.protect_commentary(text)
-        if not text:
-            return None
+        # An empty thinking append cancels the pending delegation acknowledgement.
+        if not (text == "" and delegation_id and not speak):
+            text = self.protect_commentary(text)
+            if not text:
+                return None
         event_id = uuid4().hex
         kind = "commentary" if speak else "thinking"
         if self._send({"type": f"session.{kind}.append", "event_id": event_id,
@@ -227,15 +232,22 @@ class LiveConnection(QObject):
                 if len(self._seen) > 512:
                     self._seen.pop(next(iter(self._seen)))
             if kind == "session.started" and not self.ready:
+                session = event.get("session", {})
+                if "model" in session and session["model"] != self.metrics.get("model"):
+                    self._fail("OpenAI Live started a different model. Check the selected Live model and reconnect.")
+                    return
+                if session.get("delegation") is not None and session["delegation"].get("type") != "client":
+                    self._fail("OpenAI Live did not start with client delegation. Reconnect to try again.")
+                    return
                 self.ready = True
                 self.metrics["connect_ms"] = round((monotonic() - self._started_at) * 1000)
                 self._last_pong = monotonic()
                 self._next_ping = self._last_pong + 10
                 self.started.emit()
+            elif kind == "session.usage.updated":
+                self._record_usage(event.get("usage"), final=False)
             elif kind == "session.closed":
-                usage = event.get("usage") or {}
-                self.metrics.update({name: usage[name] for name in ("seconds", "active_seconds", "paused_seconds")
-                                     if type(usage.get(name)) in (int, float)})
+                self._record_usage(event.get("usage"), final=True)
                 unexpected = not self._closing
                 self._finish(_provider_error(None) if unexpected else None)
             elif kind == "error":
@@ -244,6 +256,28 @@ class LiveConnection(QObject):
                 self._read_active(event, kind)
         except (AttributeError, KeyError, TypeError, ValueError):
             self._fail("OpenAI Live sent an invalid event. Reconnect to try again.")
+
+    def _record_usage(self, usage, *, final):
+        # Live snapshots are cumulative. Only session.closed confirms the billable duration.
+        if not isinstance(usage, dict):
+            return
+        seconds = usage.get("seconds")
+        if type(seconds) not in (int, float) or not 0 <= seconds < float("inf"):
+            return
+        self.metrics["seconds"] = seconds
+        if not final:
+            return
+        self.metrics["usage_final"] = True
+        for name in ("active_seconds", "paused_seconds"):
+            value = usage.get(name)
+            if type(value) in (int, float) and 0 <= value <= seconds:
+                self.metrics[name] = value
+        # Primary audio WebSockets have no WebRTC standby or video billing.
+        pricing = default_pricing()
+        if pricing is not None:
+            rate = pricing.active.live_audio_usd_per_minute.get(self.metrics.get("model"))
+            if rate is not None:
+                self.metrics["estimated_audio_usd"] = str(Decimal(str(seconds)) * rate / 60)
 
     def _read_active(self, event, kind):
         if kind == "session.output_audio.delta":

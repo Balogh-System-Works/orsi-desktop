@@ -2,6 +2,22 @@
 
 Live is an opt-in OpenAI audio connection. Choose a model and voice in Voice settings, then connect with a supported account. Microphone audio is sent while connected. Delegated work uses the selected chat model. Live can explain screened worker progress aloud and can receive an exact excerpt for spoken readback through the task menu. Review the general tool approval preference and disconnect when you finish. See [privacy and deletion](privacy.md) and [push-to-talk setup](offline-voice.md).
 
+## Choosing a Live model
+
+[GPT-Live-1.2](https://developers.openai.com/api/docs/models/gpt-live-1.2) is the default Live choice. New profiles still start with offline speech. Existing profiles keep their saved model. Choose **Settings → Voice → Speech model → GPT-Live-1.2** and open voice mode with OpenAI Cloud selected. If the project cannot start the session, check model access and reconnect. To roll back, disconnect, select **GPT-Live-1.1** in the same list and start a new session. The app never switches Live models on a connection error.
+
+O.R.S.I. uses a [Live WebSocket](https://developers.openai.com/api/docs/guides/voice-websockets?api=live) with 24 kHz mono PCM16 audio and the default reply timing. Video is off. [Client delegation](https://developers.openai.com/api/docs/guides/live-delegation) keeps execution and approvals in the existing worker. Interrupting a spoken reply leaves delegated work running.
+
+Choose **Mute microphone** in the voice options or task menu to send silence while keeping playback and work running. The microphone stays open locally. Mute survives a reconnect in the same window. Choose **Unmute microphone** to resume or **Disconnect Live** to stop the session.
+
+Both versions [cost $0.05 per active audio minute](https://developers.openai.com/api/docs/pricing#live-session-duration), including muted time. The app records the final duration and estimated audio cost separately from chat token costs in session diagnostics. If the connection drops before final usage arrives, the last duration is provisional and no final cost is estimated.
+
+## Checking a session
+
+Use headphones and a disposable workspace. Put `1200 647` in a file named `counts.txt`. Ask Live to sum the two counts, interrupt a spoken update and confirm the worker continues. Approve any file access in the app. Request a spoken readback from the task menu and compare the result with **1,847** in chat. Check mute and unmute, disconnect, reconnect and verify the task does not run twice. Switch workspaces and verify that the previous task is unavailable for readback.
+
+For a timing comparison, use the same voice, device, network and short question with each model. Time from the end of your question to the first audible reply. Session startup and the first audio packet can include silence and do not measure conversational latency.
+
 ## Hearing figures from a worker
 
 Live can speak figures from screened progress updates while the worker is still running. The completed answer supersedes estimates in those updates.
