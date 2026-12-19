@@ -1,0 +1,12 @@
+name: Discord review approvals
+on: {schedule: [{cron: '7,17,27,37,47,57 * * * *'}], workflow_dispatch: {}}
+permissions: {actions: read, contents: read, pull-requests: read}
+concurrency: {group: discord-review-approvals, cancel-in-progress: false}
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find approvals
+        env: {GH_TOKEN: '${{ github.token }}', DISCORD_WEBHOOK_URL: '${{ secrets.DISCORD_WEBHOOK_URL }}', EVENT_NAME: '${{ github.event_name }}'}
+        run: |
+            set -euo pipefail; end=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at); start=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/discord-review-approvals.yml/runs?event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].created_at // empty'); if [[ -z "$start" ]]; then start=$(gh api "repos/$GITHUB_REPOSITORY/commits?path=.github/workflows/discord-review-approvals.yml&per_page=1" --jq '.[0].commit.committer.date'); fi; test -n "$start"; test -n "$end"; test -n "$DISCORD_WEBHOOK_URL"; gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=all&per_page=100" | jq -r '.[][] | .number' > "$RUNNER_TEMP/prs"; while IFS= read -r n; do [[ "$n" =~ ^[0-9]+$ ]] || exit 1; gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$n/reviews?per_page=100" | jq -c --arg start "$start" --arg end "$end" '.[][] | select(.state == "APPROVED" and (.submitted_at // "") >= $start and .submitted_at < $end) | {user: .user.login, url: .html_url}' > "$RUNNER_TEMP/reviews"; while IFS= read -r review; do message=$(jq -r --arg n "$n" '"PR #" + $n + " approved by " + .user + "\n" + .url' <<< "$review"); if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then jq -n --arg m "$message" '{content: $m, allowed_mentions: {parse: []}}' | curl --fail-with-body --silent --show-error -H 'Content-Type: application/json' --data-binary @- "$DISCORD_WEBHOOK_URL"; fi; done < "$RUNNER_TEMP/reviews"; done < "$RUNNER_TEMP/prs"
