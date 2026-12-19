@@ -22,6 +22,8 @@ For a timing comparison, use the same voice, device, network and short question 
 
 Live tracks each task separately. While the worker runs, Live can speak the latest screened progress update at a quiet moment. It skips stale updates and drops pending estimates when the worker finishes. A failed lookup can be followed by a successful attempt. The completed answer takes priority.
 
+When a worker returns an answer in chat, Live receives confirmation immediately, even during playback. On your next turn or after a reconnect, the app refreshes recent task states without repeating the answers. A completed search can have a response in chat even when the response is too long or private to read aloud. Check that response for what the search actually found.
+
 To hear numerical answers without opening the task menu, select a GPT-Live model and choose **Settings → Voice → Numerical answers → Read aloud automatically**. This choice is saved for your profile. When the worker finishes, the app sends a screened excerpt containing numbers to OpenAI Live at the next quiet moment. This can include private details. Say “keep the results in chat only” to suppress automatic speech for a request.
 
 The default **Manual readback** keeps answers in chat until you select an excerpt in the task menu. In automatic mode, sequence numbers in filenames such as `sample_01.txt` alone do not trigger a readback.

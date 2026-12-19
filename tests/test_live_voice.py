@@ -258,6 +258,7 @@ def test_wire_sends_selected_voice_in_session_start(qt, monkeypatch, model, pers
         assert "For chat-only requests, use only the app's task status in automatic spoken updates." in instructions
         assert "Keep secrets, task IDs, and raw technical logs out of speech." in instructions
         assert "Read final worker answers aloud only through the app's approved readback." in instructions
+        assert "When the app confirms a final response in chat, the worker returned output." in instructions
         assert start_event(DEFAULT_LIVE_MODEL)["session"]["audio"]["output"]["voice"] == DEFAULT_LIVE_VOICE
         with pytest.raises(ValueError, match="Choose an available Live voice"):
             start_event(DEFAULT_LIVE_MODEL, voice="unknown")
@@ -1368,6 +1369,9 @@ def test_spoken_web_search_returns_grounded_results(qt, live_media, monkeypatch,
             assert task.state == TaskState.COMPLETED
             wait_for(lambda: any("See chat for details." in text and speak
                                  for _, text, _, speak in voice.transport.updates))
+            for audible in (False, True):
+                assert any("The worker returned a final response in chat." in text and speak == audible
+                           and origin == "voice-1" for _, text, origin, speak in voice.transport.updates)
             assert all(url not in text and "I found the public fixture" not in text
                        for _, text, _, _ in voice.transport.updates)
             preview = voice.readback_preview(task.id)

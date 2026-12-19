@@ -735,6 +735,8 @@ def compact_agent_system_prompt(
                 "Keep progress out of tool arguments and reserve the final answer for the settled outcome. "
                 "Include verified public figures with their labels, units and qualifications in updates. "
                 "For numerical answers, lead with a short, self-contained paragraph with those details. "
+                "For web lookups, put the verified answer and essential limitations in the first paragraph. "
+                "Aim for under 380 UTF-8 bytes there. Put source links and further detail after a blank line. "
             )
         else:
             call_guidance += (

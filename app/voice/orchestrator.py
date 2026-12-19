@@ -22,6 +22,17 @@ class TaskState(StrEnum):
     CANCELLED = "Stopped"
 
 
+class ChatOutput(StrEnum):
+    """Public outcome metadata, independent of any excerpt authorized for Live."""
+    NONE = ""
+    RESPONSE = "The worker returned a final response in chat."
+    IMAGE = "Image generated. The image is in chat."
+
+
+class QueueStatus(str):
+    """A point-in-time status reply that may go stale while speech is queued."""
+
+
 @dataclass(frozen=True, slots=True)
 class Delegation:
     id: str
@@ -47,10 +58,15 @@ class VoiceTask:
     phase: ProgressPhase | None = None
     result: str = ""
     suppress_progress: bool = False
+    chat_output: ChatOutput = ChatOutput.NONE
 
     @property
     def label(self):
         return f"Task {self.number} · {self.state}"
+
+    @property
+    def live_status(self):
+        return f"{self.label}. {self.chat_output}".rstrip()
 
     @property
     def chat_only(self):
@@ -557,7 +573,7 @@ class VoiceOrchestrator:
             return None, "That speech could not be submitted as a task. Please restate it or use chat."
         question = request.casefold().replace("’", "'").rstrip(" ?.!")
         if question in {"why", "why not", "how come"} or _TASK_STATUS.fullmatch(question):
-            return None, self._queue_status()
+            return None, QueueStatus(self.queue_status())
         return self._queue_request(request, segments[0].start_ms, delegation.id)
 
     def propose_image_from_speech(self) -> tuple[VoiceTask | None, str]:
@@ -593,13 +609,12 @@ class VoiceOrchestrator:
         self._speech_handoffs[-1] = replace(handoff, task_number=task.number, relative_tasks=relative)
         return task, ""
 
-    def _queue_status(self):
+    def queue_status(self):
         if self.active_id is not None:
-            state = self.tasks[self.active_id].state.lower()
-            status = f"The current voice task is {state}."
+            task = self.tasks[self.active_id]
+            status = f"Task {task.number} is {task.state.lower()}."
         elif self._recent:
-            state = self.tasks[self._recent[-1]].state.lower()
-            status = f"The last voice task's status is {state}."
+            status = self.tasks[self._recent[-1]].live_status
         else:
             status = "There is no active voice task."
         count = len(self._queue) + bool(self._revision)
@@ -667,7 +682,15 @@ class VoiceOrchestrator:
                 return self._finish(task_id, TaskState.FAILED, "No generated image was saved in chat." + suffix)
             note = spoken_summary(result)
             state = TaskState.INPUT_REQUIRED if needs_input else TaskState.COMPLETED
-            return self._finish(task_id, state, note + suffix if note else "")
+            # A long or restricted response can have no speakable excerpt.
+            # Record that it reached chat before dropping the full text.
+            output = ChatOutput.NONE
+            if state == TaskState.COMPLETED:
+                if image_ready:
+                    output = ChatOutput.IMAGE
+                elif result and result.strip():
+                    output = ChatOutput.RESPONSE
+            return self._finish(task_id, state, note + suffix if note else "", chat_output=output)
         return self._finish(task_id, TaskState.FAILED, "This request did not complete. See chat for the outcome." + suffix)
 
     def pending(self):
@@ -681,10 +704,10 @@ class VoiceOrchestrator:
         self.tasks[task_id] = task
         return task
 
-    def _finish(self, task_id, state, result):
+    def _finish(self, task_id, state, result, *, chat_output=ChatOutput.NONE):
         restricted = not self.allows_automatic_speech(self.tasks[task_id])
         task = self._set(task_id, state=state, result=result, request="", context=(), phase=None,
-                         suppress_progress=restricted)
+                         suppress_progress=restricted, chat_output=chat_output)
         self._recent.append(task_id)
         while len(self._recent) > 6:
             self.tasks.pop(self._recent.popleft())

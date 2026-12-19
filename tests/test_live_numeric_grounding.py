@@ -17,6 +17,97 @@ from app.voice.live import DEFAULT_LIVE_MODEL
 from app.voice.orchestrator import Delegation, TaskState, TranscriptDelta
 
 
+@pytest.mark.parametrize("mode", ["manual", "chat-only", "oversize", "sensitive"])
+def test_search_output_survives_without_spoken_excerpt(native_commentary_boundary, mode):
+    voice, speech, sent = native_commentary_boundary
+    voice._auto_read_numbers = mode != "manual"
+    request = "Search the web for the fixture."
+    if mode == "chat-only":
+        request += " Keep results in chat only."
+    task, _ = propose(voice.tasks, 2400, "search", request)
+    voice.begin_task()
+    answer = "Private fixture count: 738 units. [Report](https://example.org/report)"
+    if mode == "oversize":
+        answer += " More supporting detail." * 25
+    if mode == "sensitive":
+        answer += " fictional-live-secret"
+    voice.speaker.speech_pending = True
+    voice.settle(task.id, AgentRunStatus.COMPLETED, answer)
+    voice._tick()
+    done = voice.tasks.recent()[-1]
+    if mode == "oversize":
+        assert not done.result and not voice.can_readback(task.id)
+    confirmation = "Task 1 · Completed. The worker returned a final response in chat."
+    assert sent[-1]["type"] == "session.thinking.append" and sent[-1]["delegation_id"] == "search"
+    assert confirmation in sent[-1]["content"]
+    before = len(sent)
+    speech("Meg", 3800, 3900)
+    speech("van már?", 3900, 4200)
+    refresh, = sent[before:]
+    assert refresh["type"] == "session.thinking.append" and confirmation in refresh["content"]
+    assert not any(e["type"] == "session.commentary.append" for e in sent)
+    voice.speaker.speech_pending = False
+    voice._announce(monotonic())
+    assert sent[-1]["type"] == "session.commentary.append" and confirmation in sent[-1]["content"]
+    voice._acknowledge(sent[-1]["event_id"])
+    voice.tasks.begin_connection()
+    voice._send_task_snapshot()
+    assert confirmation in sent[-1]["content"] and sent[-1]["delegation_id"] is None
+    _, status = propose(voice.tasks, 6000, "status", "What happened to the task?")
+    assert confirmation in status
+    for event in sent:
+        assert all(word not in event["content"] for word in ("738", "fixture", "example.org", "fictional-live-secret"))
+
+
+@pytest.mark.parametrize("start_next", [False, True])
+def test_search_finishes_while_status_question_waits_for_playback(native_commentary_boundary, start_next):
+    voice, speech, sent = native_commentary_boundary
+    voice._auto_read_numbers = True
+    task, _ = propose(voice.tasks, 2400, "search", "Search for the fixture count.")
+    voice.begin_task()
+    voice.speaker.speech_pending = True
+    speech("What happened to the task?", 4000, 4800)
+    proposal = Delegation("status", 4800)
+    voice._delegate(proposal)
+    voice._proposals["status"] = proposal, 0, 0
+    voice._tick()
+    assert "working" in voice._announcements[0].content
+    voice.settle(task.id, AgentRunStatus.COMPLETED, "Confirmed total: 738 units.")
+    if start_next:
+        speech("Look up the next fixture.", 6500, 7400)
+        following, _ = voice.tasks.propose(Delegation("next", 7400))
+        assert voice.begin_task().id == following.id
+        voice.handoff(following, "gpt-6-luna")
+        voice.narrate(following.id, "Looking up the second source.")
+        assert "Task 2 is working" in voice.tasks.queue_status()
+    voice.speaker.speech_pending = False
+    voice._announce(monotonic())
+    spoken, = [e for e in sent if e["type"] == "session.commentary.append"]
+    assert spoken["delegation_id"] == "search" and spoken["content"].endswith("Confirmed total: 738 units.")
+    voice._acknowledge(spoken["event_id"])
+    assert not voice._announcements
+    if start_next:
+        voice._announce(monotonic())
+        assert sent[-1]["delegation_id"] == "next" and "second source" in sent[-1]["content"]
+        assert sum("738" in event["content"] for event in sent) == 1
+
+
+@pytest.mark.parametrize("status, result, needs_input", [
+    (AgentRunStatus.COMPLETED, "   ", False),
+    (AgentRunStatus.COMPLETED, "Which source?", True),
+    (AgentRunStatus.INTERNAL_FAILURE, "Search failed.", False),
+    (AgentRunStatus.CANCELLED, "Partial response.", False),
+])
+def test_unconfirmed_response_never_claims_output(native_commentary_boundary, status, result, needs_input):
+    voice, _, sent = native_commentary_boundary
+    task, _ = propose(voice.tasks, 2400, "search")
+    voice.begin_task()
+    voice.settle(task.id, status, result, needs_input=needs_input)
+    voice._announce(monotonic())
+    voice._send_task_snapshot()
+    assert all("returned a final response" not in event["content"] for event in sent)
+
+
 def test_queued_quote_supersedes_failed_attempt_and_keeps_cited_figures(native_commentary_boundary, monkeypatch):
     voice, _, sent = native_commentary_boundary
     clock = [10.]

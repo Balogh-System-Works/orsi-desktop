@@ -138,6 +138,8 @@ def test_opt_in_prompt_keeps_existing_execution_guidance_and_fallback_schema(rea
     assert "Before the first native tool batch of a multi-step task" in delegated
     assert "then issue the calls in the same response" in delegated
     assert "a meaningful finding, decision, or blocker" in delegated
+    assert "Put source links and further detail after a blank line." in delegated
+    assert "380 UTF-8 bytes" not in enabled
     for prompt in (enabled, delegated):
         assert "never mix calls with assistant prose" not in prompt.lower()
         assert "JSON fallback must still follow its exact schema" in prompt

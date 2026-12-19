@@ -12,7 +12,9 @@ from app.settings.model_capabilities import model_label
 from app.voice.audio import Microphone, microphone_level
 from app.voice.live import LiveConnection, PCM_RATE
 from app.voice.live_audio import LiveSpeaker, PcmConverter
-from app.voice.orchestrator import TaskState, VoiceOrchestrator, has_figures, has_spoken_figures, spoken_summary
+from app.voice.orchestrator import (
+    QueueStatus, TaskState, VoiceOrchestrator, has_figures, has_spoken_figures, spoken_summary,
+)
 
 
 log = logging.getLogger(__name__)
@@ -70,6 +72,7 @@ class LiveVoiceController(QObject):
         self._pending_handoff = None
         self._pending_progress = None
         self._last_spoken_progress = (float("-inf"), "")
+        self._refresh_on_speech = False
         self._readback = None
         self._readback_check = None
         self._auto_read_numbers = False
@@ -131,16 +134,22 @@ class LiveVoiceController(QObject):
             return
         self._set_status("")
         self.timer.start()
+        self._send_task_snapshot()
+
+    def _send_task_snapshot(self):
+        # Refresh the model's context without replaying a response or its figures.
         recent = self.tasks.recent()[-3:]
         unsettled = self.tasks.pending()
         if recent or unsettled:
-            snapshot = "; ".join(task.label for task in unsettled + recent)
+            snapshot = " ".join(task.live_status for task in unsettled + recent)
             self.transport.update("Current chat's voice task states: " + snapshot)
+        self._refresh_on_speech = False
 
     def stop(self, *, immediate=False):
         self._readback = None
         self._readback_check = None
         self._auto_read_numbers = False
+        self._refresh_on_speech = False
         self.timer.stop()
         self.microphone.stop()
         self.speaker.stop()
@@ -220,6 +229,8 @@ class LiveVoiceController(QObject):
     def _transcript(self, delta):
         if not self.tasks.transcript(delta, privacy_only=self._approval_blocked):
             return
+        if self._refresh_on_speech and delta.text.strip() and self.connected:
+            self._send_task_snapshot()
         # Clear buffered speech on a confirmed interruption, never on mic
         # level alone (speaker echo) or a late fragment from an older turn.
         if (self._speaking and self.speaker.speech_pending and delta.end_ms > self._assistant_end_ms
@@ -400,19 +411,20 @@ class LiveVoiceController(QObject):
                          and task.state == TaskState.COMPLETED and task.connection == self.tasks.connection
                          and self.tasks.allows_automatic_speech(task) and has_spoken_figures(task.result)
                          and bool(self.transport.protect_commentary(result, omit_blocked=True)))
-            self._settled(task, image_ready=image_ready, automatic=automatic)
+            self._settled(task, automatic=automatic)
 
-    def _settled(self, task, *, image_ready=False, automatic=False):
+    def _settled(self, task, *, automatic=False):
         self._queue_notices.pop(task.id, None)
         if self._pending_handoff is not None and self._pending_handoff[0] == task.id:
             self._pending_handoff = None
         if self._pending_progress is not None and self._pending_progress[0] == task.id:
             self._pending_progress = None
-        note = "Image generated. See chat for details." if image_ready and task.state == TaskState.COMPLETED else (
-            f"{task.label}. Status only. Do not infer the result from progress. See chat for details.")
+        note = f"{task.live_status} Status only. Do not infer the result from progress. See chat for details."
         # Invalidate interim findings even while playback delays final speech.
         # Only the later dispatch may release a screened, authorized excerpt.
-        self._send_state(task, "Final state. Discard interim findings. Await the app's spoken update.")
+        self._send_state(task, "Final state. Discard interim findings.")
+        # A follow-up can interrupt playback or precede the spoken announcement.
+        self._refresh_on_speech = True
         self._queue_announcement(task.connection, task.delegation_id, note, task_id=task.id, automatic=automatic)
 
     def _readback_task(self, task_id):
@@ -482,7 +494,7 @@ class LiveVoiceController(QObject):
         if task is not None:
             if self.connected:
                 origin = task.delegation_id if task.connection == self.tasks.connection else None
-                self.transport.update(f"{task.label}. {note}", origin)
+                self.transport.update(f"{task.live_status} {note}", origin)
             self.changed.emit()
 
     def _announce(self, now):
@@ -492,6 +504,17 @@ class LiveVoiceController(QObject):
             if now - self._unacknowledged[1] >= 8:
                 self.unavailable("Live could not confirm delivery. Reconnect for the task update, or see chat.")
             return
+        # A completion waiting behind a stale "working" reply already answers
+        # the question. Never announce the old state before the actual result.
+        while self._announcements and isinstance(self._announcements[0].content, QueueStatus):
+            queued = self._announcements[0]
+            current = self.tasks.queue_status()
+            if queued.content == current:
+                break
+            if not any(item.task_id for item in self._announcements):
+                self._announcements[0] = replace(queued, content=QueueStatus(current))
+                break
+            self._announcements.popleft()
         if not self._announcements:
             if self._queue_notices:
                 task_id, origin = next(iter(self._queue_notices.items()))
