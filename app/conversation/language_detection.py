@@ -16,16 +16,23 @@ def authored_text(text):
     return re.sub(r"(?:https?://|[A-Za-z]:[\\/])\S+|\b\S+\.(?:py|json|txt|md|js|css|html|cmd)\b", "", text)
 
 
-def detect_language(text):
-    """Return a confident statistical hint, or None for short/ambiguous input."""
+def prepare_language_detector():
+    """Load the bundled model once, without classifying a user message."""
     global _identifier
-    text = authored_text(text)
-    if sum(c.isalpha() for c in text) < 12 or len(re.findall(r"[^\W\d_]+", text)) < 2:
-        return None
     with _lock:
         if _identifier is None:
             from langid.langid import LanguageIdentifier, model
             _identifier = LanguageIdentifier.from_modelstring(model, norm_probs=True)
+
+
+def detect_language(text):
+    """Return a confident statistical hint, or None for short/ambiguous input."""
+    text = authored_text(text)
+    if sum(c.isalpha() for c in text) < 12 or len(re.findall(r"[^\W\d_]+", text)) < 2:
+        return None
+    if _identifier is None:
+        prepare_language_detector()
+    with _lock:
         code, probability = _identifier.classify(text)
     return code if probability >= .85 else None
 

@@ -138,7 +138,10 @@ def test_entry_point_always_closes_model_even_when_service_cleanup_fails(monkeyp
     loop = Mock(return_value=0)
     window_factory = Mock(side_effect=MainWindow)
     owner_type, owners = profiles.ProfileApplication, []
+    preload = Mock()
+    monkeypatch.setattr(entry, "_preload_worker_dependencies", preload)
     def owner_factory(*args, **kwargs):
+        preload.assert_called_once_with()
         owner = owner_type(*args, **kwargs)
         # This fixture exercises an allocated legacy composition, not first-run setup.
         owner._legacy_selected = True

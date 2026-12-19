@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 
@@ -21,6 +22,25 @@ def build_application(*args, **kwargs):
 def load_agent_feature_config():
     from app.settings.agent import load_agent_feature_config as load
     return load()
+
+
+def _preload_worker_dependencies():
+    """Keep first-use model decoding and SDK imports out of Live audio playback."""
+    from app.conversation.language_detection import prepare_language_detector
+    from app.security.confidentiality import restricted_local
+
+    # Each dependency can still load on demand if startup preparation fails.
+    log = logging.getLogger(__name__)
+    try:
+        prepare_language_detector()
+    except Exception as exc:
+        log.warning("Language detector preload failed (%s).", type(exc).__name__)
+    if not restricted_local():
+        try:
+            from app.inference.openai_backend import OpenAIResponsesInferenceEngine
+            OpenAIResponsesInferenceEngine.prepare_responses()
+        except Exception as exc:
+            log.warning("OpenAI Responses preload failed (%s).", type(exc).__name__)
 
 
 def main(*, profile_session=None) -> int:
@@ -59,6 +79,9 @@ def main(*, profile_session=None) -> int:
             if getattr(loading, "close_requested", False) is True:
                 return 0
             from app.ui.profile_application import ProfileApplication
+            _preload_worker_dependencies()
+            if getattr(loading, "close_requested", False) is True:
+                return 0
             try:
                 startup_agent_config = load_agent_feature_config()
             except (OSError, TypeError, ValueError):

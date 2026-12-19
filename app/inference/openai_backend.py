@@ -603,6 +603,14 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         return runner.client
 
     @staticmethod
+    def prepare_responses():
+        # Both the resource and the response schema load lazily. Prepare them
+        # without constructing a client or sending a request.
+        import openai.resources.responses  # noqa: F401
+        from openai.types.responses import Response
+        Response.model_rebuild()
+
+    @staticmethod
     def prepare_transcription():
         # Resolve the SDK's lazy audio imports on the capture worker. No I/O
         # with the provider until the user finishes recording.
