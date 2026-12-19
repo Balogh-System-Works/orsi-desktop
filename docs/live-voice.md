@@ -18,9 +18,11 @@ Use headphones and a disposable workspace. Put `1200 647` in a file named `count
 
 For a timing comparison, use the same voice, device, network and short question with each model. Time from the end of your question to the first audible reply. Session startup and the first audio packet can include silence and do not measure conversational latency.
 
-## Hearing figures from a worker
+## Hearing worker results
 
 Live tracks each task separately. While the worker runs, Live can speak the latest screened progress update at a quiet moment. It skips stale updates and drops pending estimates when the worker finishes. A failed lookup can be followed by a successful attempt. The completed answer takes priority.
+
+For a single verified file change, Live can confirm the action even in manual readback mode. For example, it can say that the file went to the Recycle Bin. The confirmation omits filenames and paths. Chat-only instructions suppress it. Multiple changes or uncertain outcomes still use the general task status.
 
 When a worker returns an answer in chat, Live receives confirmation immediately, even during playback. On your next turn or after a reconnect, the app refreshes recent task states without repeating the answers. A completed search can have a response in chat even when the response is too long or private to read aloud. Check that response for what the search actually found.
 
@@ -30,4 +32,4 @@ The default **Manual readback** keeps answers in chat until you select an excerp
 
 Both modes keep the visible text of Markdown web links and leave their destinations in chat. The app applies the 380-byte excerpt limit after removing those destinations. For a longer numerical answer, only a complete opening paragraph containing figures can be offered. If the excerpt cannot fit or privacy screening would change it, check the answer in chat.
 
-During an acknowledged readback, the app compares the order of digits in the incoming captions with the approved figures. A mismatch shows a warning. Audio streams separately, so you may hear an error before a warning appears. This check can miss changes to signs, decimal placement, units, labels, omitted digits or numbers spoken in words. Use the worker's answer in chat to verify important values.
+Live may phrase an answer differently from the worker. Follow-up tasks use the worker's original answer in chat as evidence. Captions and spoken readbacks can contain errors.

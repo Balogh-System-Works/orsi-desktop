@@ -2,13 +2,14 @@
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 
 from app.capabilities.contracts import CapabilityResult, CapabilityFailure, CapabilityErrorCode
-from app.conversation.result_grounding import grounded_text_read_answer
+from app.conversation.result_grounding import FileAction, confirmed_file_action, grounded_text_read_answer
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
 from tests.test_t3_orchestration import Replay
 
@@ -28,6 +29,38 @@ def observed(capability, success=True, output=None):
 
 def read_result():
     return observed("filesystem.read_text", output={"path": r"C:\fixture\main.py", "text": SOURCE})
+
+
+def settled(capability, output=None, *, success=True):
+    call, result = observed(capability, success, output)
+    return SimpleNamespace(call=call, result=result)
+
+
+@pytest.mark.parametrize("capability, output, confirmation", [
+    ("trash", {"trashed": True, "placement": "recycle_bin", "type": "file"}, FileAction.RECYCLED_FILE),
+    ("trash", {"trashed": True, "placement": "recycle_bin", "type": "directory"}, FileAction.RECYCLED_FOLDER),
+    ("move", {"moved": True}, FileAction.MOVED),
+    ("copy", {"copied": True}, FileAction.COPIED),
+    ("mkdir", {"created": True, "type": "directory"}, FileAction.CREATED_FOLDER),
+    ("write_text", {"written": True, "operation": "created"}, FileAction.CREATED),
+    ("write_text", {"written": True, "operation": "replaced"}, FileAction.UPDATED),
+    ("edit_text", {"replacements": 1}, FileAction.UPDATED),
+])
+def test_file_action_uses_only_verified_receipt_fields(capability, output, confirmation):
+    item = settled("filesystem." + capability, {**output, "path": "private.txt", "text": "never repeat"})
+    assert confirmed_file_action([settled("filesystem.stat"), item, settled("filesystem.read_text")]) is confirmation
+    assert confirmed_file_action([item, item]) is None
+    assert confirmed_file_action([item, settled("filesystem.read_text", success=False)]) is None
+    assert confirmed_file_action([item, settled("shell.run")]) is None
+
+
+@pytest.mark.parametrize("output", [
+    None, {"trashed": True}, {"trashed": True, "placement": "unknown", "type": "file"},
+    {"trashed": False, "placement": "recycle_bin", "type": "file"},
+    {"trashed": 1, "placement": "recycle_bin", "type": "file"},
+])
+def test_unverified_trash_placement_cannot_be_announced(output):
+    assert confirmed_file_action([settled("filesystem.trash", output)]) is None
 
 
 @pytest.mark.parametrize("capability", ["filesystem.edit_text", "filesystem.write_text", "filesystem.copy",

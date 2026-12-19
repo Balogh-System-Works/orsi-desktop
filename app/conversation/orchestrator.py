@@ -36,7 +36,7 @@ from app.conversation.prompt import (
     compact_agent_system_prompt,
 )
 from app.conversation.follow_up import FollowUp
-from app.conversation.result_grounding import grounded_text_read_answer
+from app.conversation.result_grounding import confirmed_file_action, grounded_text_read_answer
 from app.conversation.personality import with_personality
 from app.settings.personality import PersonalitySettings
 from app.settings.workspace_switch import WorkspaceSwitchSettings
@@ -527,6 +527,11 @@ class ConversationService:
     def turn_status(self):
         """Existing authoritative outcome, available after run() has settled."""
         return self._turn_result.status if self._turn_result is not None else None
+
+    @property
+    def turn_file_action(self):
+        if self.turn_status == AgentRunStatus.COMPLETED:
+            return confirmed_file_action(self._turn_result.settled_calls)
 
     @property
     def image_generation_enabled(self):

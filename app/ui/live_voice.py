@@ -6,6 +6,7 @@ from time import monotonic
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from app.conversation.result_grounding import FileAction
 from app.runtime.semantic_progress import ProgressPhase
 from app.security.confidentiality import bind_recipient, capture_recipient
 from app.settings.model_capabilities import model_label
@@ -29,11 +30,6 @@ _IMAGE_FALLBACK_QUIET = 1.5
 _PROGRESS_INTERVAL = 3.0
 _UPDATE_LIFETIME = 6.0
 _APPROVAL_QUEUE_NOTICE = "The current task needs approval in the app. Resolve it there, then repeat the new request."
-_FIGURE_WARNING = "Live figures may differ. Check the answer in chat."
-
-
-def _digits(text):
-    return "".join(char for char in text if char.isdecimal())
 
 
 @dataclass(frozen=True)
@@ -43,6 +39,7 @@ class _Announcement:
     content: str
     task_id: str | None = None
     automatic: bool = False
+    file_action: FileAction | None = None
 
 
 class LiveVoiceController(QObject):
@@ -74,7 +71,7 @@ class LiveVoiceController(QObject):
         self._last_spoken_progress = (float("-inf"), "")
         self._refresh_on_speech = False
         self._readback = None
-        self._readback_check = None
+        self._reading_worker = False
         self._auto_read_numbers = False
         self._converter = None
         self.muted = False
@@ -111,7 +108,7 @@ class LiveVoiceController(QObject):
         wire.started.connect(self._ready)
         wire.audio_received.connect(self._output)
         wire.user_text.connect(self._transcript)
-        wire.assistant_text.connect(self._caption)
+        wire.assistant_text.connect(self.caption.emit)
         wire.assistant_transcript.connect(self._assistant_transcript)
         wire.delegated.connect(self._delegate)
         wire.acknowledged.connect(self._acknowledge)
@@ -147,7 +144,7 @@ class LiveVoiceController(QObject):
 
     def stop(self, *, immediate=False):
         self._readback = None
-        self._readback_check = None
+        self._reading_worker = False
         self._auto_read_numbers = False
         self._refresh_on_speech = False
         self.timer.stop()
@@ -237,9 +234,7 @@ class LiveVoiceController(QObject):
                 and delta.text.strip() and not self.muted):
             self.speaker.interrupt()
             self._set_speaking(False)
-        self._readback_check = None
-        if self.status == _FIGURE_WARNING:
-            self._set_status("")
+        self._reading_worker = False
         now = monotonic()
         self._image_fallback_at = now + _IMAGE_FALLBACK_QUIET
         self._user_until = max(self._user_until, now + 0.42)
@@ -247,26 +242,12 @@ class LiveVoiceController(QObject):
             if delta.start_ms <= proposal.offset_ms + 350:
                 self._proposals[key] = proposal, min(now + 0.28, deadline), deadline
 
-    def _caption(self, text):
-        # Live streams PCM independently and transcript deltas have no task ID.
-        # Check digit order only within an acknowledged, uninterrupted readback.
-        # Never delay audio, rewrite captions or retransmit an approved excerpt.
-        if self._readback_check is not None:
-            pending, remaining = self._readback_check
-            if pending is None and (digits := _digits(text)):
-                if remaining.startswith(digits):
-                    self._readback_check = None, remaining[len(digits):]
-                else:
-                    self._readback_check = None
-                    self._set_status(_FIGURE_WARNING)
-        self.caption.emit(text)
-
     def _assistant_transcript(self, delta):
         self._assistant_end_ms = max(self._assistant_end_ms, delta.end_ms)
         if not self._approval_blocked:
             # Keep turn timing for interruption and privacy matching, but don't
             # reintroduce a readback as evidence, including numbers in words.
-            if self._readback_check is not None or self.status == _FIGURE_WARNING:
+            if self._reading_worker:
                 delta = replace(delta, text="")
             self.tasks.transcript(delta, assistant=True)
 
@@ -400,20 +381,22 @@ class LiveVoiceController(QObject):
             self.stop_agent.emit(task.id)
         return True
 
-    def settle(self, task_id, status, result="", *, error=False, needs_input=False, image_ready=False):
+    def settle(self, task_id, status, result="", *, error=False, needs_input=False, image_ready=False,
+               file_action=None):
         task = self.tasks.settle(task_id, status, result, error=error, needs_input=needs_input,
                                  image_ready=image_ready)
         if task is not None:
             self._approval_blocked = False
-            # Screen before excerpting could hide a credential. Queue only a
-            # reference and recheck restrictions when it is actually quiet.
-            automatic = (self._auto_read_numbers and not image_ready and self.connected
-                         and task.state == TaskState.COMPLETED and task.connection == self.tasks.connection
-                         and self.tasks.allows_automatic_speech(task) and has_spoken_figures(task.result)
+            # Screen the full answer before authorizing an excerpt. A fixed
+            # action confirmation contains no worker prose or file details.
+            allowed = (not image_ready and self.connected and task.state == TaskState.COMPLETED
+                       and task.connection == self.tasks.connection and self.tasks.allows_automatic_speech(task))
+            automatic = (allowed and self._auto_read_numbers and has_spoken_figures(task.result)
                          and bool(self.transport.protect_commentary(result, omit_blocked=True)))
-            self._settled(task, automatic=automatic)
+            action = file_action if allowed and isinstance(file_action, FileAction) else None
+            self._settled(task, automatic=automatic, file_action=action)
 
-    def _settled(self, task, *, automatic=False):
+    def _settled(self, task, *, automatic=False, file_action=None):
         self._queue_notices.pop(task.id, None)
         if self._pending_handoff is not None and self._pending_handoff[0] == task.id:
             self._pending_handoff = None
@@ -425,7 +408,8 @@ class LiveVoiceController(QObject):
         self._send_state(task, "Final state. Discard interim findings.")
         # A follow-up can interrupt playback or precede the spoken announcement.
         self._refresh_on_speech = True
-        self._queue_announcement(task.connection, task.delegation_id, note, task_id=task.id, automatic=automatic)
+        self._queue_announcement(task.connection, task.delegation_id, note, task_id=task.id,
+                                 automatic=automatic, file_action=file_action)
 
     def _readback_task(self, task_id):
         task = self.tasks.tasks.get(task_id)
@@ -471,7 +455,6 @@ class LiveVoiceController(QObject):
 
     def _send_readback(self, task, excerpt):
         origin = task.delegation_id if task.connection == self.tasks.connection else None
-        digits = _digits(excerpt)
         if has_figures(excerpt):
             # Keep all figures with their original labels in one append. The
             # task label also identifies an explicitly selected older readback.
@@ -481,14 +464,15 @@ class LiveVoiceController(QObject):
         # Send once. This authorization is never queued for reconnect or retry.
         event_id = self.transport.update(excerpt, origin, speak=True)
         if event_id is not None:
-            self._readback_check = (event_id, digits) if digits else None
+            self._reading_worker = True
         return event_id
 
-    def _queue_announcement(self, connection, delegation_id, content, *, task_id=None, automatic=False):
+    def _queue_announcement(self, connection, delegation_id, content, *, task_id=None, automatic=False,
+                            file_action=None):
         if len(self._announcements) >= 12:
             # Preserve the in-flight head while retaining the latest outcomes.
             del self._announcements[1]
-        self._announcements.append(_Announcement(connection, delegation_id, content, task_id, automatic))
+        self._announcements.append(_Announcement(connection, delegation_id, content, task_id, automatic, file_action))
 
     def _send_state(self, task, note):
         if task is not None:
@@ -519,7 +503,7 @@ class LiveVoiceController(QObject):
             if self._queue_notices:
                 task_id, origin = next(iter(self._queue_notices.items()))
                 if self.transport.update("Your request is queued. It will start when the worker is free.", origin, speak=True):
-                    self._readback_check = None
+                    self._reading_worker = False
                     del self._queue_notices[task_id]
                     self._assistant_until = now + 0.65
             else:
@@ -528,20 +512,24 @@ class LiveVoiceController(QObject):
         queued = self._announcements[0]
         same_connection = queued.connection == self.tasks.connection
         event_id = None
-        if queued.automatic:
+        confirmation = None
+        if queued.automatic or queued.file_action:
             # Consume once. A reconnect or missing acknowledgement can only replay status.
-            self._announcements[0] = replace(queued, automatic=False)
-            task = self._readback_task(queued.task_id)
-            if (self._auto_read_numbers and same_connection
-                    and task is not None and self.tasks.allows_automatic_speech(task)):
-                excerpt = self._excerpt(task)
-                if excerpt:
-                    event_id = self._send_readback(task, excerpt)
+            self._announcements[0] = replace(queued, automatic=False, file_action=None)
+            task = self.tasks.tasks.get(queued.task_id)
+            if (same_connection and task is not None and task.state == TaskState.COMPLETED
+                    and self.tasks.allows_automatic_speech(task)):
+                if queued.automatic and self._auto_read_numbers and task.result:
+                    excerpt = self._excerpt(task)
+                    if excerpt:
+                        event_id = self._send_readback(task, excerpt)
+                if event_id is None and queued.file_action:
+                    confirmation = f"{task.label}. Verified action. {queued.file_action}"
         if event_id is None:
             origin = queued.delegation_id if same_connection else None
-            event_id = self.transport.update(queued.content, origin, speak=True)
+            event_id = self.transport.update(confirmation or queued.content, origin, speak=True)
             if event_id is not None:
-                self._readback_check = None
+                self._reading_worker = confirmation is not None
         if event_id is not None:
             self._unacknowledged = event_id, now
 
@@ -564,7 +552,7 @@ class LiveVoiceController(QObject):
         worker = self._pending_handoff[1] if self._pending_handoff else None
         if self._pending_progress is None:
             if worker and self.transport.update(f"I'm sending your request to {worker}.", origin, speak=True):
-                self._readback_check = None
+                self._reading_worker = False
                 self._pending_handoff = None
                 self._assistant_until = now + 0.65
             return
@@ -572,7 +560,6 @@ class LiveVoiceController(QObject):
             return
         text = self._pending_progress[1]
         self._pending_progress = None
-        # A model number in the same caption would look like a changed figure.
         if has_figures(text):
             prefix = "Interim worker update, task still running. Speak these figures exactly:\n"
         else:
@@ -582,16 +569,11 @@ class LiveVoiceController(QObject):
         self._pending_handoff = None
         event_id = self.transport.update(prefix + text, origin, speak=True)
         if event_id:
-            digits = _digits(text)
-            self._readback_check = (event_id, digits) if digits else None
+            self._reading_worker = has_figures(text)
             self._last_spoken_progress = now, text
             self._assistant_until = now + 0.65
 
     def _acknowledge(self, event_id):
-        if self._readback_check is not None:
-            pending, remaining = self._readback_check
-            if pending == event_id:
-                self._readback_check = None, remaining
         if self._unacknowledged is not None and event_id == self._unacknowledged[0]:
             self._unacknowledged = None
             self._announcements.popleft()

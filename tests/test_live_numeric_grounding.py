@@ -157,8 +157,7 @@ def test_queued_quote_supersedes_failed_attempt_and_keeps_cited_figures(native_c
     assert result["content"].split("\n", 1)[1] == body + " Market data · Analysis"
     voice._acknowledge(result["event_id"])
     voice._acknowledge(status["event_id"])
-    voice._caption("137,77 USD és 134,57–139,84 USD")
-    assert not voice.status and voice._readback_check == (None, "")
+    assert not voice.status and voice._reading_worker
     clock[0] += 8
     voice._tick()
     assert sent[-1] is result and all("99 USD" not in e["content"] for e in sent)
@@ -228,7 +227,6 @@ def test_client_delegation_defers_ack_and_preserves_final_figures(native_comment
     wire = voice.transport
     wire.delegated.connect(voice._delegate)
     wire.acknowledged.connect(voice._acknowledge)
-    wire.assistant_text.connect(voice._caption)
     speech("Calculate the two rates.", 1500, 2400)
     wire._receive(json.dumps({"type": "session.delegation.created", "offset_ms": 2400,
                               "delegation": {"target": "client", "id": "rates"}}))
@@ -253,7 +251,7 @@ def test_client_delegation_defers_ack_and_preserves_final_figures(native_comment
     assert result["content"].split("\n", 1)[1] == answer
     wire._receive(json.dumps({"type": "session.commentary.appended", "client_event_id": result["event_id"]}))
     speech("North −17.83%", 4000, 4500, assistant=True)
-    assert "Check" in voice.status and voice.tasks.recent()[-1].result == answer
+    assert not voice.status and voice.tasks.recent()[-1].result == answer
     voice.reset_chat()
     assert not voice.tasks.recent() and not voice.can_readback(task.id)
 
@@ -279,7 +277,6 @@ def test_queued_numeric_answers_speak_in_order_once(native_commentary_boundary):
     voice._auto_read_numbers = True
     wire = voice.transport
     wire.acknowledged.connect(voice._acknowledge)
-    wire.assistant_text.connect(voice._caption)
     answers = ("Estimate: €2,419.83 for 120–145 units.", "North 17.38%, South 17.83%.")
     for index, answer in enumerate(answers):
         task, _ = propose(voice.tasks, 2400 + 3000 * index, f"request-{index}")
@@ -303,7 +300,6 @@ def test_approved_figures_keep_their_rows_and_task_across_readbacks(native_comme
     wire = voice.transport
     captions = []
     wire.acknowledged.connect(voice._acknowledge)
-    wire.assistant_text.connect(voice._caption)
     voice.caption.connect(captions.append)
     answers = (
         "2026-12-14\tNorth\tSouth\nCount\t1,847\t12,483,729\nRate\t17.38%\t17.83%\n"
@@ -343,11 +339,10 @@ def test_approved_figures_keep_their_rows_and_task_across_readbacks(native_comme
         assert not voice.status
 
 
-def test_readback_warns_on_swapped_figures_but_never_replays_or_rewrites(native_commentary_boundary):
+def test_readback_captions_never_change_status_replay_or_rewrite(native_commentary_boundary):
     voice, speech, sent = native_commentary_boundary
     wire = voice.transport
     wire.acknowledged.connect(voice._acknowledge)
-    wire.assistant_text.connect(voice._caption)
     captions = []
     voice.caption.connect(captions.append)
     task, _ = propose(voice.tasks, 2400, "rates")
@@ -360,7 +355,8 @@ def test_readback_warns_on_swapped_figures_but_never_replays_or_rewrites(native_
     speech("North 17.", 3000, 3300, assistant=True)
     assert not voice.status
     speech("83%, South 17.38%.", 3300, 4700, assistant=True)
-    assert "Check" in voice.status and "17" not in voice.status
+    assert not voice.status
+    assert voice.tasks.recent()[-1].result == "North 17.38%, South 17.83%."
     assert "".join(captions[-2:]) == "North 17.83%, South 17.38%."
     assert len(sent) == count
     speech("Explain the difference.", 4800, 5400)

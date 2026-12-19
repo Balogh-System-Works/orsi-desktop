@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from enum import StrEnum
 from pathlib import PureWindowsPath
 import re
 from app.conversation.language_messages import notice
@@ -22,6 +23,53 @@ _FILE_CHANGES = frozenset({
     "filesystem.move", "filesystem.mkdir", "filesystem.trash",
 })
 _REPORT_OPERATIONS = _FILE_CHANGES | {"shell.run", "project.verify", "project.inspect"}
+
+
+class FileAction(StrEnum):
+    """Fixed confirmations only. Never include a path, filename or tool-supplied prose."""
+    RECYCLED_FILE = "The file was moved to the Recycle Bin."
+    RECYCLED_FOLDER = "The folder was moved to the Recycle Bin."
+    MOVED = "The file was moved."
+    COPIED = "The file was copied."
+    CREATED = "The file was created."
+    UPDATED = "The file was updated."
+    CREATED_FOLDER = "The folder was created."
+
+
+def confirmed_file_action(settled_calls) -> FileAction | None:
+    """Describe one verified change, allowing supporting reads and inspections."""
+    change = None
+    for item in settled_calls:
+        if not item.result.success:
+            return None
+        name = item.call.capability
+        if name in {"filesystem.stat", "filesystem.list", "filesystem.find", "filesystem.search",
+                    "filesystem.read_text"}:
+            continue
+        if change is not None or name not in _FILE_CHANGES:
+            return None
+        change = item
+    if change is None:
+        return None
+    output = change.result.output or {}
+    match change.call.capability, output:
+        case "filesystem.trash", {"trashed": True, "placement": "recycle_bin", "type": "file"}:
+            return FileAction.RECYCLED_FILE
+        case "filesystem.trash", {"trashed": True, "placement": "recycle_bin", "type": "directory"}:
+            return FileAction.RECYCLED_FOLDER
+        case "filesystem.move", {"moved": True}:
+            return FileAction.MOVED
+        case "filesystem.copy", {"copied": True}:
+            return FileAction.COPIED
+        case "filesystem.mkdir", {"created": True, "type": "directory"}:
+            return FileAction.CREATED_FOLDER
+        case "filesystem.write_text", {"written": True, "operation": "created"}:
+            return FileAction.CREATED
+        case "filesystem.write_text", {"written": True, "operation": "replaced"}:
+            return FileAction.UPDATED
+        case "filesystem.edit_text", {"replacements": n} if type(n) is int and n > 0:
+            return FileAction.UPDATED
+    return None
 
 
 def grounded_text_read_answer(

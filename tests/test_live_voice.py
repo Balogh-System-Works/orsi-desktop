@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication
 from app.agent.contracts import AgentRunStatus
 from app.conversation.personality import get_personality
 from app.conversation.prompt import CORE_BEHAVIOR
+from app.conversation.result_grounding import FileAction
 from app.inference.openai_backend import normalize_tool_response
 from app.inference.protocol import ModelResponse
 from app.runtime.semantic_progress import NarrativeEvent, NarrativeItem, OperationKind
@@ -259,6 +260,7 @@ def test_wire_sends_selected_voice_in_session_start(qt, monkeypatch, model, pers
         assert "Keep secrets, task IDs, and raw technical logs out of speech." in instructions
         assert "Read final worker answers aloud only through the app's approved readback." in instructions
         assert "When the app confirms a final response in chat, the worker returned output." in instructions
+        assert 'For a "Verified action" update, say what was done once' in instructions
         assert start_event(DEFAULT_LIVE_MODEL)["session"]["audio"]["output"]["voice"] == DEFAULT_LIVE_VOICE
         with pytest.raises(ValueError, match="Choose an available Live voice"):
             start_event(DEFAULT_LIVE_MODEL, voice="unknown")
@@ -1384,6 +1386,59 @@ def test_spoken_web_search_returns_grounded_results(qt, live_media, monkeypatch,
         wait_for(lambda: window._close_complete)
 
 
+@pytest.mark.parametrize("approve", [True, False])
+def test_live_recycle_bin_status_uses_verified_operation(qt, live_media, monkeypatch, tmp_path, approve):
+    from tests.test_phase10_filesystem_trash import build_full_local_trash_service
+
+    def request(_):
+        return call("filesystem.trash", {"path": str(target)})
+
+    # Even a confident final sentence cannot turn a refusal into a success.
+    answer = "A fájlt a Lomtárba helyeztem."
+    model = Replay([request, ModelResponse.text(answer)])
+    service, _, home = build_full_local_trash_service(tmp_path, model)
+    target = home / "private-example.txt"
+    target.write_text("synthetic", encoding="utf-8")
+    destination = tmp_path / "simulated-bin-entry"
+
+    def simulate_trash(path, cancellation):
+        cancellation.raise_if_cancelled()
+        assert path == target and approve
+        path.rename(destination)
+
+    monkeypatch.setattr("app.capabilities.filesystem_trash.trash_file", simulate_trash)
+    service.select_directory(home)
+    service.select_voice_settings(model=DEFAULT_LIVE_MODEL)
+    backend = SimpleNamespace(active_model="gpt-6-luna", open_live_voice=lambda wire, model: wire.open(None, model))
+    inference = SimpleNamespace(mode="cloud", available_modes=("cloud",), context_length=128000,
+        cloud=backend, cloud_provider_name="OpenAI", cloud_has_api_key=True,
+        consume_notice=lambda: None, close=lambda: None)
+    window = MainWindow(service, "test", inference=inference)
+    try:
+        window.show()
+        window._open_voice()
+        voice = window._live_voice
+        wire = voice.transport
+        voice.speaker.speech_pending = True
+        delegate(wire, "Move private-example.txt to the Recycle Bin.")
+        wait_for(lambda: window._approval_panel is not None)
+        assert target.exists() and not destination.exists()
+        window._approval_panel.finish(approve)
+        wait_for(lambda: voice.tasks.recent() and window.thread is None)
+        assert destination.exists() == approve and target.exists() != approve
+        assert not any("Verified action" in text for _, text, _, _ in wire.updates)
+        voice.speaker.speech_pending = False
+        wait_for(lambda: any(speak for _, _, _, speak in wire.updates))
+        spoken, = [text for _, text, _, speak in wire.updates if speak]
+        assert ("moved to the Recycle Bin" in spoken) == approve
+        if approve:
+            assert "Verified action" in spoken and "chat" not in spoken.lower()
+        assert all(target.name not in text and answer not in text for _, text, _, _ in wire.updates)
+    finally:
+        window.close()
+        wait_for(lambda: window._close_complete)
+
+
 def test_live_menu_cancels_the_selected_worker_before_tool_dispatch(live_window):
     started, release = Event(), Event()
     holder = {}
@@ -1789,6 +1844,7 @@ def native_commentary_boundary(qt, live_media, monkeypatch):
     monkeypatch.setattr(wire.socket, "open", lambda _: None)
     monkeypatch.setattr(wire, "_send", lambda event: sent.append(event) or True)
     wire.user_text.connect(voice._transcript)
+    wire.assistant_text.connect(voice.caption.emit)
     wire.assistant_transcript.connect(voice._assistant_transcript)
 
     def speech(text, start_ms, end_ms, *, assistant=False):
@@ -1802,6 +1858,43 @@ def native_commentary_boundary(qt, live_media, monkeypatch):
         yield voice, speech, sent
     finally:
         voice.stop(immediate=True)
+
+
+def test_live_file_confirmation_is_consumed_once_and_excluded_from_evidence(native_commentary_boundary):
+    voice, speech, sent = native_commentary_boundary
+    task, _ = propose(voice.tasks, 2400, "change", "Move the file.")
+    voice.begin_task()
+    voice.settle(task.id, AgentRunStatus.COMPLETED, "Moved private.txt.", file_action=FileAction.MOVED)
+    voice._announce(monotonic())
+    assert sent[-1]["content"].endswith("The file was moved.")
+    speech("The file was copied.", 2600, 3400, assistant=True)
+    follow_up, _ = propose(voice.tasks, 6000, "check", "Check that again.")
+    assert all("copied" not in text for _, text in follow_up.context)
+    # Lose the acknowledgement and reconnect. Only generic status may replay.
+    voice._unacknowledged = None
+    voice.tasks.begin_connection()
+    voice._announce(monotonic())
+    assert sent[-1]["delegation_id"] is None and "Status only" in sent[-1]["content"]
+    assert sum("Verified action" in event["content"] for event in sent) == 1
+
+
+@pytest.mark.parametrize("restriction", ["chat-only", "late", "reconnect", "cancel", "failure", "untrusted"])
+def test_live_file_confirmation_respects_task_boundaries(native_commentary_boundary, restriction):
+    voice, speech, sent = native_commentary_boundary
+    request = "Move the file." + (" Keep results in chat only." if restriction == "chat-only" else "")
+    task, _ = propose(voice.tasks, 2400, "change", request)
+    voice.begin_task()
+    status = {"cancel": AgentRunStatus.CANCELLED, "failure": AgentRunStatus.INTERNAL_FAILURE}.get(
+        restriction, AgentRunStatus.COMPLETED)
+    action = "arbitrary private output" if restriction == "untrusted" else FileAction.MOVED
+    voice.settle(task.id, status, "Private worker response.", file_action=action)
+    if restriction == "late":
+        speech("Keep the results in chat only.", 2800, 3600)
+    if restriction == "reconnect":
+        voice.tasks.begin_connection()
+    voice._announce(monotonic())
+    assert all("Verified action" not in event["content"] and "private" not in event["content"].lower()
+               for event in sent)
 
 
 @pytest.mark.parametrize("busy", [False, True])

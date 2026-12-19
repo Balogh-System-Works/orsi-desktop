@@ -3036,7 +3036,7 @@ class MainWindow(QMainWindow):
                 status = AgentRunStatus.CANCELLED
             self._live_voice.settle(voice_task_id, status, question_chat_text(text), error=error,
                                     needs_input=getattr(text, "question_batch", None) is not None,
-                                    image_ready=image_ready)
+                                    image_ready=image_ready, file_action=self.worker.file_action)
         self.chat.record_activity(ui_extra("Final reply ready."))
         self._set_busy(False)
         if notice:

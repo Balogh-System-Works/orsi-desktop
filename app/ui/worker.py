@@ -162,6 +162,7 @@ class ConversationWorker(QObject):
         self.run_id = uuid4().hex
         self.attention = None
         self.status = None
+        self.file_action = None
         self._start_lock = Lock()
         self._started = False
         self._narrative_enabled = narrative_enabled
@@ -263,6 +264,8 @@ class ConversationWorker(QObject):
             response = message
         if invoked:
             self.status = getattr(self.service, "turn_status", None)
+            if self.voice_task_id is not None and not error:
+                self.file_action = getattr(self.service, "turn_file_action", None)
         self.attention = attention_event(response, status=self.status, error=error)
         self._restore_unadmitted()
         self._report_history_cursor()

@@ -48,7 +48,9 @@ Skill imports, online package installation, and website deployment make separate
 requests when invoked.
 
 Live voice receives speech while connected, delegated task status, and screened worker
-progress commentary. Requests such as “keep the findings in chat” limit automatic Live
+progress commentary. For a single verified file change, the app can also send a fixed
+confirmation of the action without filenames, paths or file contents. Requests such
+as “keep the findings in chat” limit automatic Live
 updates for that task to app-provided status. A direction such as “for this conversation,
 keep all findings in chat” applies to work in that chat, including after a Live reconnect.
 By default, worker answers stay in chat until you approve sending an excerpt for Live
