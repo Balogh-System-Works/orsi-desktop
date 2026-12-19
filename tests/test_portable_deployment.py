@@ -1,4 +1,5 @@
 """Deployment preserves the live source and verifies a complete relocatable copy."""
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import subprocess
@@ -58,6 +59,9 @@ def source(tmp_path, monkeypatch):
     for personality in (Path(__file__).resolve().parents[1] / "app/conversation/personalities").glob("*.md"):
         (directory / personality.name).write_bytes(personality.read_bytes())
     (directory / "friendly.md").write_text("---\nname: Friendly\n---\nSpeak warmly.")
+    # Exercise the publisher with a synthetic Portable source, without downloading runtimes.
+    monkeypatch.setattr(deployment.frozen_source, "prepared_source", lambda *_: nullcontext(root))
+    monkeypatch.setattr(deployment, "_verify_application", lambda entries, include_models: None)
     return root
 
 
@@ -239,6 +243,11 @@ def test_git_host_mount_table_is_excluded_from_protected_deployment(manager, mon
                             lambda name: str(git / "cmd/git.exe") if location == "host" and name == "git.exe" else None)
         monkeypatch.setattr(deployment, "developer_payload", tools.developer_payload)
         before = preserved(manager)
+        if location == "host":
+            with pytest.raises(DeploymentError, match="external"):
+                deploy_node(manager, destination(manager))
+            assert_preserved(manager, before)
+            return
         result = deploy_node(manager, destination(manager))
         assert all((result.destination / "runtime/development-tools" / name).is_file() for name in python_payload)
         copied_git = result.destination / "runtime/development-tools/git"
@@ -367,7 +376,8 @@ def test_complete_public_resources_skills_and_source_fingerprint_survive_relocat
     moved = result.destination.with_name("relocated complete node")
     result.destination.rename(moved)
     manifest = json.loads((moved / MANIFEST).read_text())
-    assert manifest["schema_version"] == 2 and manifest["source_kind"] == "working-files"
+    assert manifest["schema_version"] == 2 and manifest["source_kind"] == "pinned-source"
+    assert manifest["source_revision"] == deployment.frozen_source.REVISION
     expected = {entry["path"]: entry for entry in manifest["source_files"]}
     assert set(additions) <= expected.keys()
     assert len(manifest["source_payload_sha256"]) == 64

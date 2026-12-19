@@ -78,7 +78,9 @@ For CPU or CUDA inference, close the app and run the reviewed builder from the s
 
 ## Deploy a portable node
 
-Deployment prepares portable project Python and virtualenv on demand and reuses the app’s bundled Git. If bundled Git is missing, deployment downloads the pinned MinGit release. The first export may need internet access to NuGet, PyPI, or GitHub.
+Each deployment downloads the [approved Portable source](portable-maintenance.md) and prepares its dependencies in a temporary folder. No GitHub account, token or system Git is required. Allow several minutes and internet access to GitHub, PyPI, NuGet, Node.js and the Playwright download hosts. Keep at least 5 GiB free for a cloud deployment on one drive, plus space for personal data. Local inference needs additional disk space and downloads. Restricted Local mode stops before connecting.
+
+Desktop checks the source and application files, then verifies the staged node before publishing it. Missing downloads or verification failures stop deployment. The Desktop checkout and installed executables are never used as a fallback. The selected profile, workspace, speech packs and optional local model files remain personal inputs.
 
 In **Settings → Personal profile**, select **Deploy portable node…** and choose a new destination folder. Choose a fresh node for an empty profile, or explicitly select the current profile to bring its data with you. Launch `ORSI.cmd` from the exported folder. A prepared node includes its application runtime and can start offline. Cloud inference still needs network access and provider credentials.
 

@@ -1,4 +1,4 @@
-"""Build relocatable Windows nodes without Git, downloads or plaintext exports."""
+"""Build relocatable Windows nodes from the approved Portable source."""
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -9,6 +9,7 @@ import tomllib
 from threading import Lock
 from uuid import uuid4
 
+from app.portable import frozen_source
 from app.portable.identity import DEPLOYMENT_DISABLED, NODE_MANIFEST, is_deployed_node, node_name
 from app.portable.volumes import finish_drive_label, prepare_drive_label
 from app.portable.developer_tools import DeveloperToolsError, developer_payload
@@ -89,7 +90,8 @@ def _tree(root, *, keep=lambda path: True):
 
 
 def _runtime_keep(path, include_models):
-    if ("__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}
+    if ("__pycache__" in path.parts or path.suffix in {".pyc", ".pyo", ".pdb"}
+            or path.name == "direct_url.json"
             or path.parts[0] in {"Scripts", BROWSER_BUNDLE, GIT_BUNDLE}
             or path.name in {".orsi-ready.json", ".orsi-inventory.json"}):
         return False
@@ -137,25 +139,6 @@ def _inventory_digest(entries):
                              sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _source_revision(root):
-    # A content fingerprint below remains authoritative for working-file changes.
-    try:
-        head = (root / ".git/HEAD").read_text(encoding="ascii").strip()
-        if head.startswith("ref: "):
-            reference = head[5:]
-            if not reference.startswith("refs/") or ".." in PurePosixPath(reference).parts:
-                return None
-            path = root / ".git" / reference
-            if path.is_file():
-                head = path.read_text(encoding="ascii").strip()
-            else:
-                head = next(line.split()[0] for line in (root / ".git/packed-refs").read_text(encoding="ascii").splitlines()
-                            if line.endswith(" " + reference))
-        return head if len(head) in {40, 64} and all(char in "0123456789abcdef" for char in head) else None
-    except (OSError, ValueError, StopIteration):
-        return None
-
-
 def _browser_payload(root):
     """Copy pinned public browser assets, never the browser cache's private links."""
     python = root / "runtime/python"
@@ -187,7 +170,7 @@ def _browser_payload(root):
     return paths
 
 
-def _payload(root, include_models, *, token=None, progress=None):
+def _payload(root, include_models, *, model_root=None):
     paths = []
     for name in ("app/main.py", "app/__init__.py"):
         files.ordinary(root / name)
@@ -217,32 +200,34 @@ def _payload(root, include_models, *, token=None, progress=None):
                  for path, size in _tree(python, keep=lambda p: _runtime_keep(p, include_models)))
     paths.extend(_browser_payload(root))
     try:
-        if token is not None:
-            from app.portable.provision import prepare_developer_tools
-
-            prepare_developer_tools(root, token, progress)
-        paths.extend(developer_payload(root, require_python=True))
+        # Generated launchers point at the disposable build interpreter.
+        paths.extend(entry for entry in developer_payload(root, require_python=True)
+                     if not entry[1].startswith(("runtime/development-tools/python/Scripts/",
+                                                 "runtime/development-tools/virtualenv/bin/")))
     except DeveloperToolsError as error:
         raise DeploymentError(str(error)) from None
+    if any(not path.is_relative_to(root) for path, _, _ in paths):
+        raise DeploymentError("Portable setup cannot use external application or developer files.")
+    model_root = model_root or root
     # Speech packs are independent of the selected chat backend.
     for model_id in PACKS:
-        speech_files = tuple(model_files(model_id, root / "models/stt").values())
+        speech_files = tuple(model_files(model_id, model_root / "models/stt").values())
         if all(path.is_file() for path in speech_files):
             for path in speech_files:
                 files.ordinary(path)
-                paths.append((path, path.relative_to(root).as_posix(), path.stat().st_size))
+                paths.append((path, path.relative_to(model_root).as_posix(), path.stat().st_size))
     if include_models:
         server = root / "runtime/llama-server"
         if not (server / "llama-server.exe").is_file():
             raise DeploymentError("Local model support is not installed. Choose cloud-only or install local support first.")
-        models = list(_tree(root / "models", keep=lambda p: p.suffix.lower() == ".gguf" or
+        models = list(_tree(model_root / "models", keep=lambda p: p.suffix.lower() == ".gguf" or
                             p.name.upper().startswith(("LICENSE", "COPYING"))))
         if not any(path.suffix.lower() == ".gguf" and not path.name.startswith("mmproj-") for path, _ in models):
             raise DeploymentError("No local models are installed. Choose cloud-only or install a model first.")
         paths.extend((path, "runtime/llama-server/" + path.relative_to(server).as_posix(), size)
                      for path, size in _tree(server, keep=lambda p: p.suffix.lower() in {".dll", ".exe", ".txt", ".md"}
                                              or p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE"))))
-        paths.extend((path, "models/" + path.relative_to(root / "models").as_posix(), size) for path, size in models)
+        paths.extend((path, "models/" + path.relative_to(model_root / "models").as_posix(), size) for path, size in models)
     return paths
 
 
@@ -356,8 +341,42 @@ def deploy_node(manager, destination, *, include_profile=True, include_models=No
         if session is None or manager.locator is None:
             raise DeploymentError("Unlock or open your profile before including it in a node.")
         session.require_active()
-    progress(0, "Preparing node…")
-    payload = _payload(manager.application_root, include_models, token=token, progress=progress)
+    backend = "cloud"
+    if include_models:
+        if not installed_local_models(manager.application_root):
+            raise DeploymentError("No local models are installed. Choose cloud-only or install a model first.")
+        marker = manager.application_root / "runtime/python/.orsi-ready.json"
+        files.ordinary(marker)
+        backend = "cpu"
+        if marker.is_file():
+            try:
+                if json.loads(files.read_bytes(marker, 16384)).get("backend") == "cuda":
+                    backend = "cuda"
+            except (ValueError, AttributeError):
+                raise DeploymentError("Cannot determine the installed local model backend.") from None
+    try:
+        with frozen_source.prepared_source(backend, token, progress) as root:
+            return _publish(manager, destination, session, include_profile, include_models, token, progress, root)
+    except frozen_source.PreparationError as error:
+        raise DeploymentError(str(error)) from None
+
+
+def _verify_application(source_inventory, include_models):
+    application = [entry for entry in source_inventory
+                   if not entry["path"].startswith(("runtime/", "models/", "workspace/"))]
+    if _inventory_digest(application) != frozen_source.APPLICATION_SHA256:
+        raise DeploymentError("Application files do not match the approved Portable release.")
+    # pip generates RECORD hashes for installation-specific launchers and REQUESTED markers.
+    # Node 004 was cloud-only. Optional local inference uses the tagged CPU/CUDA installers.
+    if not include_models:
+        runtime = [entry for entry in source_inventory if entry["path"].startswith("runtime/")
+                   and not entry["path"].endswith((".dist-info/RECORD", ".dist-info/REQUESTED"))]
+        if _inventory_digest(runtime) != frozen_source.RUNTIME_SHA256:
+            raise DeploymentError("Runtime files do not match the approved Portable release.")
+
+
+def _publish(manager, destination, session, include_profile, include_models, token, progress, root):
+    payload = _payload(root, include_models, model_root=manager.application_root)
     payload.extend(_workspace_payload(manager.application_root, include_profile))
     if len({name for _, name, _ in payload}) != len(payload):
         raise DeploymentError("The source payload contains duplicate application files.")
@@ -376,8 +395,8 @@ def deploy_node(manager, destination, *, include_profile=True, include_models=No
         source_identity[name] = (after.st_size, after.st_mtime_ns)
         progress(int(10 * (index + 1) / max(1, len(payload))), "Checking source files…")
     source_inventory.sort(key=lambda entry: entry["path"])
+    _verify_application(source_inventory, include_models)
     expected_source = {entry["path"]: entry for entry in source_inventory}
-    source_revision = _source_revision(manager.application_root)
     token.raise_if_cancelled()
     number = _reserve_number(manager.application_root)
     drive_plan = prepare_drive_label(destination.parent, manager.application_root, number)
@@ -458,11 +477,12 @@ def deploy_node(manager, destination, *, include_profile=True, include_models=No
         JsonStore(staging / MANIFEST).save({"schema_version": 2, "variant": "portable-windows-x64-node",
             "includes_profile": include_profile, "includes_local_models": include_models,
             "node_number": number, "node_name": node_name(number), "can_deploy_nodes": False,
-            "source_kind": "working-files", "source_revision": source_revision,
+            "source_kind": "pinned-source", "source_revision": frozen_source.REVISION,
+            "source_tag": frozen_source.TAG, "source_tree_sha256": frozen_source.SOURCE_SHA256,
             "source_payload_sha256": _inventory_digest(source_inventory), "source_files": source_inventory,
             "files": sorted(inventory, key=lambda entry: entry["path"])})
         count = verify_node(staging, token=token, progress=progress, expected_source=source_inventory)
-        current_payload = _payload(manager.application_root, include_models)
+        current_payload = _payload(root, include_models, model_root=manager.application_root)
         current_payload.extend(_workspace_payload(manager.application_root, include_profile))
         if {(name, path) for path, name, _ in current_payload} != {(name, path) for path, name, _ in payload}:
             raise DeploymentError("Application files changed during deployment. Wait for updates to finish, then retry.")

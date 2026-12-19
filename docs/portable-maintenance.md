@@ -39,6 +39,28 @@ Portable automatically.
    move an existing release tag. Keep payloads private unless distribution
    is explicitly approved.
 
-The [Desktop deployment instructions](getting-started.md#deploy-a-portable-node)
-describe how to export a node. Exporting a Desktop build does not qualify it
-as a Portable maintenance release.
+## Desktop deployment pin
+
+[Deploy a portable node](getting-started.md#deploy-a-portable-node) uses the
+exact commit in [frozen_source.py](../app/portable/frozen_source.py).
+Desktop downloads its public source snapshot, checks the paths and SHA-256
+of every file before running the tagged bootstrap, and provisions dependencies
+directly from upstream. The private accepted ZIP stays outside this workflow.
+New tags, releases and Desktop commits cannot change the selected revision.
+
+After explicit Portable acceptance, promote a maintenance version in a reviewed
+Desktop change. Verify the annotated tag target, then update the tag, commit,
+source digest and accepted application and runtime digests together. Update
+Node.js and [project package pins](../packaging/portable-project.lock) only
+when approved. Check the source mapping against Git blobs with Windows CMD
+line endings. Recompute inventory digests with deployment._inventory_digest
+over the accepted fresh node's source_files, separating application files from
+runtime/ files. The cloud runtime comparison omits pip's installation-specific
+RECORD and REQUESTED files. The final node manifest still verifies every file.
+Optional CPU and CUDA support uses the same revision's installers and separate
+model data. The accepted cloud runtime digest does not cover these variants.
+
+Run the frozen-source and deployment tests and compare a clean online deployment
+against the approved inventory. Once merged, new Desktop clones use that pin.
+Existing Desktop checkouts need the updated pin to pick up a maintenance release.
+Existing deployed nodes remain unchanged.
