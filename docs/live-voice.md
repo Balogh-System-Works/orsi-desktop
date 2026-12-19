@@ -22,7 +22,9 @@ For a timing comparison, use the same voice, device, network and short question 
 
 Live tracks each task separately. While the worker runs, Live can speak the latest screened progress update at a quiet moment. It skips stale updates and drops pending estimates when the worker finishes. A failed lookup can be followed by a successful attempt. The completed answer takes priority.
 
-For a single verified file change, Live can confirm the action even in manual readback mode. For example, it can say that the file went to the Recycle Bin. The confirmation omits filenames and paths. Chat-only instructions suppress it. Multiple changes or uncertain outcomes still use the general task status.
+Live uses the selected chat model for delegated work. It receives model changes silently and names the model only when asked.
+
+For a single verified file change, Live can describe the outcome in your language even in manual readback mode. The app supplies verified operation details without filenames, paths or file contents. Chat-only instructions suppress this confirmation. Multiple changes or uncertain outcomes still use the general task status.
 
 When a worker returns an answer in chat, Live receives confirmation immediately, even during playback. On your next turn or after a reconnect, the app refreshes recent task states without repeating the answers. A completed search can have a response in chat even when the response is too long or private to read aloud. Check that response for what the search actually found.
 

@@ -138,7 +138,7 @@ _TASK_STATUS = re.compile(
 )
 _WORKER_PREFACE = re.compile(
     r"(?P<reply>(?:yes|no),\s+)?(?:(?:you can|can you|could you|would you)\s+)?(?:please\s+)?"
-    r"(?:ask|tell)\s+(?:the (?:model|working model|selected model|worker)|(?:GPT-6 )?Luna)\s+to\s+"
+    r"(?:ask|tell)\s+(?:the (?:model|working model|selected model|worker)|(?P<name>[\w.-]+(?: [\w.-]+)?))\s+to\s+"
     r"(?=[^\W\d_]+\s+\S)",
     re.IGNORECASE,
 )
@@ -280,7 +280,7 @@ def _output_restrictions(speech):
     return rules
 
 
-def _request_from_speech(segments):
+def _request_from_speech(segments, worker_label=None):
     request = _join_request_fragments(segments)
     if _KEY.search(request):
         return None
@@ -292,6 +292,11 @@ def _request_from_speech(segments):
             or "[speech limit exceeded]" in request or request.startswith("/")):
         return None
     if preface := _WORKER_PREFACE.match(request):
+        if preface["name"]:
+            # Only unwrap a named instruction addressed to the selected worker.
+            if not worker_label or preface["name"].casefold() not in {
+                    worker_label.casefold(), worker_label.split()[-1].casefold()}:
+                return request
         action = request[preface.end():]
         request = preface["reply"] + action if preface["reply"] else action[0].upper() + action[1:]
     return request
@@ -315,6 +320,7 @@ class VoiceOrchestrator:
     def begin_connection(self):
         self._retain_provisional_restrictions()
         self.connection += 1
+        self.worker_label = None
         self._deltas: deque[TranscriptDelta] = deque(maxlen=48)
         self._restriction_deltas: deque[TranscriptDelta] = deque(maxlen=48)
         self._speech_handoffs: deque[_SpeechHandoff] = deque(maxlen=48)
@@ -568,7 +574,7 @@ class VoiceOrchestrator:
             return None, "I could not match that delegation to your speech. Please repeat the last request."
         self._seen.add(delegation.id)
         self._remember_speech_handoff(segments)
-        request = _request_from_speech(segments)
+        request = _request_from_speech(segments, self.worker_label)
         if request is None:
             return None, "That speech could not be submitted as a task. Please restate it or use chat."
         question = request.casefold().replace("’", "'").rstrip(" ?.!")
@@ -580,7 +586,7 @@ class VoiceOrchestrator:
         """Admit a clear creation request after a quiet interval when Live did not delegate."""
         latest_end = max((delta.end_ms for delta in self._deltas), default=-1)
         segments = self._recent_speech(latest_end)
-        request = _request_from_speech(segments)
+        request = _request_from_speech(segments, self.worker_label)
         if request is None or _DEFERRED_IMAGE.search(request) or image_intent(request).reason != "visual_creation":
             return None, ""
         start = segments[0].start_ms

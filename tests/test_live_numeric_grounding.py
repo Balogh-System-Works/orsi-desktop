@@ -77,7 +77,6 @@ def test_search_finishes_while_status_question_waits_for_playback(native_comment
         speech("Look up the next fixture.", 6500, 7400)
         following, _ = voice.tasks.propose(Delegation("next", 7400))
         assert voice.begin_task().id == following.id
-        voice.handoff(following, "gpt-6-luna")
         voice.narrate(following.id, "Looking up the second source.")
         assert "Task 2 is working" in voice.tasks.queue_status()
     voice.speaker.speech_pending = False
@@ -123,12 +122,12 @@ def test_queued_quote_supersedes_failed_attempt_and_keeps_cited_figures(native_c
     assert "sample_" not in status["content"] and voice.can_readback(files.id)
     voice._acknowledge(status["event_id"])
     voice.speaker.speech_pending = True
-    voice.handoff(voice.begin_task(), "gpt-6-luna")
+    assert voice.begin_task().id == quote.id
     voice.narrate(quote.id, "Starting the lookup.")
     clock[0] += 15
     voice.speaker.speech_pending = False
     voice._tick()
-    assert not voice._pending_progress and not voice._pending_handoff
+    assert not voice._pending_progress
     assert not any("Starting the lookup" in event["content"] for event in sent)
     voice.narrate(quote.id, "The first source timed out. Trying a second source.")
     voice._tick()

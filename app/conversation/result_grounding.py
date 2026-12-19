@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from enum import StrEnum
+from dataclasses import dataclass
 from pathlib import PureWindowsPath
 import re
 from app.conversation.language_messages import notice
@@ -25,15 +25,11 @@ _FILE_CHANGES = frozenset({
 _REPORT_OPERATIONS = _FILE_CHANGES | {"shell.run", "project.verify", "project.inspect"}
 
 
-class FileAction(StrEnum):
-    """Fixed confirmations only. Never include a path, filename or tool-supplied prose."""
-    RECYCLED_FILE = "The file was moved to the Recycle Bin."
-    RECYCLED_FOLDER = "The folder was moved to the Recycle Bin."
-    MOVED = "The file was moved."
-    COPIED = "The file was copied."
-    CREATED = "The file was created."
-    UPDATED = "The file was updated."
-    CREATED_FOLDER = "The folder was created."
+@dataclass(frozen=True, slots=True)
+class FileAction:
+    """Only public, categorical receipt fields. Live supplies the wording."""
+    capability: str
+    fields: tuple[tuple[str, str | bool], ...]
 
 
 def confirmed_file_action(settled_calls) -> FileAction | None:
@@ -52,24 +48,24 @@ def confirmed_file_action(settled_calls) -> FileAction | None:
     if change is None:
         return None
     output = change.result.output or {}
+    # Validate the receipt schema and project only the evidence needed to
+    # describe the operation. Never forward arguments, raw output or prose.
     match change.call.capability, output:
-        case "filesystem.trash", {"trashed": True, "placement": "recycle_bin", "type": "file"}:
-            return FileAction.RECYCLED_FILE
-        case "filesystem.trash", {"trashed": True, "placement": "recycle_bin", "type": "directory"}:
-            return FileAction.RECYCLED_FOLDER
+        case "filesystem.trash", {"trashed": True, "placement": "recycle_bin", "type": "file" | "directory"}:
+            keys = ("trashed", "placement", "type")
         case "filesystem.move", {"moved": True}:
-            return FileAction.MOVED
+            keys = ("moved",)
         case "filesystem.copy", {"copied": True}:
-            return FileAction.COPIED
+            keys = ("copied",)
         case "filesystem.mkdir", {"created": True, "type": "directory"}:
-            return FileAction.CREATED_FOLDER
-        case "filesystem.write_text", {"written": True, "operation": "created"}:
-            return FileAction.CREATED
-        case "filesystem.write_text", {"written": True, "operation": "replaced"}:
-            return FileAction.UPDATED
+            keys = ("created", "type")
+        case "filesystem.write_text", {"written": True, "operation": "created" | "replaced"}:
+            keys = ("written", "operation")
         case "filesystem.edit_text", {"replacements": n} if type(n) is int and n > 0:
-            return FileAction.UPDATED
-    return None
+            keys = ()
+        case _:
+            return None
+    return FileAction(change.call.capability, tuple((key, output[key]) for key in keys))
 
 
 def grounded_text_read_answer(

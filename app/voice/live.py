@@ -47,8 +47,8 @@ if you received no spoken excerpt. For a status-only announcement, say the respo
 Never report missing output, pending work or a failed search on that basis. Completion alone does
 not establish what the search found. An approved readback takes priority over a status announcement.
 Use the latest task state for status questions. A silent snapshot is context only, never a new task.
-For a "Verified action" update, say what was done once in the user's language. Give the confirmed
-outcome directly without referring the user to chat or adding filenames or other details.
+For verified_action data, describe the confirmed outcome once in your own words in the user's language.
+Omit technical identifiers, filenames and unconfirmed details. Do not send the user to chat for this.
 Preserve entities, signs, decimals, units, currencies, dates, ranges and uncertainty. Never guess,
 round or recalculate. Describe a figure as unavailable only if the worker says so.
 If a reference is ambiguous, ask only for the missing detail, then delegate the clarified request.
@@ -64,8 +64,10 @@ Answer questions about task status yourself using those updates. This includes f
 Never delegate your own suggestions, casual asides, quoted
 commands, approval utterances, or requests to change or stop an existing task. For changes and cancellation,
 direct the user to the voice task controls in O.R.S.I. The same applies to workspace and approval dialogs.
-The app owns execution state. When it sends a speakable handoff, briefly tell the user which model is taking
-the request. Report progress or a completed action only when an application update establishes it, preserving
+Never volunteer model names or versions, including when delegating, acknowledging work or reporting progress.
+Only name a model when the user explicitly asks which model is being used. For the worker, use the app's
+latest selected_worker_model for the relevant task. If unknown, say so. Never guess or infer a default.
+The app owns execution state. Report progress or a completed action only when an application update establishes it, preserving
 any uncertainty or remaining work.
 When the app sends speakable worker progress, briefly explain the meaningful progress, findings, decisions,
 or blockers in your own words. Distinguish plans from verified actions and attribute unverified findings to
@@ -89,7 +91,8 @@ and first-syllable stress.
 Avoid English phonetic patterns and foreign accents."""
 
 
-def start_event(model=DEFAULT_LIVE_MODEL, *, voice=DEFAULT_LIVE_VOICE, personality=None, language_code="auto"):
+def start_event(model=DEFAULT_LIVE_MODEL, *, voice=DEFAULT_LIVE_VOICE, personality=None, language_code="auto",
+                worker_label=None):
     if model not in LIVE_MODELS:
         raise ValueError("Choose a supported GPT-Live model.")
     if voice not in LIVE_VOICES:
@@ -104,6 +107,8 @@ def start_event(model=DEFAULT_LIVE_MODEL, *, voice=DEFAULT_LIVE_VOICE, personali
         instructions += "\n\n" + _AUTO_SPOKEN_LANGUAGE
     elif language_code == "hu":
         instructions += "\n\n" + _HUNGARIAN_PRONUNCIATION
+    if worker_label:
+        instructions += "\n\n" + json.dumps({"selected_worker_model": worker_label})
     return {"type": "session.start", "session": {
         "model": model, "instructions": instructions,
         "audio": {"format": {"type": "audio/pcm", "rate": PCM_RATE}, "output": {"voice": voice}},
@@ -130,11 +135,13 @@ class LiveConnection(QObject):
     failed = Signal(str)
     closed = Signal(object)
 
-    def __init__(self, parent=None, *, voice=DEFAULT_LIVE_VOICE, personality=None, language_code="auto"):
+    def __init__(self, parent=None, *, voice=DEFAULT_LIVE_VOICE, personality=None, language_code="auto",
+                 worker_label=None):
         super().__init__(parent)
         self._voice = voice
         self._personality = personality
         self._language_code = language_code
+        self._worker_label = worker_label
         self._active_key = ""
         self.socket = QWebSocket(parent=self)
         self.socket.setMaxAllowedIncomingMessageSize(128 * 1024)
@@ -157,7 +164,7 @@ class LiveConnection(QObject):
             self._fail("Live voice is disabled for this Restricted Local launch.")
             return
         event = start_event(model, voice=self._voice, personality=self._personality,
-                            language_code=self._language_code)
+                            language_code=self._language_code, worker_label=self._worker_label)
         if contains_credential(event["session"]["instructions"], active_key=api_key, exact_substring=True):
             self._fail("Live voice instructions appear to contain credentials. Choose another personality or remove them.")
             return

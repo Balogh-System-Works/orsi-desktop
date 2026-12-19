@@ -1223,10 +1223,7 @@ class MainWindow(QMainWindow):
         task = live.begin_task()
         if task is None:
             return
-        worker_model = getattr(backend, "active_model", None)
-        if self.submit(transcript=task.request, live_task_id=task.id):
-            live.handoff(task, worker_model)
-        else:
+        if not self.submit(transcript=task.request, live_task_id=task.id):
             live.settle(task.id, None, error=True)
             QTimer.singleShot(0, self, live.pump)
 
@@ -3867,6 +3864,8 @@ class MainWindow(QMainWindow):
         self._voice_model_button.setEnabled(available and not busy)
         if self._live_selected and self._live_voice is not None and self._live_voice.transport is not None and self._live_backend() is None:
             self._live_voice.unavailable("Live disconnected. Switch to OpenAI Cloud to reconnect.")
+        elif self._live_selected and self._live_voice is not None and not busy:
+            self._live_voice.sync_worker_model()
         if self._voice_model_button.isEnabled():
             self._voice_model_panel.reposition()
         else:

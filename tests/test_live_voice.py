@@ -21,6 +21,7 @@ from app.conversation.result_grounding import FileAction
 from app.inference.openai_backend import normalize_tool_response
 from app.inference.protocol import ModelResponse
 from app.runtime.semantic_progress import NarrativeEvent, NarrativeItem, OperationKind
+from app.settings.model_capabilities import model_label
 from app.settings.voice import VoicePreferences
 from app.ui import live_voice
 from app.ui.main_window import MainWindow
@@ -80,6 +81,18 @@ def test_delegation_queue_and_reconnect_do_not_replay_tasks():
 def test_voice_delegation_cleans_the_handoff_without_changing_short_replies_or_scope(speech, expected):
     task, reason = propose(VoiceOrchestrator(), 2400, "handoff", speech)
     assert not reason and task.request == expected
+
+
+@pytest.mark.parametrize("label", ["GPT-6 Luna", "GPT-6.1 Sol", "Example WorkerName"])
+def test_live_named_request_follows_selected_model(label):
+    tasks = VoiceOrchestrator()
+    tasks.worker_label = label
+    short_name = label.split()[-1]
+    request = f"Ask {short_name} to read the report."
+    assert propose(tasks, 2400, "short", request)[0].request == "Read the report."
+    assert propose(tasks, 4800, "full", f"Tell {label} to read the report.")[0].request == "Read the report."
+    tasks.begin_connection()
+    assert propose(tasks, 2400, "unrelated", request)[0].request == request
 
 
 def test_leading_transcript_punctuation_does_not_expose_a_chat_command():
@@ -260,7 +273,9 @@ def test_wire_sends_selected_voice_in_session_start(qt, monkeypatch, model, pers
         assert "Keep secrets, task IDs, and raw technical logs out of speech." in instructions
         assert "Read final worker answers aloud only through the app's approved readback." in instructions
         assert "When the app confirms a final response in chat, the worker returned output." in instructions
-        assert 'For a "Verified action" update, say what was done once' in instructions
+        assert "For verified_action data" in instructions
+        assert "Only name a model when the user explicitly asks" in instructions
+        assert "briefly tell the user which model" not in instructions
         assert start_event(DEFAULT_LIVE_MODEL)["session"]["audio"]["output"]["voice"] == DEFAULT_LIVE_VOICE
         with pytest.raises(ValueError, match="Choose an available Live voice"):
             start_event(DEFAULT_LIVE_MODEL, voice="unknown")
@@ -496,18 +511,19 @@ class FakeWire(QObject):
     closed = Signal(object)
     ready = False
 
-    def __init__(self, parent, *, voice, personality=None, language_code="auto"):
+    def __init__(self, parent, *, voice, personality=None, language_code="auto", worker_label=None):
         super().__init__(parent)
         self.voice = voice
         self.personality = personality
         self.language_code = language_code
+        self.worker_label = worker_label
         self.updates = []
         self.input_chunks = 0
 
     def open(self, _api_key, model):
         assert model == DEFAULT_LIVE_MODEL
         self.start_request = start_event(model, voice=self.voice, personality=self.personality,
-                                         language_code=self.language_code)
+                                         language_code=self.language_code, worker_label=self.worker_label)
         self.ready = True
         self.started.emit()
 
@@ -699,6 +715,41 @@ def test_live_audio_continues_during_first_luna_sdk_import(qt, live_media, monke
         engine.close()
 
 
+def test_native_worker_selection_is_private_context_and_never_guesses(qt, live_media, monkeypatch):
+    sent = []
+    monkeypatch.setattr(live_voice, "LiveConnection", LiveConnection)
+    monkeypatch.setattr("app.voice.live.QSslSocket.supportsSsl", lambda: True)
+    backend = SimpleNamespace(active_model="gpt-6-luna")
+
+    def open_session(wire, model):
+        monkeypatch.setattr(wire.socket, "open", lambda _: None)
+        monkeypatch.setattr(wire, "_send", lambda event: sent.append(event) or True)
+        wire.open("fictional-live-secret", model)
+        wire._connected()
+        wire._receive('{"type":"session.started"}')
+
+    backend.open_live_voice = open_session
+    voice = live_voice.LiveVoiceController()
+    try:
+        voice.start(backend, VoicePreferences(model=DEFAULT_LIVE_MODEL))
+        start, = sent
+        assert start["type"] == "session.start"
+        assert model_label(backend.active_model) in start["session"]["instructions"]
+        assert "5.5" not in start["session"]["instructions"]
+        backend.active_model = "gpt-5.5"
+        voice.sync_worker_model()
+        voice.sync_worker_model()
+        backend.active_model = "unknown-private-model"
+        voice.sync_worker_model()
+        assert [event["type"] for event in sent[1:]] == ["session.thinking.append"] * 2
+        assert [json.loads(e["content"]) for e in sent[1:]] == [
+            {"selected_worker_model": model_label("gpt-5.5")}, {"selected_worker_model": None}]
+        assert "unknown-private-model" not in json.dumps(sent)
+        assert voice.tasks.worker_label is None
+    finally:
+        voice.stop(immediate=True)
+
+
 def test_live_delegates_to_selected_chat_only_model_across_switches(qt, live_media, monkeypatch, tmp_path):
     service, inference, cloud, client, requests = make_service(monkeypatch, tmp_path)
     discovered = "gpt-4.1-mini-2025-04-14"
@@ -725,6 +776,10 @@ def test_live_delegates_to_selected_chat_only_model_across_switches(qt, live_med
             selector.setCurrentIndex(selector.findData(f"cloud:{model}"))
             assert cloud.active_model == model and inference.max_response_tokens == limit
             assert voice.connected and voice.transport is wire
+            selections = [json.loads(text)["selected_worker_model"] for _, text, _, speak in wire.updates
+                          if not speak and "selected_worker_model" in text]
+            assert selections == [model_label(item[0]) for item in sequence[1:index]]
+            assert json.dumps({"selected_worker_model": model_label(discovered)}) in wire.start_request["session"]["instructions"]
             voice._assistant_until = monotonic() + 20
             delegate(wire, f"Help me plan a study session for topic {index}.", name=f"voice-{index}", time=2400 * index)
             wait_for(lambda: len(voice.tasks.recent()) == index and window.thread is None)
@@ -733,6 +788,7 @@ def test_live_delegates_to_selected_chat_only_model_across_switches(qt, live_med
             wait_for(lambda: sum(update[3] for update in wire.updates) == index)
             message = next(update for update in reversed(wire.updates) if update[3])
             assert message[2] == f"voice-{index}" and message[1].endswith("See chat for details.")
+            assert all(model_label(model) not in text for _, text, _, speak in wire.updates if speak)
             wire.acknowledged.emit(message[0])
 
         bodies = [json.loads(request.content) for request in requests]
@@ -1426,13 +1482,14 @@ def test_live_recycle_bin_status_uses_verified_operation(qt, live_media, monkeyp
         window._approval_panel.finish(approve)
         wait_for(lambda: voice.tasks.recent() and window.thread is None)
         assert destination.exists() == approve and target.exists() != approve
-        assert not any("Verified action" in text for _, text, _, _ in wire.updates)
+        assert not any("verified_action" in text for _, text, _, _ in wire.updates)
         voice.speaker.speech_pending = False
         wait_for(lambda: any(speak for _, _, _, speak in wire.updates))
         spoken, = [text for _, text, _, speak in wire.updates if speak]
-        assert ("moved to the Recycle Bin" in spoken) == approve
+        assert ("verified_action" in spoken) == approve
         if approve:
-            assert "Verified action" in spoken and "chat" not in spoken.lower()
+            assert json.loads(spoken) == {"task": 1, "verified_action": "filesystem.trash",
+                                          "trashed": True, "type": "file", "placement": "recycle_bin"}
         assert all(target.name not in text and answer not in text for _, text, _, _ in wire.updates)
     finally:
         window.close()
@@ -1467,8 +1524,8 @@ def test_live_menu_cancels_the_selected_worker_before_tool_dispatch(live_window)
         release.set()
 
 
-@pytest.mark.parametrize("worker_model, label", [("gpt-6-luna", "GPT-6 Luna"), ("gpt-6.1-sol", "GPT-6.1 Sol")])
-def test_live_announces_the_selected_worker_without_model_narration(live_window, worker_model, label):
+@pytest.mark.parametrize("worker_model", ["gpt-6-luna", "gpt-6.1-sol", "gpt-5.5"])
+def test_live_keeps_selected_worker_in_silent_context(live_window, worker_model):
     started, release = Event(), Event()
     holder = {}
 
@@ -1484,19 +1541,21 @@ def test_live_announces_the_selected_worker_without_model_narration(live_window,
     voice.speaker.speech_pending = True
     try:
         delegate(wire, "Read answer.txt and tell me what it says.")
-        assert wire.updates[0][1:] == ("", "voice-1", False)
+        instructions = wire.start_request["session"]["instructions"]
+        assert json.loads(instructions.splitlines()[-1]) == {"selected_worker_model": model_label(worker_model)}
+        ack, = wire.updates
+        assert ack[1:] == ("", "voice-1", False)
         wait_for(started.is_set)
         assert not any(update[3] for update in wire.updates)
         voice.speaker.speech_pending = False
-        wait_for(lambda: any(update[3] for update in wire.updates))
-        handoff = next(update for update in wire.updates if update[3])
-        assert handoff[1:3] == (f"I'm sending your request to {label}.", "voice-1")
         assert window.thread is not None
         voice._assistant_until = 0
         voice._tick()
-        assert [update for update in wire.updates if update[3]] == [handoff]
+        assert not any(update[3] for update in wire.updates)
         release.set()
-        wait_for(lambda: sum(update[3] for update in wire.updates) == 2)
+        wait_for(lambda: any(update[3] for update in wire.updates))
+        assert [text for _, text, _, speak in wire.updates if speak] == [wire.updates[-1][1]]
+        assert all("GPT-" not in text for _, text, _, _ in wire.updates)
         assert wire.updates[-1][1].endswith("See chat for details.")
         assert "The file says before." in voice.tasks.recent()[-1].result
     finally:
@@ -1562,8 +1621,7 @@ def test_live_speaks_public_progress_while_a_task_is_still_running(live_window, 
         voice._user_until = 0
         wait_for(lambda: any(update[3] for update in wire.updates))
         progress, = [update for update in wire.updates if update[3]]
-        assert "GPT-6.1 Sol" in progress[1] and progress[2] == "voice-1"
-        assert progress[1].endswith(f"Progress while the task is still running: {note}")
+        assert progress[1:3] == (f"Progress while the task is still running: {note}", "voice-1")
         assert window.thread is not None and voice.tasks.active_id is not None
 
         worker = window.worker
@@ -1864,9 +1922,10 @@ def test_live_file_confirmation_is_consumed_once_and_excluded_from_evidence(nati
     voice, speech, sent = native_commentary_boundary
     task, _ = propose(voice.tasks, 2400, "change", "Move the file.")
     voice.begin_task()
-    voice.settle(task.id, AgentRunStatus.COMPLETED, "Moved private.txt.", file_action=FileAction.MOVED)
+    voice.settle(task.id, AgentRunStatus.COMPLETED, "Moved private.txt.",
+                 file_action=FileAction("filesystem.move", (("moved", True),)))
     voice._announce(monotonic())
-    assert sent[-1]["content"].endswith("The file was moved.")
+    assert json.loads(sent[-1]["content"]) == {"task": 1, "verified_action": "filesystem.move", "moved": True}
     speech("The file was copied.", 2600, 3400, assistant=True)
     follow_up, _ = propose(voice.tasks, 6000, "check", "Check that again.")
     assert all("copied" not in text for _, text in follow_up.context)
@@ -1875,7 +1934,7 @@ def test_live_file_confirmation_is_consumed_once_and_excluded_from_evidence(nati
     voice.tasks.begin_connection()
     voice._announce(monotonic())
     assert sent[-1]["delegation_id"] is None and "Status only" in sent[-1]["content"]
-    assert sum("Verified action" in event["content"] for event in sent) == 1
+    assert sum("verified_action" in event["content"] for event in sent) == 1
 
 
 @pytest.mark.parametrize("restriction", ["chat-only", "late", "reconnect", "cancel", "failure", "untrusted"])
@@ -1886,14 +1945,14 @@ def test_live_file_confirmation_respects_task_boundaries(native_commentary_bound
     voice.begin_task()
     status = {"cancel": AgentRunStatus.CANCELLED, "failure": AgentRunStatus.INTERNAL_FAILURE}.get(
         restriction, AgentRunStatus.COMPLETED)
-    action = "arbitrary private output" if restriction == "untrusted" else FileAction.MOVED
+    action = "arbitrary private output" if restriction == "untrusted" else FileAction("filesystem.move", (("moved", True),))
     voice.settle(task.id, status, "Private worker response.", file_action=action)
     if restriction == "late":
         speech("Keep the results in chat only.", 2800, 3600)
     if restriction == "reconnect":
         voice.tasks.begin_connection()
     voice._announce(monotonic())
-    assert all("Verified action" not in event["content"] and "private" not in event["content"].lower()
+    assert all("verified_action" not in event["content"] and "private" not in event["content"].lower()
                for event in sent)
 
 

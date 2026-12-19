@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pytest
 
 from app.capabilities.contracts import CapabilityResult, CapabilityFailure, CapabilityErrorCode
-from app.conversation.result_grounding import FileAction, confirmed_file_action, grounded_text_read_answer
+from app.conversation.result_grounding import confirmed_file_action, grounded_text_read_answer
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
 from tests.test_t3_orchestration import Replay
 
@@ -36,19 +36,21 @@ def settled(capability, output=None, *, success=True):
     return SimpleNamespace(call=call, result=result)
 
 
-@pytest.mark.parametrize("capability, output, confirmation", [
-    ("trash", {"trashed": True, "placement": "recycle_bin", "type": "file"}, FileAction.RECYCLED_FILE),
-    ("trash", {"trashed": True, "placement": "recycle_bin", "type": "directory"}, FileAction.RECYCLED_FOLDER),
-    ("move", {"moved": True}, FileAction.MOVED),
-    ("copy", {"copied": True}, FileAction.COPIED),
-    ("mkdir", {"created": True, "type": "directory"}, FileAction.CREATED_FOLDER),
-    ("write_text", {"written": True, "operation": "created"}, FileAction.CREATED),
-    ("write_text", {"written": True, "operation": "replaced"}, FileAction.UPDATED),
-    ("edit_text", {"replacements": 1}, FileAction.UPDATED),
+@pytest.mark.parametrize("capability, output", [
+    ("trash", {"trashed": True, "placement": "recycle_bin", "type": "file"}),
+    ("trash", {"trashed": True, "placement": "recycle_bin", "type": "directory"}),
+    ("move", {"moved": True}),
+    ("copy", {"copied": True}),
+    ("mkdir", {"created": True, "type": "directory"}),
+    ("write_text", {"written": True, "operation": "created"}),
+    ("write_text", {"written": True, "operation": "replaced"}),
+    ("edit_text", {"replacements": 1}),
 ])
-def test_file_action_uses_only_verified_receipt_fields(capability, output, confirmation):
+def test_file_action_uses_only_verified_receipt_fields(capability, output):
     item = settled("filesystem." + capability, {**output, "path": "private.txt", "text": "never repeat"})
-    assert confirmed_file_action([settled("filesystem.stat"), item, settled("filesystem.read_text")]) is confirmation
+    action = confirmed_file_action([settled("filesystem.stat"), item, settled("filesystem.read_text")])
+    assert action.capability == item.call.capability
+    assert dict(action.fields) == {key: value for key, value in output.items() if key != "replacements"}
     assert confirmed_file_action([item, item]) is None
     assert confirmed_file_action([item, settled("filesystem.read_text", success=False)]) is None
     assert confirmed_file_action([item, settled("shell.run")]) is None

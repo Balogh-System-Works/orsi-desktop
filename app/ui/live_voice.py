@@ -1,6 +1,7 @@
 """Bridge Live media and connection events to the existing conversation worker."""
 from collections import deque
 from dataclasses import dataclass, replace
+import json
 import logging
 from time import monotonic
 
@@ -9,7 +10,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from app.conversation.result_grounding import FileAction
 from app.runtime.semantic_progress import ProgressPhase
 from app.security.confidentiality import bind_recipient, capture_recipient
-from app.settings.model_capabilities import model_label
+from app.settings.model_capabilities import CHAT_CONTRACTS
 from app.voice.audio import Microphone, microphone_level
 from app.voice.live import LiveConnection, PCM_RATE
 from app.voice.live_audio import LiveSpeaker, PcmConverter
@@ -66,7 +67,7 @@ class LiveVoiceController(QObject):
         self._queue_notices = {}
         self._announcements = deque()
         self._unacknowledged = None
-        self._pending_handoff = None
+        self._backend = None
         self._pending_progress = None
         self._last_spoken_progress = (float("-inf"), "")
         self._refresh_on_speech = False
@@ -99,12 +100,14 @@ class LiveVoiceController(QObject):
         else:
             self.stop(immediate=True)
         self._recipient = recipient
+        self._backend = backend
         self.tasks.begin_connection()
+        self.tasks.worker_label = self._selected_worker_label()
         self._auto_read_numbers = prefs.live_numeric_readback
         self._device = prefs.input_device
         self._set_status("Connecting to OpenAI Live…")
         self.transport = wire = LiveConnection(self, voice=prefs.live_voice, personality=personality,
-                                               language_code=language_code)
+                                               language_code=language_code, worker_label=self.tasks.worker_label)
         wire.started.connect(self._ready)
         wire.audio_received.connect(self._output)
         wire.user_text.connect(self._transcript)
@@ -130,8 +133,23 @@ class LiveVoiceController(QObject):
         if not self.connected:
             return
         self._set_status("")
+        self.sync_worker_model()
         self.timer.start()
         self._send_task_snapshot()
+
+    def _selected_worker_label(self):
+        # Only pass a public catalog label into the session instructions.
+        contract = CHAT_CONTRACTS.get(getattr(self._backend, "active_model", None))
+        return contract.name if contract else None
+
+    def sync_worker_model(self):
+        """Only send selection changes as silent context, never as commentary."""
+        if self._backend is None or not self.connected:
+            return
+        label = self._selected_worker_label()
+        if label != self.tasks.worker_label:
+            if self.transport.update(json.dumps({"selected_worker_model": label})) is not None:
+                self.tasks.worker_label = label
 
     def _send_task_snapshot(self):
         # Refresh the model's context without replaying a response or its figures.
@@ -155,7 +173,7 @@ class LiveVoiceController(QObject):
         self._image_fallback_at = None
         self._queue_notices.clear()
         self.tasks.clear_dialogue()
-        self._pending_handoff = None
+        self._backend = None
         self._pending_progress = None
         self._last_spoken_progress = (float("-inf"), "")
         self._user_until = self._assistant_until = 0.0
@@ -322,20 +340,15 @@ class LiveVoiceController(QObject):
         if task is not None:
             self._queue_notices.pop(task.id, None)
             self._last_spoken_progress = (float("-inf"), "")
+            self.sync_worker_model()
             self._send_state(task, "The app is preparing to send this task.")
         return task
-
-    def handoff(self, task, worker_model):
-        if self.connected and task.connection == self.tasks.connection and task.id == self.tasks.active_id:
-            worker = model_label(worker_model) or "the selected chat model"
-            self._send_state(task, f"{worker} is handling this request. Wait for its result.")
-            self._pending_handoff = task.id, worker, monotonic()
 
     def progress(self, task_id, phase):
         old = self.tasks.tasks.get(task_id)
         if old is not None and old.phase != phase:
             if task_id == self.tasks.active_id and phase == ProgressPhase.FINALIZE:
-                self._pending_handoff = self._pending_progress = None
+                self._pending_progress = None
             self._send_state(self.tasks.progress(task_id, phase), _PHASES[phase])
 
     def narrate(self, task_id, note):
@@ -398,8 +411,6 @@ class LiveVoiceController(QObject):
 
     def _settled(self, task, *, automatic=False, file_action=None):
         self._queue_notices.pop(task.id, None)
-        if self._pending_handoff is not None and self._pending_handoff[0] == task.id:
-            self._pending_handoff = None
         if self._pending_progress is not None and self._pending_progress[0] == task.id:
             self._pending_progress = None
         note = f"{task.live_status} Status only. Do not infer the result from progress. See chat for details."
@@ -524,7 +535,9 @@ class LiveVoiceController(QObject):
                     if excerpt:
                         event_id = self._send_readback(task, excerpt)
                 if event_id is None and queued.file_action:
-                    confirmation = f"{task.label}. Verified action. {queued.file_action}"
+                    action = queued.file_action
+                    confirmation = json.dumps({"task": task.number, "verified_action": action.capability,
+                                               **dict(action.fields)})
         if event_id is None:
             origin = queued.delegation_id if same_connection else None
             event_id = self.transport.update(confirmation or queued.content, origin, speak=True)
@@ -538,35 +551,22 @@ class LiveVoiceController(QObject):
         if task is None or task.state not in (TaskState.RUNNING, TaskState.APPROVAL):
             return
         origin = task.delegation_id if task.connection == self.tasks.connection else None
-        # A previous readback can occupy playback for many seconds. Do not
-        # describe an old plan as if it were starting when the speaker clears.
-        def fresh(update):
-            return update is not None and update[0] == task.id and now - update[2] <= _UPDATE_LIFETIME
-
-        if not fresh(self._pending_handoff):
-            self._pending_handoff = None
-        if not fresh(self._pending_progress) or not self.tasks.allows_worker_progress(task.id):
-            self._pending_progress = None
-        if task.state != TaskState.RUNNING or task.phase == ProgressPhase.FINALIZE:
-            return
-        worker = self._pending_handoff[1] if self._pending_handoff else None
         if self._pending_progress is None:
-            if worker and self.transport.update(f"I'm sending your request to {worker}.", origin, speak=True):
-                self._reading_worker = False
-                self._pending_handoff = None
-                self._assistant_until = now + 0.65
+            return
+        task_id, text, received = self._pending_progress
+        if (task_id != task.id or now - received > _UPDATE_LIFETIME
+                or not self.tasks.allows_worker_progress(task.id)):
+            self._pending_progress = None
+            return
+        if task.state != TaskState.RUNNING or task.phase == ProgressPhase.FINALIZE:
             return
         if now - self._last_spoken_progress[0] < _PROGRESS_INTERVAL:
             return
-        text = self._pending_progress[1]
         self._pending_progress = None
         if has_figures(text):
             prefix = "Interim worker update, task still running. Speak these figures exactly:\n"
         else:
             prefix = "Progress while the task is still running: "
-            if worker:
-                prefix = f"{worker} is handling this request. " + prefix
-        self._pending_handoff = None
         event_id = self.transport.update(prefix + text, origin, speak=True)
         if event_id:
             self._reading_worker = has_figures(text)
