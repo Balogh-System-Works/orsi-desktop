@@ -1,0 +1,13 @@
+name: Discord weekly digest
+on: {schedule: [{cron: '0 18 * * 5', timezone: 'Europe/Amsterdam'}], workflow_dispatch: {}}
+permissions: {issues: read, pull-requests: read}
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize open work
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: >-
+          set -euo pipefail; gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" | jq -s '[.[][] | select(.pull_request == null)]' > issues.json; gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" | jq -s 'add // []' > pulls.json; jq -n --slurpfile issues issues.json --slurpfile pulls pulls.json --arg repo "$GITHUB_REPOSITORY" 'def listing($a): if ($a | length) == 0 then "None" else ([$a[:5][] | "#\(.number) — \(.title | gsub("[\r\n\t]"; " ") | .[:40]) \(.html_url)"] | join("\n")) end; {content: ("**Weekly open work — \($repo)**\nOpen issues: \($issues[0] | length) (latest 5)\n\(listing($issues[0]))\nAll issues: https://github.com/\($repo)/issues\nOpen PRs: \($pulls[0] | length) (latest 5)\n\(listing($pulls[0]))\nAll PRs: https://github.com/\($repo)/pulls"), allowed_mentions: {parse: []}}' > payload.json; if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then cat payload.json; else curl --fail-with-body --silent --show-error -H 'Content-Type: application/json' --data-binary @payload.json "$DISCORD_WEBHOOK_URL"; fi          
