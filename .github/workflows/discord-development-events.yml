@@ -1,0 +1,17 @@
+name: Discord development events
+on: {pull_request_target: {types: [opened, reopened, review_requested]}, issues: {types: [opened, closed]}, release: {types: [published]}, deployment_status: {}, workflow_run: {workflows: ['Public Windows bootstrap'], types: [completed]}}
+permissions: {}
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'workflow_run' || contains(fromJSON('["success","failure"]'), github.event.workflow_run.conclusion)
+    steps:
+      - name: Notify Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+            set -euo pipefail
+            test -n "$DISCORD_WEBHOOK_URL"
+            message=$(jq -r --arg ev "$EVENT_NAME" 'if $ev == "pull_request_target" then "PR " + .action + ": #" + (.pull_request.number|tostring) + " " + .pull_request.title + "\n" + .pull_request.html_url elif $ev == "issues" then "Issue " + .action + ": #" + (.issue.number|tostring) + " " + .issue.title + "\n" + .issue.html_url elif $ev == "release" then "Release: " + .release.tag_name + "\n" + .release.html_url elif $ev == "workflow_run" then "CI " + .workflow_run.conclusion + ": " + .workflow_run.name + " (" + .workflow_run.head_branch + ")\n" + .workflow_run.html_url elif $ev == "deployment_status" then "Deployment: " + .deployment_status.state + " (" + .deployment.environment + ")\n" + .repository.html_url + "/deployments" else empty end' "$GITHUB_EVENT_PATH")
+            jq -n --arg m "$message" '{content: $m, allowed_mentions: {parse: []}}' | curl --fail-with-body --silent --show-error -H 'Content-Type: application/json' --data-binary @- "$DISCORD_WEBHOOK_URL"
