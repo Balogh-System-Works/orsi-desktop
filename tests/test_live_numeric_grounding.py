@@ -1,4 +1,5 @@
 """Synthetic Live exchanges. Output transcripts are provider fixtures, not ASR of PCM."""
+import base64
 import json
 from threading import Event
 from time import monotonic
@@ -14,30 +15,121 @@ from app.inference.protocol import ModelResponse
 from app.settings.voice import VoiceSettings
 from app.state.storage import JsonStore
 from app.voice.live import DEFAULT_LIVE_MODEL
-from app.voice.orchestrator import Delegation, TaskState, TranscriptDelta
+from app.voice.orchestrator import Delegation, TaskState, TranscriptDelta, answer_parts
 
 
-@pytest.mark.parametrize("mode", ["manual", "chat-only", "oversize", "sensitive"])
+def test_plain_final_after_progress_reaches_live_audio_once(native_commentary_boundary, monkeypatch):
+    voice, _, sent = native_commentary_boundary
+    clock = [10.]
+    monkeypatch.setattr("app.ui.live_voice.monotonic", lambda: clock[0])
+    wire = voice.transport
+    wire.acknowledged.connect(voice._acknowledge)
+    wire.audio_received.connect(voice._output)
+    voice.speaker.start()
+    task, _ = propose(voice.tasks, 2300, "compare", "Compare the two notes.")
+    voice.begin_task()
+    voice.narrate(task.id, "Comparing the notes.")
+    voice._tick()
+    progress = sent[-1]
+    assert progress["type"] == "session.commentary.append"
+    assert progress["content"].endswith("Comparing the notes.")
+
+    def receive_audio(event):
+        wire._receive(json.dumps({"type": "session.commentary.appended", "client_event_id": event["event_id"]}))
+        pcm = base64.b64encode(b"\x00\x20" * 960).decode()
+        wire._receive(json.dumps({"type": "session.output_audio.delta", "delta": pcm}))
+
+    receive_audio(progress)
+    answer = "A két jegyzet megegyezik, kivéve az utolsó bekezdést."
+    voice.settle(task.id, AgentRunStatus.COMPLETED, answer)
+    voice._tick()
+    assert voice.speaker.played == 1 and not any(answer in event["content"] for event in sent)
+    clock[0] += 2
+    voice._tick()
+    final = sent[-1]
+    assert final["type"] == "session.commentary.append" and final["delegation_id"] == "compare"
+    assert final["content"].split("\n", 1)[1] == answer and "chat" not in final["content"].lower()
+    receive_audio(final)
+    assert voice.speaker.played == 2 and voice.speaking
+    clock[0] += 5
+    voice._tick()
+    assert sent[-1] is final and not voice._announcements
+
+
+@pytest.mark.parametrize("repeat", [18, 200])
+def test_long_outcome_keeps_verified_numbers_and_conclusion(native_commentary_boundary, repeat):
+    voice, _, sent = native_commentary_boundary
+    task, _ = propose(voice.tasks, 2400, "report")
+    voice.begin_task()
+    opening = "Az előző záróár 137,77 USD volt."
+    conclusion = "A napi sáv 134,57–139,84 USD. Élő ár nem érhető el."
+    answer = opening + " Ezt a forrás is megerősítette." * repeat + " " + conclusion
+    voice.settle(task.id, AgentRunStatus.COMPLETED, answer)
+    count = len(sent)
+    voice._announce(monotonic())
+    updates = sent[count:]
+    assert 1 < len(updates) <= 8
+    assert all(e["delegation_id"] == "report" and len(e["content"].encode()) < 500 for e in updates)
+    assert all(e["type"] == "session.thinking.append" for e in updates[:-1])
+    assert updates[-1]["type"] == "session.commentary.append"
+    assert updates[-1]["content"].startswith("Approved readback")
+    text = " ".join(e["content"].split("\n", 1)[1] for e in updates)
+    assert text.startswith(opening) and text.endswith(conclusion)
+    assert text == answer if repeat == 18 else "[…]" in text
+    assert "chat" not in text
+
+
+def test_answer_without_spaces_splits_between_sentences():
+    answer = "確認しました。" * 36 + "合計は1,847件です。"
+    parts = answer_parts(answer)
+    assert len(parts) > 1 and "".join(parts) == answer
+    assert all(len(part.encode()) <= 380 for part in parts)
+
+
+def test_oversized_identifier_does_not_hide_the_outcome():
+    answer = "Reference " + "7" * 520 + " was archived. 21 records remain."
+    assert " ".join(answer_parts(answer)) == "Reference […] was archived. 21 records remain."
+
+
+@pytest.mark.parametrize("mode", ["late", "reconnect", "credential", "manual", "structured"])
+def test_long_private_answer_sends_no_context_fragments(native_commentary_boundary, mode):
+    voice, speech, sent = native_commentary_boundary
+    task, _ = propose(voice.tasks, 2400, "report")
+    voice.begin_task()
+    answer = "Private findings. " * 230
+    if mode == "credential":
+        answer += "fictional-live-secret"
+    if mode == "structured":
+        answer = r'{"path":"C:\\private.txt","value":12.345678901234567890}'
+    voice.settle(task.id, AgentRunStatus.COMPLETED, answer)
+    if mode == "late":
+        speech("Keep the results in chat only.", 2800, 3600)
+    if mode == "reconnect":
+        voice.tasks.begin_connection()
+    if mode == "manual":
+        voice._auto_read_answers = False
+    voice._announce(monotonic())
+    assert all("Private" not in e["content"] and "12.345" not in e["content"]
+               and "Approved readback" not in e["content"] and "Silent answer context" not in e["content"]
+               for e in sent)
+
+
+@pytest.mark.parametrize("mode", ["manual", "chat-only", "sensitive"])
 def test_search_output_survives_without_spoken_excerpt(native_commentary_boundary, mode):
     voice, speech, sent = native_commentary_boundary
-    voice._auto_read_numbers = mode != "manual"
+    voice._auto_read_answers = mode != "manual"
     request = "Search the web for the fixture."
     if mode == "chat-only":
         request += " Keep results in chat only."
     task, _ = propose(voice.tasks, 2400, "search", request)
     voice.begin_task()
     answer = "Private fixture count: 738 units. [Report](https://example.org/report)"
-    if mode == "oversize":
-        answer += " More supporting detail." * 25
     if mode == "sensitive":
         answer += " fictional-live-secret"
     voice.speaker.speech_pending = True
     voice.settle(task.id, AgentRunStatus.COMPLETED, answer)
     voice._tick()
-    done = voice.tasks.recent()[-1]
-    if mode == "oversize":
-        assert not done.result and not voice.can_readback(task.id)
-    confirmation = "Task 1 · Completed. The worker returned a final response in chat."
+    confirmation = "Task 1 · Completed. The worker returned a final response."
     assert sent[-1]["type"] == "session.thinking.append" and sent[-1]["delegation_id"] == "search"
     assert confirmation in sent[-1]["content"]
     before = len(sent)
@@ -62,7 +154,6 @@ def test_search_output_survives_without_spoken_excerpt(native_commentary_boundar
 @pytest.mark.parametrize("start_next", [False, True])
 def test_search_finishes_while_status_question_waits_for_playback(native_commentary_boundary, start_next):
     voice, speech, sent = native_commentary_boundary
-    voice._auto_read_numbers = True
     task, _ = propose(voice.tasks, 2400, "search", "Search for the fixture count.")
     voice.begin_task()
     voice.speaker.speech_pending = True
@@ -111,15 +202,14 @@ def test_queued_quote_supersedes_failed_attempt_and_keeps_cited_figures(native_c
     voice, _, sent = native_commentary_boundary
     clock = [10.]
     monkeypatch.setattr("app.ui.live_voice.monotonic", lambda: clock[0])
-    voice._auto_read_numbers = True
     files, _ = propose(voice.tasks, 2200, "files", "Create sample files.")
     voice.begin_task()
     quote, _ = propose(voice.tasks, 5200, "quote", "Check the share price.")
     voice.settle(files.id, AgentRunStatus.COMPLETED, "Kész: sample_01.txt–sample_12.txt.")
     voice._tick()
     status = sent[-1]
-    assert status["delegation_id"] == "files" and "Status only" in status["content"]
-    assert "sample_" not in status["content"] and voice.can_readback(files.id)
+    assert status["delegation_id"] == "files" and "Approved readback" in status["content"]
+    assert "Kész:" in status["content"] and voice.can_readback(files.id)
     voice._acknowledge(status["event_id"])
     voice.speaker.speech_pending = True
     assert voice.begin_task().id == quote.id
@@ -165,7 +255,6 @@ def test_queued_quote_supersedes_failed_attempt_and_keeps_cited_figures(native_c
 
 def test_manual_readback_consumes_pending_completion_once(native_commentary_boundary):
     voice, _, sent = native_commentary_boundary
-    voice._auto_read_numbers = True
     task, _ = propose(voice.tasks, 2400, "totals")
     voice.begin_task()
     voice.settle(task.id, AgentRunStatus.COMPLETED, "Total 12 units.")
@@ -177,32 +266,33 @@ def test_manual_readback_consumes_pending_completion_once(native_commentary_boun
 
 def test_link_removal_never_bypasses_whole_answer_screening(native_commentary_boundary):
     voice, _, sent = native_commentary_boundary
-    voice._auto_read_numbers = True
     task, _ = propose(voice.tasks, 2400, "sensitive")
     voice.begin_task()
     answer = "Total 137.77 USD. [Source](https://example.org/fictional-live-secret)"
     voice.settle(task.id, AgentRunStatus.COMPLETED, answer)
     voice._announce(monotonic())
-    assert sent[-1]["content"].endswith("See chat for details.")
+    assert "Status only" in sent[-1]["content"]
     assert all("137.77" not in e["content"] and "fictional-live-secret" not in e["content"] for e in sent)
 
 
-def test_automatic_readback_is_an_explicit_saved_preference(tmp_path):
+@pytest.mark.parametrize("legacy", [None, True, False])
+def test_automatic_readback_default_and_saved_manual_opt_out(tmp_path, legacy):
     store = JsonStore(tmp_path / "voice.json")
+    if legacy is not None:
+        store.save({"version": 2, "model": DEFAULT_LIVE_MODEL, "live_numeric_readback": legacy})
     prefs = VoiceSettings(store)
-    assert not prefs.current.live_numeric_readback
-    prefs.select(model=DEFAULT_LIVE_MODEL, live_numeric_readback=True)
+    assert prefs.current.live_answer_readback is (legacy is not False)
+    prefs.select(model=DEFAULT_LIVE_MODEL, live_answer_readback=False)
     reopened = VoiceSettings(store)
-    assert reopened.current.live_numeric_readback
-    reopened.select(live_numeric_readback=False)
-    assert not VoiceSettings(store).current.live_numeric_readback
+    assert not reopened.current.live_answer_readback
+    reopened.select(live_answer_readback=True)
+    assert VoiceSettings(store).current.live_answer_readback
     assert "live_numeric_readback" not in store.load()
 
 
 @pytest.mark.parametrize("restriction", ["chat-only", "late", "interrupt", "reconnect", "credential"])
 def test_automatic_answer_respects_privacy_at_dispatch(native_commentary_boundary, restriction):
     voice, speech, sent = native_commentary_boundary
-    voice._auto_read_numbers = True
     request = "Read the totals." + (" Keep results in chat only." if restriction == "chat-only" else "")
     task, _ = propose(voice.tasks, 2400, "total", request)
     voice.begin_task()
@@ -217,7 +307,7 @@ def test_automatic_answer_respects_privacy_at_dispatch(native_commentary_boundar
     if restriction == "reconnect":
         voice.tasks.begin_connection()
     voice._announce(monotonic())
-    assert sent[-1]["content"].endswith("See chat for details.")
+    assert "Status only" in sent[-1]["content"]
     assert all("17.38" not in event["content"] for event in sent)
 
 
@@ -257,6 +347,7 @@ def test_client_delegation_defers_ack_and_preserves_final_figures(native_comment
 
 def test_numeric_progress_speaks_with_manual_answer_mode(native_commentary_boundary):
     voice, _, sent = native_commentary_boundary
+    voice._auto_read_answers = False
     task, _ = propose(voice.tasks, 2400, "rates")
     voice.begin_task()
     note = "So far, North is −4.72% and South is approximately 13.7%."
@@ -273,7 +364,6 @@ def test_numeric_progress_speaks_with_manual_answer_mode(native_commentary_bound
 
 def test_queued_numeric_answers_speak_in_order_once(native_commentary_boundary):
     voice, speech, sent = native_commentary_boundary
-    voice._auto_read_numbers = True
     wire = voice.transport
     wire.acknowledged.connect(voice._acknowledge)
     answers = ("Estimate: €2,419.83 for 120–145 units.", "North 17.38%, South 17.83%.")
@@ -296,6 +386,7 @@ def test_queued_numeric_answers_speak_in_order_once(native_commentary_boundary):
 
 def test_approved_figures_keep_their_rows_and_task_across_readbacks(native_commentary_boundary):
     voice, speech, sent = native_commentary_boundary
+    voice._auto_read_answers = False
     wire = voice.transport
     captions = []
     wire.acknowledged.connect(voice._acknowledge)
@@ -393,13 +484,14 @@ def test_follow_up_retains_user_and_earlier_dialogue_but_not_spoken_findings(nat
 ])
 def test_unavailable_or_lossy_figures_stay_in_chat(native_commentary_boundary, answer):
     voice, _, sent = native_commentary_boundary
+    voice._auto_read_answers = False
     task, _ = propose(voice.tasks, 2400, "missing")
     voice.begin_task()
     voice.settle(task.id, AgentRunStatus.COMPLETED, answer)
     voice._announce(monotonic())
     assert not voice.can_readback(task.id)
     assert voice.readback_preview(task.id) is None
-    assert sent[-1]["content"].endswith("See chat for details.")
+    assert "Status only" in sent[-1]["content"]
 
 
 def test_only_complete_opening_paragraph_is_available(native_commentary_boundary):
@@ -432,10 +524,12 @@ def test_delayed_calculation_and_follow_up_use_chat_evidence(live_window):
     voice = window._live_voice
     window._toggle_settings()
     window.settings_panel.show_section("Voice")
-    picker = window.voice_settings_page.numeric_readback
-    assert picker.isVisible() and picker.currentData() is False
+    picker = window.voice_settings_page.answer_readback
+    assert picker.isVisible() and picker.currentData() is True
+    picker.setCurrentIndex(picker.findData(False))
+    assert not window.service.voice_settings.current.live_answer_readback
     picker.setCurrentIndex(picker.findData(True))
-    assert window.service.voice_settings.current.live_numeric_readback
+    assert window.service.voice_settings.current.live_answer_readback
     window._toggle_settings()
     window._open_voice()
     wire = voice.transport

@@ -320,7 +320,7 @@ def test_worker_result_requires_live_readback_authorization(live_window):
     delegate(wire, "Put the insurance claim findings in chat.")
     wait_for(lambda: live.tasks.recent() and window.thread is None)
     live._user_until = live._assistant_until = 0
-    wait_for(lambda: any("See chat for details." in update[1] for update in wire.updates))
+    wait_for(lambda: any("Status only" in update[1] for update in wire.updates))
     assert all(A not in update[1] for update in wire.updates)
     task = live.tasks.recent()[-1]
     preview = live.readback_preview(task.id)
@@ -353,7 +353,8 @@ def test_explicit_live_readback_action_sends_without_a_dialog_when_approval_is_o
     action, = task_menu.actions()
     assert action.text() == "Send excerpt to OpenAI Live"
     action.trigger()
-    assert [message for _, message, _, speak in wire.updates if speak and A in message] == [result]
+    sent, = [message for _, message, _, speak in wire.updates if speak and A in message]
+    assert sent.startswith("Approved readback") and sent.split("\n", 1)[1] == result
 
 
 def test_restricted_launch_disables_research_online_import_and_sdk(monkeypatch, tmp_path):

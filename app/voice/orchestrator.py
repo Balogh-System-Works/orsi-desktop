@@ -25,8 +25,8 @@ class TaskState(StrEnum):
 class ChatOutput(StrEnum):
     """Public outcome metadata, independent of any excerpt authorized for Live."""
     NONE = ""
-    RESPONSE = "The worker returned a final response in chat."
-    IMAGE = "Image generated. The image is in chat."
+    RESPONSE = "The worker returned a final response."
+    IMAGE = "Image generated."
 
 
 class QueueStatus(str):
@@ -159,18 +159,52 @@ def has_figures(text):
 # A source link's destination can consume the whole speech budget or introduce
 # unrelated digits. Keep the visible label, including any figures it contains.
 _WEB_LINK = re.compile(r"(?<!!)\[([^\[\]\r\n]{1,380})\]\(https?://[^\s()]+(?:\([^\s()]*\)[^\s()]*)*\)", re.I)
-_NUMBERED_FILE = re.compile(r"(?<![\w.-])[\w-]+[_-]\d+\.[a-zA-Z]{1,8}\b")
 
 
-def has_spoken_figures(text):
-    """Filename sequence numbers alone do not request automatic numerical readback."""
-    return has_figures(_NUMBERED_FILE.sub("", text))
-
-
-def spoken_summary(text):
+def _spoken_text(text):
     summary = redact(str(text)).strip()
     if not summary.startswith(("{", "[", "~~~", "```")) or _WEB_LINK.match(summary):
         summary = _WEB_LINK.sub(r"\1", summary)
+    return summary
+
+
+_ANSWER_BREAK = re.compile(r"\s+|(?<=[。！？])")
+
+
+def answer_parts(text):
+    """Bound each append without dropping a result because it contains figures."""
+    remaining = _spoken_text(text).encode()
+    parts = []
+    # Leave room for the task label under the 500-token per-append limit.
+    # Split between words or sentences, never through a value or UTF-8 character.
+    while len(remaining) > 380:
+        if len(parts) == 7:
+            # Keep both the lead and the conclusion for unusually long replies.
+            tail = remaining[-350:].decode(errors="ignore")
+            boundary = _ANSWER_BREAK.search(tail)
+            if boundary and boundary.end() < len(tail):
+                parts.append("[…] " + tail[boundary.end():])
+            return tuple(parts)
+        head = remaining[:380].decode(errors="ignore")
+        boundaries = list(_ANSWER_BREAK.finditer(head))
+        if not boundaries and not remaining[380:381].isspace():
+            # Omit an oversized token intact, retaining any surrounding result.
+            rest = remaining.split(None, 1)
+            if len(rest) < 2:
+                return tuple(parts)
+            remaining = "[…] ".encode() + rest[1]
+            continue
+        if boundaries:
+            head = head[:boundaries[-1].end()]
+        parts.append(head.rstrip())
+        remaining = remaining[len(head.encode()):].lstrip()
+    if remaining:
+        parts.append(remaining.decode())
+    return tuple(parts)
+
+
+def spoken_summary(text):
+    summary = _spoken_text(text)
     # Leave room for the status and keep comfortably within Live's append limit.
     if len(summary.encode()) <= 380:
         return summary
@@ -182,7 +216,7 @@ def spoken_summary(text):
             return ""
         return lead
     clipped = summary.encode()[:380].decode(errors="ignore")
-    return clipped.rsplit(" ", 1)[0] + " … See chat for details."
+    return clipped.rsplit(" ", 1)[0] + " …"
 
 
 def _join_request_fragments(segments, *, spaced=False, privacy=False):

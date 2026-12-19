@@ -50,15 +50,15 @@ class VoiceSettingsPage(QWidget):
                 label += " (default)"
             self.live_voice.addItem(label, voice)
         self._live_voice_row = settings_row(controls, "Live voice", "Applies when you start a new Live session.", self.live_voice)
-        self.numeric_readback = ScrollSafeComboBox()
-        self.numeric_readback.setAccessibleName("Numerical answers")
-        self.numeric_readback.addItem("Manual readback", False)
-        self.numeric_readback.addItem("Read aloud automatically", True)
-        self._numeric_row = settings_row(
-            controls, "Numerical answers",
-            "Automatic readback sends a screened answer excerpt containing numbers to OpenAI Live "
-            "without asking each time. This can include private details. Chat-only requests stay in chat.",
-            self.numeric_readback)
+        self.answer_readback = ScrollSafeComboBox()
+        self.answer_readback.setAccessibleName("Worker answers")
+        self.answer_readback.addItem("Read aloud automatically", True)
+        self.answer_readback.addItem("Manual readback", False)
+        self._answer_row = settings_row(
+            controls, "Worker answers",
+            "Live reads the final result aloud after progress updates. Automatic readback sends screened "
+            "answers to OpenAI Live and may include private details. Chat-only requests stay in chat.",
+            self.answer_readback)
         self.shortcut = QKeySequenceEdit()
         self.shortcut.setMaximumSequenceLength(1)
         self.shortcut.setFinishingKeyCombinations([])
@@ -74,22 +74,22 @@ class VoiceSettingsPage(QWidget):
         self.feedback.setWordWrap(True)
         body.addWidget(self.feedback)
         self._refresh()
-        for control in (self.model, self.live_voice, self.numeric_readback, self.input_device):
+        for control in (self.model, self.live_voice, self.answer_readback, self.input_device):
             control.currentIndexChanged.connect(self._save)
         self.shortcut.editingFinished.connect(self._save)
         self.setEnabled(self._supported and not getattr(self._settings, "load_error", False))
 
     def _refresh(self):
         prefs = self._preferences
-        controls = (self.model, self.live_voice, self.numeric_readback, self.shortcut, self.input_device)
+        controls = (self.model, self.live_voice, self.answer_readback, self.shortcut, self.input_device)
         for control in controls:
             control.blockSignals(True)
         model_index = self.model.findData(prefs.model)
         self.model.setCurrentIndex(max(0, model_index))
         self.live_voice.setCurrentIndex(self.live_voice.findData(prefs.live_voice))
         self._live_voice_row.setVisible(not restricted_local() and prefs.model in LIVE_MODELS)
-        self.numeric_readback.setCurrentIndex(self.numeric_readback.findData(prefs.live_numeric_readback))
-        self._numeric_row.setVisible(not restricted_local() and prefs.model in LIVE_MODELS)
+        self.answer_readback.setCurrentIndex(self.answer_readback.findData(prefs.live_answer_readback))
+        self._answer_row.setVisible(not restricted_local() and prefs.model in LIVE_MODELS)
         self.shortcut.setKeySequence(QKeySequence(prefs.push_to_talk_shortcut))
         self.input_device.clear()
         self.input_device.addItem("System default microphone", None)
@@ -129,7 +129,7 @@ class VoiceSettingsPage(QWidget):
             self.feedback.setText(str(exc))
             return
         changes = dict(model=self.model.currentData(), live_voice=self.live_voice.currentData(),
-                       live_numeric_readback=self.numeric_readback.currentData(),
+                       live_answer_readback=self.answer_readback.currentData(),
                        input_device=self.input_device.currentData(),
                        push_to_talk_shortcut=portable)
         if all(getattr(self._preferences, key) == value for key, value in changes.items()):

@@ -3,7 +3,7 @@ from base64 import b64decode
 from contextlib import nullcontext
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from app.ui.ptt_shortcut import ptt_shortcut
 from app.voice.models import DEFAULT_LIVE_VOICE, ENGLISH_PACK, GPT_TRANSCRIBE, LIVE_MODELS, LIVE_VOICES, PACKS
@@ -14,7 +14,8 @@ class VoicePreferences(BaseModel):
     version: Literal[2] = 2
     model: str = ENGLISH_PACK
     live_voice: str = DEFAULT_LIVE_VOICE
-    live_numeric_readback: bool = False
+    live_answer_readback: bool = Field(
+        default=True, validation_alias=AliasChoices("live_answer_readback", "live_numeric_readback"))
     push_to_talk_shortcut: str = Field(default="Space", max_length=80)
     input_device: str | None = Field(default=None, max_length=512, repr=False)
 
@@ -121,8 +122,8 @@ class VoiceSettings:
             proposed = VoicePreferences.model_validate({**self._current.model_dump(), **changes})
             if self._store is not None:
                 exclude = {"live_voice"} if proposed.live_voice == DEFAULT_LIVE_VOICE else set()
-                if not proposed.live_numeric_readback:
-                    exclude.add("live_numeric_readback")
+                if proposed.live_answer_readback:
+                    exclude.add("live_answer_readback")
                 self._store.save(proposed.model_dump(mode="json", exclude=exclude))
             self._current = proposed
 

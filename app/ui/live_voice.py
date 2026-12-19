@@ -1,6 +1,6 @@
 """Bridge Live media and connection events to the existing conversation worker."""
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import json
 import logging
 from time import monotonic
@@ -15,7 +15,7 @@ from app.voice.audio import Microphone, microphone_level
 from app.voice.live import LiveConnection, PCM_RATE
 from app.voice.live_audio import LiveSpeaker, PcmConverter
 from app.voice.orchestrator import (
-    QueueStatus, TaskState, VoiceOrchestrator, has_figures, has_spoken_figures, spoken_summary,
+    QueueStatus, TaskState, VoiceOrchestrator, answer_parts, has_figures, spoken_summary,
 )
 
 
@@ -39,7 +39,7 @@ class _Announcement:
     delegation_id: str | None
     content: str
     task_id: str | None = None
-    automatic: bool = False
+    answer: tuple[str, ...] = field(default=(), repr=False)
     file_action: FileAction | None = None
 
 
@@ -73,7 +73,7 @@ class LiveVoiceController(QObject):
         self._refresh_on_speech = False
         self._readback = None
         self._reading_worker = False
-        self._auto_read_numbers = False
+        self._auto_read_answers = True
         self._converter = None
         self.muted = False
         self._user_until = self._assistant_until = 0.0
@@ -103,7 +103,7 @@ class LiveVoiceController(QObject):
         self._backend = backend
         self.tasks.begin_connection()
         self.tasks.worker_label = self._selected_worker_label()
-        self._auto_read_numbers = prefs.live_numeric_readback
+        self._auto_read_answers = prefs.live_answer_readback
         self._device = prefs.input_device
         self._set_status("Connecting to OpenAI Live…")
         self.transport = wire = LiveConnection(self, voice=prefs.live_voice, personality=personality,
@@ -163,7 +163,8 @@ class LiveVoiceController(QObject):
     def stop(self, *, immediate=False):
         self._readback = None
         self._reading_worker = False
-        self._auto_read_numbers = False
+        self._auto_read_answers = False
+        self._announcements = deque(replace(item, answer=(), file_action=None) for item in self._announcements)
         self._refresh_on_speech = False
         self.timer.stop()
         self.microphone.stop()
@@ -400,27 +401,30 @@ class LiveVoiceController(QObject):
                                  image_ready=image_ready)
         if task is not None:
             self._approval_blocked = False
-            # Screen the full answer before authorizing an excerpt. A fixed
-            # action confirmation contains no worker prose or file details.
             allowed = (not image_ready and self.connected and task.state == TaskState.COMPLETED
                        and task.connection == self.tasks.connection and self.tasks.allows_automatic_speech(task))
-            automatic = (allowed and self._auto_read_numbers and has_spoken_figures(task.result)
-                         and bool(self.transport.protect_commentary(result, omit_blocked=True)))
             action = file_action if allowed and isinstance(file_action, FileAction) else None
-            self._settled(task, automatic=automatic, file_action=action)
+            answer = ()
+            can_report = file_action is None or (action is not None and not action.failed)
+            if allowed and self._auto_read_answers and result and can_report:
+                # Screen the entire original before clipping or removing source links.
+                screened = self.transport.protect_commentary(result, omit_blocked=True)
+                if screened == result or not (has_figures(result) and result.lstrip().startswith(("{", "["))):
+                    answer = answer_parts(screened)
+            self._settled(task, answer=answer, file_action=action)
 
-    def _settled(self, task, *, automatic=False, file_action=None):
+    def _settled(self, task, *, answer=(), file_action=None):
         self._queue_notices.pop(task.id, None)
         if self._pending_progress is not None and self._pending_progress[0] == task.id:
             self._pending_progress = None
-        note = f"{task.live_status} Status only. Do not infer the result from progress. See chat for details."
+        note = f"{task.live_status} Status only. Do not infer the result from progress."
         # Invalidate interim findings even while playback delays final speech.
         # Only the later dispatch may release a screened, authorized excerpt.
         self._send_state(task, "Final state. Discard interim findings.")
         # A follow-up can interrupt playback or precede the spoken announcement.
         self._refresh_on_speech = True
         self._queue_announcement(task.connection, task.delegation_id, note, task_id=task.id,
-                                 automatic=automatic, file_action=file_action)
+                                 answer=answer, file_action=file_action)
 
     def _readback_task(self, task_id):
         task = self.tasks.tasks.get(task_id)
@@ -454,7 +458,7 @@ class LiveVoiceController(QObject):
         transport, task, excerpt = preview
         if self.transport is not transport or self._readback_task(task.id) is not task:
             return False
-        if self._send_readback(task, excerpt) is None:
+        if self._send_readback(task, (excerpt,)) is None:
             return False
         # A manual readback can precede the next quiet moment.
         for index, queued in enumerate(self._announcements):
@@ -464,26 +468,31 @@ class LiveVoiceController(QObject):
                 break
         return True
 
-    def _send_readback(self, task, excerpt):
+    def _send_readback(self, task, parts):
         origin = task.delegation_id if task.connection == self.tasks.connection else None
-        if has_figures(excerpt):
-            # Keep all figures with their original labels in one append. The
-            # task label also identifies an explicitly selected older readback.
-            excerpt = f"Approved readback for {task.label}:\n{excerpt}"
-            if self.transport.protect_commentary(excerpt, omit_blocked=True) != excerpt:
+        # Send one speakable final result. Earlier parts supply context for
+        # that single answer, never a sequence of competing announcements.
+        messages = []
+        for index, part in enumerate(parts, 1):
+            position = f" (part {index}/{len(parts)})" if len(parts) > 1 else ""
+            kind = "Approved readback" if index == len(parts) else "Silent answer context"
+            messages.append(f"{kind} for {task.label}{position}:\n{part}")
+        if any(self.transport.protect_commentary(text, omit_blocked=True) != text for text in messages):
+            return None
+        for text in messages[:-1]:
+            if self.transport.update(text, origin) is None:
                 return None
-        # Send once. This authorization is never queued for reconnect or retry.
-        event_id = self.transport.update(excerpt, origin, speak=True)
+        event_id = self.transport.update(messages[-1], origin, speak=True)
         if event_id is not None:
             self._reading_worker = True
         return event_id
 
-    def _queue_announcement(self, connection, delegation_id, content, *, task_id=None, automatic=False,
+    def _queue_announcement(self, connection, delegation_id, content, *, task_id=None, answer=(),
                             file_action=None):
         if len(self._announcements) >= 12:
             # Preserve the in-flight head while retaining the latest outcomes.
             del self._announcements[1]
-        self._announcements.append(_Announcement(connection, delegation_id, content, task_id, automatic, file_action))
+        self._announcements.append(_Announcement(connection, delegation_id, content, task_id, answer, file_action))
 
     def _send_state(self, task, note):
         if task is not None:
@@ -524,19 +533,18 @@ class LiveVoiceController(QObject):
         same_connection = queued.connection == self.tasks.connection
         event_id = None
         confirmation = None
-        if queued.automatic or queued.file_action:
+        if queued.answer or queued.file_action:
             # Consume once. A reconnect or missing acknowledgement can only replay status.
-            self._announcements[0] = replace(queued, automatic=False, file_action=None)
+            self._announcements[0] = replace(queued, answer=(), file_action=None)
             task = self.tasks.tasks.get(queued.task_id)
             if (same_connection and task is not None and task.state == TaskState.COMPLETED
                     and self.tasks.allows_automatic_speech(task)):
-                if queued.automatic and self._auto_read_numbers and task.result:
-                    excerpt = self._excerpt(task)
-                    if excerpt:
-                        event_id = self._send_readback(task, excerpt)
+                if queued.answer and self._auto_read_answers:
+                    event_id = self._send_readback(task, queued.answer)
                 if event_id is None and queued.file_action:
                     action = queued.file_action
-                    confirmation = json.dumps({"task": task.number, "verified_action": action.capability,
+                    key = "failed_action" if action.failed else "verified_action"
+                    confirmation = json.dumps({"task": task.number, key: action.capability,
                                                **dict(action.fields)})
         if event_id is None:
             origin = queued.delegation_id if same_connection else None

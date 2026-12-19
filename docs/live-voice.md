@@ -1,6 +1,6 @@
 # Live voice
 
-Live is an opt-in OpenAI audio connection. Choose a model and voice in Voice settings, then connect with a supported account. Microphone audio is sent while connected. Delegated work uses the selected chat model. Live can explain screened worker progress aloud and can receive an exact excerpt for spoken readback through the task menu. Review the general tool approval preference and disconnect when you finish. See [privacy and deletion](privacy.md) and [push-to-talk setup](offline-voice.md).
+Live is an opt-in OpenAI audio connection. Choose a model and voice in Voice settings, then connect with a supported account. Microphone audio is sent while connected. Delegated work uses the selected chat model. By default, Live receives screened progress and final answers for spoken readback. Review the worker answer and tool approval preferences before connecting. Disconnect when you finish. See [privacy and deletion](privacy.md) and [push-to-talk setup](offline-voice.md).
 
 ## Choosing a Live model
 
@@ -14,7 +14,7 @@ Both versions [cost $0.05 per active audio minute](https://developers.openai.com
 
 ## Checking a session
 
-Use headphones and a disposable workspace. Put `1200 647` in a file named `counts.txt`. Ask Live to sum the two counts, interrupt a spoken update and confirm the worker continues. Approve any file access in the app. Request a spoken readback from the task menu and compare the result with **1,847** in chat. Check mute and unmute, disconnect, reconnect and verify the task does not run twice. Switch workspaces and verify that the previous task is unavailable for readback.
+Use headphones and a disposable workspace. Put `1200 647` in a file named `counts.txt`. Ask Live to sum the two counts, interrupt a spoken update and confirm the worker continues. Approve any file access in the app. Listen for **1,847** after progress ends. With manual readback enabled, request the excerpt from the task menu. Check mute and unmute, disconnect, reconnect and verify the task does not run twice. Switch workspaces and verify that the previous task is unavailable for readback.
 
 For a timing comparison, use the same voice, device, network and short question with each model. Time from the end of your question to the first audible reply. Session startup and the first audio packet can include silence and do not measure conversational latency.
 
@@ -24,14 +24,12 @@ Live tracks each task separately. While the worker runs, Live can speak the late
 
 Live uses the selected chat model for delegated work. It receives model changes silently and names the model only when asked.
 
-For a single verified file change, Live can describe the outcome in your language even in manual readback mode. The app supplies verified operation details without filenames, paths or file contents. Chat-only instructions suppress this confirmation. Multiple changes or uncertain outcomes still use the general task status.
+Under **Settings → Voice → Worker answers**, **Read aloud automatically** is the default. When the worker finishes, Live receives the task status immediately. At the next quiet moment the app sends the screened answer to OpenAI Live so it can say what happened, including results and limitations. This can include private details. Reconnecting refreshes task status without replaying the answer.
 
-When a worker returns an answer in chat, Live receives confirmation immediately, even during playback. On your next turn or after a reconnect, the app refreshes recent task states without repeating the answers. A completed search can have a response in chat even when the response is too long or private to read aloud. Check that response for what the search actually found.
+Say “keep the results in chat only” to limit automatic updates to task status for a request. To turn off automatic answer readback for your profile, choose **Manual readback** before connecting. You can still request a screened excerpt through the task menu. The tool approval setting controls whether you review it first.
 
-To hear numerical answers without opening the task menu, select a GPT-Live model and choose **Settings → Voice → Numerical answers → Read aloud automatically**. This choice is saved for your profile. When the worker finishes, the app sends a screened excerpt containing numbers to OpenAI Live at the next quiet moment. This can include private details. Say “keep the results in chat only” to suppress automatic speech for a request.
+For a single verified file change, Live can describe the outcome in your language even in manual readback mode. The app supplies operation details without filenames, paths or file contents for this confirmation. Chat-only instructions suppress it.
 
-The default **Manual readback** keeps answers in chat until you select an excerpt in the task menu. In automatic mode, sequence numbers in filenames such as `sample_01.txt` alone do not trigger a readback.
-
-Both modes keep the visible text of Markdown web links and leave their destinations in chat. The app applies the 380-byte excerpt limit after removing those destinations. For a longer numerical answer, only a complete opening paragraph containing figures can be offered. If the excerpt cannot fit or privacy screening would change it, check the answer in chat.
+Both modes keep the visible labels of ordinary Markdown web links and omit their destinations. Manual excerpts are limited to 380 UTF-8 bytes. Automatic readback can send up to eight parts of that size for a single spoken summary. Very long answers can omit middle sections or unusually long identifiers. If screening blocks an answer, Live receives only status or a verified operation update.
 
 Live may phrase an answer differently from the worker. Follow-up tasks use the worker's original answer in chat as evidence. Captions and spoken readbacks can contain errors.

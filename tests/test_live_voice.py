@@ -268,11 +268,12 @@ def test_wire_sends_selected_voice_in_session_start(qt, monkeypatch, model, pers
         assert "Always delegate explicit requests to create or edit an image." in sent[0]["session"]["instructions"]
         assert "Always delegate explicit requests to search the web" in sent[0]["session"]["instructions"]
         assert "explain the meaningful progress, findings, decisions,\nor blockers in your own words" in instructions
-        assert "Share the substance of the update before any reference to chat." in instructions
+        assert "Share the substance of the update." in instructions
         assert "For chat-only requests, use only the app's task status in automatic spoken updates." in instructions
         assert "Keep secrets, task IDs, and raw technical logs out of speech." in instructions
         assert "Read final worker answers aloud only through the app's approved readback." in instructions
-        assert "When the app confirms a final response in chat, the worker returned output." in instructions
+        assert "speak the actual outcome once" in instructions
+        assert "say the response is in chat" not in instructions
         assert "For verified_action data" in instructions
         assert "Only name a model when the user explicitly asks" in instructions
         assert "briefly tell the user which model" not in instructions
@@ -787,7 +788,8 @@ def test_live_delegates_to_selected_chat_only_model_across_switches(qt, live_med
             voice._assistant_until = 0
             wait_for(lambda: sum(update[3] for update in wire.updates) == index)
             message = next(update for update in reversed(wire.updates) if update[3])
-            assert message[2] == f"voice-{index}" and message[1].endswith("See chat for details.")
+            assert message[2] == f"voice-{index}" and message[1].endswith(voice.tasks.recent()[-1].result)
+            assert "Approved readback" in message[1]
             assert all(model_label(model) not in text for _, text, _, speak in wire.updates if speak)
             wire.acknowledged.emit(message[0])
 
@@ -963,7 +965,8 @@ def test_live_remains_responsive_during_delegated_work_and_reconnects(live_windo
         voice._user_until = 0
         wait_for(lambda: any(item[3] for item in second_wire.updates))
         delivery = next(item for item in second_wire.updates if item[3])
-        assert delivery[1].endswith("See chat for details.") and delivery[2] is None
+        assert "Status only" in delivery[1] and delivery[2] is None
+        assert "The disposable file says before." not in delivery[1]
         assert "The disposable file says before." in voice.tasks.recent()[-1].result
         second_wire.acknowledged.emit(delivery[0])
         assert not voice._announcements
@@ -1425,13 +1428,12 @@ def test_spoken_web_search_returns_grounded_results(qt, live_media, monkeypatch,
         if voice_mode == "live":
             task = voice.tasks.recent()[-1]
             assert task.state == TaskState.COMPLETED
-            wait_for(lambda: any("See chat for details." in text and speak
+            wait_for(lambda: any("I found the public fixture" in text and speak
                                  for _, text, _, speak in voice.transport.updates))
-            for audible in (False, True):
-                assert any("The worker returned a final response in chat." in text and speak == audible
-                           and origin == "voice-1" for _, text, origin, speak in voice.transport.updates)
-            assert all(url not in text and "I found the public fixture" not in text
-                       for _, text, _, _ in voice.transport.updates)
+            assert any("The worker returned a final response." in text and not speak
+                       and origin == "voice-1" for _, text, origin, speak in voice.transport.updates)
+            assert all(url not in text and "See chat" not in text for _, text, _, _ in voice.transport.updates)
+            assert sum("I found the public fixture" in text for _, text, _, _ in voice.transport.updates) == 1
             preview = voice.readback_preview(task.id)
             assert preview is not None and "I found the public fixture" in preview[1].result
             assert voice.send_approved_readback(preview)
@@ -1486,11 +1488,11 @@ def test_live_recycle_bin_status_uses_verified_operation(qt, live_media, monkeyp
         voice.speaker.speech_pending = False
         wait_for(lambda: any(speak for _, _, _, speak in wire.updates))
         spoken, = [text for _, text, _, speak in wire.updates if speak]
-        assert ("verified_action" in spoken) == approve
         if approve:
-            assert json.loads(spoken) == {"task": 1, "verified_action": "filesystem.trash",
-                                          "trashed": True, "type": "file", "placement": "recycle_bin"}
-        assert all(target.name not in text and answer not in text for _, text, _, _ in wire.updates)
+            assert spoken.endswith(answer) and "Approved readback" in spoken
+        else:
+            assert answer not in spoken and "verified_action" not in spoken
+        assert all(target.name not in text for _, text, _, _ in wire.updates)
     finally:
         window.close()
         wait_for(lambda: window._close_complete)
@@ -1556,7 +1558,7 @@ def test_live_keeps_selected_worker_in_silent_context(live_window, worker_model)
         wait_for(lambda: any(update[3] for update in wire.updates))
         assert [text for _, text, _, speak in wire.updates if speak] == [wire.updates[-1][1]]
         assert all("GPT-" not in text for _, text, _, _ in wire.updates)
-        assert wire.updates[-1][1].endswith("See chat for details.")
+        assert wire.updates[-1][1].endswith("The file says before.")
         assert "The file says before." in voice.tasks.recent()[-1].result
     finally:
         release.set()
@@ -1648,7 +1650,7 @@ def test_live_speaks_public_progress_while_a_task_is_still_running(live_window, 
         assert voice._pending_progress is None
         voice._assistant_until = 0
         wait_for(lambda: sum(update[3] for update in wire.updates) == 3)
-        assert wire.updates[-1][1].endswith("See chat for details.")
+        assert wire.updates[-1][1].endswith("The file says before.")
         assert all(final_answer not in text for _, text, _, _ in wire.updates)
         assert "The file says before." in voice.tasks.recent()[-1].result
     finally:
@@ -1920,6 +1922,7 @@ def native_commentary_boundary(qt, live_media, monkeypatch):
 
 def test_live_file_confirmation_is_consumed_once_and_excluded_from_evidence(native_commentary_boundary):
     voice, speech, sent = native_commentary_boundary
+    voice._auto_read_answers = False
     task, _ = propose(voice.tasks, 2400, "change", "Move the file.")
     voice.begin_task()
     voice.settle(task.id, AgentRunStatus.COMPLETED, "Moved private.txt.",

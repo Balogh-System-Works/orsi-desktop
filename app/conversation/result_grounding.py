@@ -30,23 +30,26 @@ class FileAction:
     """Only public, categorical receipt fields. Live supplies the wording."""
     capability: str
     fields: tuple[tuple[str, str | bool], ...]
+    failed: bool = False
 
 
 def confirmed_file_action(settled_calls) -> FileAction | None:
     """Describe one verified change, allowing supporting reads and inspections."""
     change = None
     for item in settled_calls:
-        if not item.result.success:
-            return None
         name = item.call.capability
         if name in {"filesystem.stat", "filesystem.list", "filesystem.find", "filesystem.search",
                     "filesystem.read_text"}:
+            if not item.result.success:
+                return None
             continue
         if change is not None or name not in _FILE_CHANGES:
             return None
         change = item
     if change is None:
         return None
+    if not change.result.success:
+        return FileAction(change.call.capability, (), failed=True)
     output = change.result.output or {}
     # Validate the receipt schema and project only the evidence needed to
     # describe the operation. Never forward arguments, raw output or prose.

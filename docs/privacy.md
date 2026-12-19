@@ -54,11 +54,12 @@ status fields without filenames, paths or file contents. Requests such
 as “keep the findings in chat” limit automatic Live
 updates for that task to app-provided status. A direction such as “for this conversation,
 keep all findings in chat” applies to work in that chat, including after a Live reconnect.
-By default, worker answers stay in chat until you approve sending an excerpt for Live
-readback. Choosing **Read aloud automatically** under **Voice → Numerical answers**
-allows this profile to send screened excerpts containing numbers to OpenAI Live without
-asking each time. The excerpt can include private information. Choose **Manual readback**
-to turn it off. GPT Transcribe is a separate audio destination. Stop and Send upload
+By default, connected Live sessions send screened final worker answers to OpenAI Live
+without asking each time. Answers can include private information, even for local workers.
+This default also applies to older profiles with no saved readback preference. Choose
+**Settings → Voice → Worker answers → Manual readback** before connecting to keep worker
+answers out of automatic readback. You can still send an excerpt from the task menu.
+GPT Transcribe is a separate audio destination. Stop and Send upload
 the finished dictation to OpenAI even while the chat model is Local.
 
 [Customer confidentiality architecture](security-architecture.md) describes Restricted
