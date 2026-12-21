@@ -38,8 +38,8 @@ under state/phase02 and will be removed. Expected scratch below 100 MiB.
   defaults. Never change recipients implicitly to continue old history.
 - AgentRuntime owns task caches, run gate and lifetime cancellation. ToolHost
   owns manual review state. Share the profile's journaled executor across
-  separately composed runtimes. Its existing locked admission excludes
-  concurrent mutations, caps parallel reads and retains poison/replay checks.
+  separately composed runtimes. The scheduler checks resource conflicts
+  across threads and retains poison and replay checks.
   Never construct a second recovery journal over live calls. The original
   two-turn limit was removed in the navigation follow-up below.
 - The active store historically snapshots to archives on replacement. Open
@@ -93,9 +93,9 @@ is 84 including the baseline, failed attempts and reruns.
 
 Desktop admits one turn per thread with no fixed limit across threads.
 Available memory, provider quotas and local model capacity still apply.
-The existing executor permits bounded parallel
-reads. A write conflicts with another active capability and receives a busy
-result. No automatic replay is introduced. Durable interrupted records and
+The shared executor admits independent tools across threads without a fixed
+concurrency cap. Each individual model batch still has a bounded pool for
+parallel reads. No automatic replay is introduced. Durable interrupted records and
 uncertain operations retain existing evidence and review gates. A verified
 checkpoint in the workstation requires explicit Resume. Ordinary closed
 conversations reopen for reading and a new user turn. Saved voice tasks remain
@@ -220,6 +220,50 @@ tray restoration before sending Enter. A broader run passed 60 of 65.
 The same five failures reproduced with the original code at `22ce9c7` and
 remain open. They cover hidden sidebar refresh, the encrypted snapshot
 failure fixture, a history write error and two provider error expectations.
+
+### Tool scheduling across threads
+
+The shared executor reserves all resources for a call together. Readers
+can share a file. A writer waits for overlapping reads or writes on the
+same path, an ancestor or a descendant. Separate files in the same folder
+can be written concurrently. Existing hard links match by file ID. A copy
+reads the source and writes the destination. A move changes both.
+Earlier conflicting waiters have priority, so a stream of reads cannot
+starve a waiting writer. Unrelated work can pass the queue.
+
+Shell commands reserve their declared working directory tree. Project
+checks reserve the project tree. Use separate working directories for
+independent tasks. A command can still access resources outside its
+directory, including absolute paths, network ports and external services.
+The scheduler cannot infer those effects or track a background process's
+future accesses after the launch call returns. Desktop interaction and
+deployment operations also coordinate shared resources. Unresolved targets,
+unscoped mutations and system-wide actions require exclusive access.
+
+When a call waits, its own progress timeline shows **Tool usage queued up**
+once. This event contains no arguments or file names and stays out of
+model history. The original request continues automatically when admitted
+and reports the usual result. The queue retains the exact authorization
+and never retries an operation. Changes to approved files can invalidate
+the request. Cancellation, task deadlines, shutdown and review gates still
+apply. The tool execution timeout starts after admission.
+
+The journal keeps queued mutations authorized until dispatch. A crash
+during that wait is recoverable as an interruption before execution.
+Resource claims stay held through result publication so a waiting call
+can see a predecessor's uncertain outcome before it starts.
+
+The final focused checks passed 61 execution, approval and recovery cases
+and 28 Windows thread and progress cases. Six native PowerShell commands
+reached a rendezvous in six separate folders. Six Desktop threads held
+concurrent writes, then saved six distinct files and receipts. Only the
+test fixture extended the write timeout to accommodate opening six views.
+The tests also covered queue order, unrelated work passing a waiter,
+cancellation, changed targets, unknown outcomes and timeline events for
+single and batched calls. The incomplete-response case of
+`test_rejected_tool_proposals_never_enter_public_history` failed to raise
+the expected error both here and at `44c94a7`. It remains open and was
+excluded from the final Windows rerun.
 
 ### First-message naming verification
 

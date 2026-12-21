@@ -46,12 +46,12 @@ class FilesystemCopyCapability(Capability[FilesystemCopyArguments]):
 
     def permission_resource(self, arguments, context) -> Path:
         context.cancellation.raise_if_cancelled()
-        source, destination = self._paths(arguments, context)
+        source, destination = self.transfer_paths(arguments, context)
         _ensure_distinct(source, destination)
         return destination
 
     def permission_resource_identity(self, arguments, context) -> str:
-        source, destination = self._paths(arguments, context)
+        source, destination = self.transfer_paths(arguments, context)
         _ensure_distinct(source, destination)
         try:
             source_snapshot = _source_snapshot(source, context.cancellation)
@@ -65,7 +65,7 @@ class FilesystemCopyCapability(Capability[FilesystemCopyArguments]):
             _raise_path_error(exc, source=source, destination=destination)
 
     def approval_preview(self, arguments, context) -> str:
-        source, destination = self._paths(arguments, context)
+        source, destination = self.transfer_paths(arguments, context)
         _ensure_distinct(source, destination)
         return "\n".join((
             f"Source: {source}",
@@ -88,7 +88,7 @@ class FilesystemCopyCapability(Capability[FilesystemCopyArguments]):
                 or output.get("collision_policy") != arguments.on_collision):
             return False
         try:
-            source, destination = self._paths(arguments, context)
+            source, destination = self.transfer_paths(arguments, context)
             if any(not isinstance(output.get(field), str) or Path(output[field]) != path
                    for field, path in (("source_path", source), ("destination_path", destination))):
                 return False
@@ -120,7 +120,7 @@ class FilesystemCopyCapability(Capability[FilesystemCopyArguments]):
             return False
 
     def execute(self, arguments: FilesystemCopyArguments, context: CapabilityContext) -> dict:
-        source, destination = self._paths(arguments, context)
+        source, destination = self.transfer_paths(arguments, context)
         _ensure_distinct(source, destination)
         if (context.authorized_resource is None or destination != Path(context.authorized_resource)
                 or context.authorized_resource_identity is None):
@@ -152,7 +152,7 @@ class FilesystemCopyCapability(Capability[FilesystemCopyArguments]):
         except OSError as exc:
             _raise_path_error(exc, source=source, destination=destination)
 
-    def _paths(self, arguments: FilesystemCopyArguments, context) -> tuple[Path, Path]:
+    def transfer_paths(self, arguments: FilesystemCopyArguments, context) -> tuple[Path, Path]:
         source = self.policy.resolve_copy_source(arguments.source_path)
         destination = self.policy.resolve_copy_destination(arguments.destination_path)
         from app.security.confidentiality import inside_workspace

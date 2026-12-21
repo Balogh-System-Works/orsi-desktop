@@ -227,7 +227,7 @@ class CrashAfterSideEffectExecutor(CapabilityExecutor):
         super().__init__()
         self.side_effects = side_effects
 
-    def execute(self, prepared, authorization):
+    def _execute_claimed(self, prepared, authorization):
         self.side_effects.append(prepared.request.call_id)
         raise SimulatedProcessCrash()
 
@@ -237,7 +237,7 @@ class MustNotRunExecutor(CapabilityExecutor):
         super().__init__()
         self.execution_count = 0
 
-    def execute(self, prepared, authorization):
+    def _execute_claimed(self, prepared, authorization):
         self.execution_count += 1
         raise AssertionError("Recovered calls must never be replayed.")
 

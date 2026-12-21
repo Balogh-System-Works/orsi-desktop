@@ -471,30 +471,86 @@ def test_real_composition_credential_policy_and_reopen(tmp_path, monkeypatch):
         manager.lock()
 
 
-def test_shared_executor_excludes_conflicting_calls(tmp_path):
-    from threading import Thread
+def test_six_desktop_threads_write_independently(tmp_path, monkeypatch):
+    from threading import Event, Lock
+    from app.capabilities.filesystem_write_text import FilesystemWriteTextCapability
+    from app.execution.audit import CallLifecycleState
+
+    original = FilesystemWriteTextCapability.execute
+    release, lock, entered = Event(), Lock(), set()
+
+    def hold(self, arguments, context):
+        with lock:
+            entered.add(context.session_id)
+        assert release.wait(45)
+        return original(self, arguments, context)
+
+    # Creating six real Qt views can exceed the normal three-second file
+    # deadline. Only the test barrier needs this additional time.
+    monkeypatch.setattr(FilesystemWriteTextCapability, "timeout_seconds", 50)
+    monkeypatch.setattr(FilesystemWriteTextCapability, "execute", hold)
+    with desktop(tmp_path, tools=True, encrypted=True) as owner:
+        views = []
+        owner.window._set_tool_approval_required(False)
+        root = owner.manager.application_root.parent
+        try:
+            for number in range(1, 7):
+                if views:
+                    owner.threads.new_thread()
+                view = owner.window
+                views.append(view)
+                view.notifications.enabled = False
+                view.follow_up_toggle.setChecked(False)
+                target = root / f"notes-{number}.txt"
+                view.input.setPlainText(f'Write text to "{target}":\nDraft {number}')
+                view.submit()
+            until(lambda: len(entered) == 6, 15)
+            shared = views[0].service.agent_runtime.executor
+            assert all(view.service.agent_runtime.executor is shared for view in views)
+            assert entered == {view.service.store.session_id for view in views}
+            assert len(shared.journal.records) == 6
+            assert all(row.state == CallLifecycleState.RUNNING for row in shared.journal.records)
+        finally:
+            release.set()
+        until(lambda: all(view.thread is None for view in views), 15)
+        for number, view in enumerate(views, 1):
+            assert (root / f"notes-{number}.txt").read_bytes() == f"Draft {number}\n".encode()
+            assert len(view.service.store.turns()[0].settled_calls) == 1
+        assert all(row.state == CallLifecycleState.COMPLETED for row in shared.journal.records)
+
+
+def test_shared_executor_queues_conflicting_calls(tmp_path):
+    from dataclasses import replace
+    from threading import Thread, Event
     from tests.test_capability_executor import BlockingCapability, RecordingCapability, prepare, ask
-    from app.capabilities.contracts import CapabilityErrorCode, PermissionClass
+    from app.capabilities.contracts import PermissionClass
     first = agent_for(tmp_path, 1, None)
     second = agent_for(tmp_path, 2, first)
     blocking, waiting = BlockingCapability(), RecordingCapability()
     blocking.permission = waiting.permission = PermissionClass.WRITE
     a = prepare(blocking, tmp_path, call_id="first")
     b = prepare(waiting, tmp_path, call_id="second")
+    queued = Event()
+    b = replace(b, context=replace(b.context, queue_observer=lambda _: queued.set()))
     result = []
     worker = Thread(target=lambda: result.append(first.executor.executor.execute(a, ask(a))))
+    follower = Thread(target=lambda: result.append(second.executor.executor.execute(b, ask(b))))
     try:
         worker.start()
         assert blocking.started.wait(2), result
-        assert second.executor.executor.execute(b, ask(b)).error.code == CapabilityErrorCode.EXECUTOR_BUSY
+        follower.start()
+        assert queued.wait(2)
         assert not waiting.execution_count
     finally:
         blocking.release.set()
         worker.join(3)
+        if follower.ident is not None:
+            follower.join(3)
         second.shutdown()
         assert not first.executor.executor.snapshot.shutdown
         first.shutdown()
-    assert result[0].success
+    assert len(result) == 2 and all(r.success for r in result)
+    assert waiting.execution_count == 1
 
 
 def test_reopen_long_thread_pages_display_and_keeps_full_context(tmp_path):

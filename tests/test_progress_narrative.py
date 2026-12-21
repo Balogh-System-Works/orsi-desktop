@@ -192,10 +192,50 @@ def test_timeline_stacks_settled_operations_and_keeps_notes_readable_and_bounded
         for index in range(70):
             timeline.append(NarrativeItem(f"note-{index}", f"Observed milestone {index}."))
         assert len(timeline.entries) == 40 and "69" in timeline.entries[-1].text()
+        timeline.append(NarrativeItem("queued:tool", operation=OperationKind.QUEUED))
+        assert timeline.entries[-1].caption.text() == "Tool usage queued up"
+        timeline.append(NarrativeItem("tool", operation=OperationKind.COMMAND))
+        assert timeline.entries[-1].caption.text() == "Ran commands"
         timeline.set_available_width(360)
         assert all(entry.width() <= 360 for entry in timeline.entries)
     finally:
         timeline.close()
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_queued_operation_visible_before_settlement_without_model_retry(app, tmp_path, batch):
+    from tests.test_tool_queue import Probe, ask
+
+    service, model, runtime, _ = task_service(tmp_path)
+    if batch:
+        first, second, final = model.responses
+        model.responses = [ModelResponse.calls(first.capability_calls + second.capability_calls), final]
+    blocker = Probe(tmp_path / "first.txt").prepare("other-thread")
+    window = MainWindow(service, "fixture", semantic_progress_enabled=True)
+    window.notifications.enabled = False
+    window.show()
+    try:
+        with runtime.executor.executor.admission(blocker, ask(blocker)) as failure:
+            assert failure is None
+            window.input.setPlainText("Inspect the two supplied files")
+            window.submit()
+            wait_for(lambda: window.chat._active_timeline is not None and any(
+                getattr(entry, "operation", None) == OperationKind.QUEUED
+                for entry in window.chat._active_timeline.entries))
+            timeline = window.chat._active_timeline
+            assert timeline.isVisible()
+            assert timeline.entries[-1].caption.text() == "Tool usage queued up"
+            assert len(model.requests) == 1
+        wait_for(lambda: window.thread is None)
+        assert [row.caption.text() for row in timeline.entries if hasattr(row, "operation")] == [
+            "Tool usage queued up", "Inspected files", "Inspected files"]
+        assert len(model.requests) == (2 if batch else 3)
+        assert all("Tool usage queued up" not in str(request) for request in model.requests)
+        assert len(service.store.turns()[0].settled_calls) == 2
+    finally:
+        wait_for(lambda: window.thread is None)
+        window.close()
+        service.shutdown()
 
 
 def test_real_worker_timeline_collapses_at_final_and_reopens_without_model_calls(app, tmp_path, monkeypatch):

@@ -104,6 +104,7 @@ class CapabilityContext:
     project_tool_result: Callable[[dict], dict] | None = field(default=None, repr=False, compare=False)
     check_cloud_source: Callable[[Any], None] | None = field(default=None, repr=False, compare=False)
     delivered_inspections: frozenset[str] = frozenset()
+    queue_observer: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
 
 
 class CapabilityExecutionError(RuntimeError):

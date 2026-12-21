@@ -31,7 +31,7 @@ from app.inference.protocol import (ModelCapabilityCall, ModelProtocolFailure, M
     ModelResponseKind, model_capability_calls_message, model_capability_result_message)
 from app.inference.tool_repair import StructuredCallDecodeError, decode_constrained_decision
 from app.runtime.activity import report_activity
-from app.runtime.semantic_progress import NarrativeItem
+from app.runtime.semantic_progress import NarrativeItem, OperationKind
 from app.runtime.cancellation import CancellationSource, CancellationToken, LinkedCancellationToken, TaskCancelled
 from app.orchestration.store import RunStore, RunStateUnavailable, UnresolvedToolWork, command_identity
 from app.orchestration.provider_turn import ProviderTurn, ProviderTurnFailure
@@ -947,6 +947,11 @@ class AgentRuntime(ToolHost):
                     for call, operation in zip(response.capability_calls, operations, strict=True)),
                     message_id=message_id, call_ids=call_ids, pending=serial_batch)
                 calls_count += len(node_ids)
+
+                def queued(call_id):
+                    report_activity(commentary_observer, NarrativeItem(
+                        f"queued:{call_id}", operation=OperationKind.QUEUED))
+
                 if parallel_reads:
                     prepared_calls = tuple(zip(response.capability_calls, node_ids, strict=True))
                     batch_persistence = settled_batch_observer is not None
@@ -971,7 +976,7 @@ class AgentRuntime(ToolHost):
                             started=started,
                             user_cancellation=user,
                             deadline_cancellation=deadline,
-                            activity_observer=None,
+                            activity_observer=None, queue_observer=queued,
                             tool_paths=tool_paths,
                         ) for call, node_id in prepared_calls]
                         outcomes = []
@@ -1060,7 +1065,7 @@ class AgentRuntime(ToolHost):
                             session_id=session_id, turn_id=turn_id, portable_root=portable_root,
                             allowed_read_roots=allowed_read_roots, host_access_policy=host_access_policy,
                             cancellation=token, started=started, user_cancellation=user, deadline_cancellation=deadline,
-                            activity_observer=activity_observer, tool_paths=tool_paths,
+                            activity_observer=activity_observer, queue_observer=queued, tool_paths=tool_paths,
                             delivered_inspections=frozenset(inspection_deliveries))
                     if outcome.result is not None:
                         item=SettledCall(provider_message_id=message_id, call=call, result=outcome.result,

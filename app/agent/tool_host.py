@@ -23,7 +23,7 @@ from app.security.permissions import (DEFAULT_APPROVAL_TTL_SECONDS, ApprovalMana
     prepare_capability_call)
 from app.inference.engine import InferenceEngine
 from app.inference.protocol import ModelCapabilityCall
-from app.runtime.activity import capability_activity, report_activity
+from app.runtime.activity import report_activity
 from app.runtime.cancellation import CancellationToken, TaskCancelled
 log=logging.getLogger(__name__)
 _INTERACTIVE_APPROVAL_TTL_SECONDS = 300.0
@@ -212,6 +212,7 @@ class ToolHost:
         user_cancellation: CancellationToken,
         deadline_cancellation: _DeadlineCancellationToken,
         activity_observer: Callable[[str], None] | None = None,
+        queue_observer: Callable[[str], None] | None = None,
         tool_paths=None,
         delivered_inspections=frozenset(),
     ) -> _CallOutcome:
@@ -269,6 +270,7 @@ class ToolHost:
             cancellation=cancellation,
             host_access_policy=host_access_policy,
             activity_observer=activity_observer,
+            queue_observer=queue_observer,
             project_tool_result=tool_paths.result if tool_paths is not None else None,
             delivered_inspections=delivered_inspections,
             check_cloud_source=check_cloud_source if tool_paths is not None else None,
@@ -374,8 +376,6 @@ class ToolHost:
             return _CallOutcome(result=rejected)
 
         try:
-            report_activity(activity_observer, capability_activity(
-                call.capability, prepared.validated_arguments().model_dump(mode="json")))
             execution_started = perf_counter()
             result = (self.executor.execute_read(prepared, authorization) if read_only
                       else self.executor.execute(prepared, authorization))

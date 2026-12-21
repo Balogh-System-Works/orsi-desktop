@@ -78,7 +78,7 @@ class ApplicationLaunchCapability(Capability[ApplicationLaunchArguments]):
 
     def approval_preview(self, arguments, context) -> str:
         executable = self.permission_resource(arguments, context)
-        target = self._target_file(arguments.file, context)
+        target = self.target_file(arguments.file, context)
         if target is None:
             return f"Launch Blender\nExecutable: {executable}"
         return f"Launch Blender\nExecutable: {executable}\nOpen file: {target}"
@@ -99,7 +99,7 @@ class ApplicationLaunchCapability(Capability[ApplicationLaunchArguments]):
                 CapabilityErrorCode.PERMISSION_DENIED,
                 "Application launch requires approval for the exact executable and arguments.",
             )
-        target = self._target_file(arguments.file, context)
+        target = self.target_file(arguments.file, context)
         command = [str(executable)]
         if target is not None:
             command.append(str(target))
@@ -150,7 +150,7 @@ class ApplicationLaunchCapability(Capability[ApplicationLaunchArguments]):
         return executable
 
     @staticmethod
-    def _target_file(raw: str | None, context: CapabilityContext) -> Path | None:
+    def target_file(raw: str | None, context: CapabilityContext) -> Path | None:
         if raw is None:
             return None
         try:

@@ -1,4 +1,4 @@
-"""A quiet chronological work log: public paragraphs and settled operations."""
+"""A chronological work log of public paragraphs, queue events and settled operations."""
 from collections import deque
 
 from PySide6.QtCore import QEvent, Qt
@@ -14,6 +14,7 @@ def operation_label(kind, success):
     if not success:
         return ui_extra("Tool attempt stopped")
     return {
+        OperationKind.QUEUED: ui_extra("Tool usage queued up"),
         OperationKind.READ: ui_extra("Read files"),
         OperationKind.INSPECT: ui_extra("Inspected files"),
         OperationKind.EDIT: ui_extra("Updated files"),
@@ -98,8 +99,8 @@ class ProgressTimeline(QWidget):
         self._available_width = max(100, width)
         self.setFixedWidth(self._available_width)
         for widget in self.entries:
+            widget.setFixedWidth(self._available_width)
             if isinstance(widget, MarkdownLabel):
                 widget.refresh_formatting()
-                widget.setFixedWidth(self._available_width)
                 widget.setFixedHeight(widget.heightForWidth(self._available_width))
         self.updateGeometry()

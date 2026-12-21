@@ -5,9 +5,10 @@ import json
 import logging
 import math
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
+from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import replace
-from threading import Lock, Thread
+from threading import Condition, Thread
 from time import monotonic, perf_counter
 from typing import Any
 
@@ -21,6 +22,8 @@ from app.capabilities.contracts import (
     ExecutionIsolation,
     PermissionClass,
 )
+from app.execution.resources import Resources, resources_for
+from app.runtime.activity import capability_activity, report_activity
 from app.security.permissions import (
     ApprovalStatus,
     AuthorizationCode,
@@ -38,7 +41,6 @@ from app.runtime.cancellation import (
 
 
 log = logging.getLogger(__name__)
-MAX_CONCURRENT_READ_CALLS = 4
 
 
 class ExecutorLimits(BaseModel):
@@ -71,13 +73,14 @@ class _InvalidCapabilityOutput(ValueError):
 
 
 class CapabilityExecutor:
-    """Fail-closed executor with bounded concurrency for read-only calls."""
+    """Atomically reserve all resources for a call, in conflict order."""
 
     def __init__(self, limits: ExecutorLimits | None = None, *, permission_gate: PermissionGate | None = None):
         self._limits = limits or ExecutorLimits()
         self._permission_gate = permission_gate
-        self._lock = Lock()
-        self._active_calls: dict[str, tuple[CancellationSource | None, Thread | None, PermissionClass]] = {}
+        self._lock = Condition()
+        self._active_calls: dict[str, tuple[CancellationSource | None, Thread | None, Resources]] = {}
+        self._waiting: dict[str, Resources] = {}
         self._completed_call_ids: set[str] = set()
         self._used_approval_ids: set[str] = set()
         self._poisoned = False
@@ -102,6 +105,14 @@ class CapabilityExecutor:
         prepared: PreparedCapabilityCall,
         authorization: PermissionAuthorization,
     ) -> CapabilityResult:
+        with self.admission(prepared, authorization) as failure:
+            if failure is not None:
+                return failure
+            return self._execute_claimed(prepared, authorization)
+
+    @contextmanager
+    def admission(self, prepared, authorization, *, blocked_reason=None):
+        """Hold claims through durable result publication, including failures."""
         if not isinstance(prepared, PreparedCapabilityCall):
             raise TypeError("The executor accepts only PreparedCapabilityCall objects.")
         if not isinstance(authorization, PermissionAuthorization):
@@ -112,18 +123,35 @@ class CapabilityExecutor:
         if authorization_failure is None:
             authorization_failure = self._restriction(prepared)
         if authorization_failure is not None:
-            return self._failure(
+            yield self._failure(
                 prepared,
                 started,
                 CapabilityErrorCode.PERMISSION_DENIED,
                 authorization_failure,
             )
+            return
 
         claim_error = self._claim(prepared, authorization)
         if claim_error is not None:
             code, message = claim_error
-            return self._failure(prepared, started, code, message)
+            yield self._failure(prepared, started, code, message)
+            return
+        try:
+            # Access, recipient and recovery state may change during a wait.
+            reason = self._restriction(prepared)
+            if not reason and blocked_reason is not None:
+                reason = blocked_reason(prepared.request.permission)
+            if reason:
+                yield self._failure(prepared, started, CapabilityErrorCode.PERMISSION_DENIED, reason)
+                return
+            yield None
+        finally:
+            with self._lock:
+                self._active_calls.pop(prepared.request.call_id, None)
+                self._lock.notify_all()
 
+    def _execute_claimed(self, prepared, authorization):
+        started = perf_counter()
         poisoned = False
         try:
             isolation = getattr(prepared.capability, "execution_isolation", None)
@@ -159,6 +187,8 @@ class CapabilityExecutor:
                     "The capability call was cancelled before execution.",
                 )
 
+            report_activity(prepared.context.activity_observer, capability_activity(
+                prepared.request.capability, prepared.validated_arguments().model_dump(mode="json")))
             control = CancellationSource()
             linked = LinkedCancellationToken(
                 prepared.context.cancellation,
@@ -179,12 +209,12 @@ class CapabilityExecutor:
                 daemon=True,
             )
             with self._lock:
-                if self._shutdown:
+                if self._shutdown or self._poisoned:
                     control.cancel("The capability executor is shutting down.")
                     start_worker = False
                 else:
                     self._active_calls[prepared.request.call_id] = (
-                        control, worker, prepared.request.permission
+                        control, worker, self._active_calls[prepared.request.call_id][2]
                     )
                     worker.start()
                     start_worker = True
@@ -269,16 +299,20 @@ class CapabilityExecutor:
                 metadata=metadata,
             )
         finally:
-            self._finish(prepared.request.call_id, poisoned=poisoned)
+            if poisoned:
+                with self._lock:
+                    self._poisoned = True
+                    self._lock.notify_all()
 
     def shutdown(self) -> ExecutorSnapshot:
         with self._lock:
             self._shutdown = True
+            self._lock.notify_all()
             active = tuple(self._active_calls.values())
-        for cancellation, _worker, _permission in active:
+        for cancellation, _worker, _resources in active:
             if cancellation is not None:
                 cancellation.cancel("The capability executor is shutting down.")
-        for _cancellation, worker, _permission in active:
+        for _cancellation, worker, _resources in active:
             if worker is not None:
                 worker.join(self._limits.cancellation_grace_seconds)
                 if worker.is_alive():
@@ -292,6 +326,7 @@ class CapabilityExecutor:
         authorization: PermissionAuthorization,
     ) -> tuple[CapabilityErrorCode, str] | None:
         call_id = prepared.request.call_id
+        resources = resources_for(prepared)
         with self._lock:
             if self._shutdown:
                 return (
@@ -306,7 +341,7 @@ class CapabilityExecutor:
             if call_id in self._completed_call_ids:
                 return (
                     CapabilityErrorCode.CALL_REPLAYED,
-                    "The capability call ID has already reached a terminal state.",
+                    "The capability call ID has already been submitted.",
                 )
             if (
                 authorization.approval_id is not None
@@ -316,29 +351,48 @@ class CapabilityExecutor:
                     CapabilityErrorCode.CALL_REPLAYED,
                     "The capability approval has already been used by the executor.",
                 )
-            if self._active_calls:
-                active_permissions = tuple(item[2] for item in self._active_calls.values())
-                can_join_read_batch = (
-                    prepared.request.permission == PermissionClass.READ
-                    and all(permission == PermissionClass.READ for permission in active_permissions)
-                    and len(self._active_calls) < MAX_CONCURRENT_READ_CALLS
-                )
-                if not can_join_read_batch:
-                    return (
-                        CapabilityErrorCode.EXECUTOR_BUSY,
-                        "Another capability call is already running.",
-                    )
-            self._active_calls[call_id] = (None, None, prepared.request.permission)
+            # Reserve the exact identities before waiting. A second submission
+            # cannot consume the same approval or replay a cancelled call.
             self._completed_call_ids.add(call_id)
             if authorization.approval_id is not None:
                 self._used_approval_ids.add(authorization.approval_id)
-            return None
+            self._waiting[call_id] = resources
+        announced = False
+        try:
+            while True:
+                with self._lock:
+                    if self._shutdown or prepared.context.cancellation.is_cancelled:
+                        return CapabilityErrorCode.CANCELLED, "The capability call was cancelled before execution."
+                    if self._poisoned:
+                        return CapabilityErrorCode.EXECUTOR_UNAVAILABLE, "Unsafe cancellation requires a restart."
+                    if not self._conflicts(call_id, resources):
+                        del self._waiting[call_id]
+                        self._active_calls[call_id] = (None, None, resources)
+                        return None
+                    if announced:
+                        # Linked user/deadline tokens do not signal this condition.
+                        self._lock.wait(timeout=0.1)
+                        continue
+                # UI callbacks must never run under the scheduling lock.
+                announced = True
+                report_activity(prepared.context.queue_observer, call_id)
+                report_activity(prepared.context.activity_observer, "Tool usage queued up")
+        finally:
+            with self._lock:
+                if self._waiting.pop(call_id, None) is not None:
+                    self._lock.notify_all()
 
-    def _finish(self, call_id: str, *, poisoned: bool) -> None:
-        with self._lock:
-            self._active_calls.pop(call_id, None)
-            if poisoned:
-                self._poisoned = True
+    def _conflicts(self, call_id, resources):
+        if any(resources.conflicts(active) for _, _, active in self._active_calls.values()):
+            return True
+        # A younger reader cannot starve an older writer. Unrelated callers
+        # bypass the queue without acquiring partial locks on either path.
+        for earlier, waiting in self._waiting.items():
+            if earlier == call_id:
+                break
+            if resources.conflicts(waiting):
+                return True
+        return False
 
     @staticmethod
     def _authorization_failure(

@@ -78,7 +78,8 @@ _ALLOWED_TRANSITIONS = {
         CallLifecycleState.CANCELLED,
         CallLifecycleState.TIMED_OUT,
     },
-    CallLifecycleState.AUTHORIZED: {CallLifecycleState.RUNNING},
+    CallLifecycleState.AUTHORIZED: {CallLifecycleState.RUNNING, CallLifecycleState.CANCELLED,
+                                    CallLifecycleState.DENIED, CallLifecycleState.FAILED},
     CallLifecycleState.RUNNING: _RESULT_TERMINAL_STATES | {CallLifecycleState.INTERRUPTED_UNKNOWN_OUTCOME},
 }
 
@@ -291,6 +292,8 @@ class CapabilityCrashJournal:
         )
         with self._lock:
             current = self._matching_record_locked(prepared)
+            if current.state not in {CallLifecycleState.PREPARED, CallLifecycleState.AWAITING_APPROVAL}:
+                raise LifecycleTransitionError("The authorization has already been settled.")
             if authorization.request_sha256 != current.request_sha256:
                 raise LifecycleTransitionError("The authorization does not match the journaled call.")
 
@@ -326,6 +329,11 @@ class CapabilityCrashJournal:
         prepared: PreparedCapabilityCall,
         authorization: PermissionAuthorization,
     ) -> CallLifecycleRecord:
+        with self._lock:
+            current = self._authorized_locked(prepared, authorization)
+            return self._transition_locked(current, CallLifecycleState.RUNNING)
+
+    def _authorized_locked(self, prepared, authorization):
         if not isinstance(prepared, PreparedCapabilityCall):
             raise TypeError("Running transitions require a prepared capability call.")
         if not isinstance(authorization, PermissionAuthorization):
@@ -333,15 +341,21 @@ class CapabilityCrashJournal:
         authorization_sha256 = _digest_json(
             authorization.model_dump(mode="json")
         )
-        with self._lock:
-            current = self._matching_record_locked(prepared)
-            if (
-                not authorization.allowed
+        current = self._matching_record_locked(prepared)
+        if (current.state != CallLifecycleState.AUTHORIZED or not authorization.allowed
                 or authorization.request_sha256 != current.request_sha256
-                or authorization_sha256 != current.authorization_sha256
-            ):
-                raise LifecycleTransitionError("Execution requires the exact journaled authorization.")
-            return self._transition_locked(current, CallLifecycleState.RUNNING)
+                or authorization_sha256 != current.authorization_sha256):
+            raise LifecycleTransitionError("Execution requires the exact journaled authorization.")
+        return current
+
+    def record_unstarted(self, prepared, authorization, result):
+        """A cancelled/blocked waiter never crossed the side-effect boundary."""
+        with self._lock:
+            current = self._authorized_locked(prepared, authorization)
+            if (result.call_id != current.call_id or result.capability != current.capability
+                    or result.success or result.error.code == CapabilityErrorCode.OUTCOME_UNKNOWN):
+                raise LifecycleTransitionError("Invalid pre-execution result.")
+            return self._record_terminal_locked(current, result)
 
     def record_result(self, result: CapabilityResult) -> CallLifecycleRecord:
         if not isinstance(result, CapabilityResult):
@@ -350,19 +364,21 @@ class CapabilityCrashJournal:
             current = self._records.get(result.call_id)
             if current is None:
                 raise LifecycleTransitionError("The result call is not recorded in the crash journal.")
-            if result.capability != current.capability:
+            if current.state != CallLifecycleState.RUNNING or result.capability != current.capability:
                 raise LifecycleTransitionError("The result capability does not match the journaled call.")
             if result.error is not None and result.error.code == CapabilityErrorCode.OUTCOME_UNKNOWN:
                 return self._transition_locked(current, CallLifecycleState.INTERRUPTED_UNKNOWN_OUTCOME)
-            target = _result_terminal_state(result)
-            return self._transition_locked(
-                current,
-                target,
-                outcome_sha256=_digest_json(result.model_dump(mode="json")),
-                result_success=result.success,
-                error_code=result.error.code if result.error is not None else None,
-                duration_ms=result.duration_ms,
-            )
+            return self._record_terminal_locked(current, result)
+
+    def _record_terminal_locked(self, current, result):
+        return self._transition_locked(
+            current,
+            _result_terminal_state(result),
+            outcome_sha256=_digest_json(result.model_dump(mode="json")),
+            result_success=result.success,
+            error_code=result.error.code if result.error is not None else None,
+            duration_ms=result.duration_ms,
+        )
 
     def acknowledge_unknown_outcome(self, call_id: str) -> CallLifecycleRecord:
         return self.acknowledge_unknown_outcomes((call_id,))[0]
@@ -597,7 +613,10 @@ class JournaledCapabilityExecutor:
         reason = self.blocked_reason(PermissionClass.READ)
         if reason is not None:
             raise LifecycleTransitionError(reason)
-        return self.executor.execute(prepared, authorization)
+        with self.executor.admission(prepared, authorization, blocked_reason=self.blocked_reason) as failure:
+            if failure is not None:
+                return failure
+            return self.executor._execute_claimed(prepared, authorization)
 
     def execute(
         self,
@@ -607,15 +626,22 @@ class JournaledCapabilityExecutor:
         reason = self.blocked_reason(prepared.request.permission)
         if reason is not None:
             raise LifecycleTransitionError(reason)
-        self.journal.mark_running(prepared, authorization)
-        try:
-            result = self.executor.execute(prepared, authorization)
-            self.journal.record_result(result)
-        except BaseException:
-            # The durable RUNNING record is recoverable on restart; block this live session too.
-            self._persistence_failed = True
-            raise
-        return result
+        with self.executor.admission(prepared, authorization, blocked_reason=self.blocked_reason) as failure:
+            if failure is not None:
+                # Never let a replaying caller settle the original waiter's record.
+                if failure.error.code == CapabilityErrorCode.CALL_REPLAYED:
+                    raise LifecycleTransitionError("This call has already been submitted.")
+                self.journal.record_unstarted(prepared, authorization, failure)
+                return failure
+            self.journal.mark_running(prepared, authorization)
+            try:
+                result = self.executor._execute_claimed(prepared, authorization)
+                self.journal.record_result(result)
+            except BaseException:
+                # Block new dispatches before releasing the resource claim.
+                self._persistence_failed = True
+                raise
+            return result
 
 
 def _prepared_identity(prepared: PreparedCapabilityCall) -> dict[str, Any]:

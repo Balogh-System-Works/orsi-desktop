@@ -45,12 +45,12 @@ class FilesystemMoveCapability(Capability[FilesystemMoveArguments]):
 
     def permission_resource(self, arguments, context) -> Path:
         context.cancellation.raise_if_cancelled()
-        source, destination = self._paths(arguments, context)
+        source, destination = self.transfer_paths(arguments, context)
         _ensure_distinct(source, destination)
         return destination
 
     def permission_resource_identity(self, arguments, context) -> str:
-        source, destination = self._paths(arguments, context)
+        source, destination = self.transfer_paths(arguments, context)
         _ensure_distinct(source, destination)
         try:
             source_snapshot = _source_snapshot(source, context.cancellation)
@@ -64,7 +64,7 @@ class FilesystemMoveCapability(Capability[FilesystemMoveArguments]):
             _raise_path_error(exc, source=source, destination=destination)
 
     def approval_preview(self, arguments, context) -> str:
-        source, destination = self._paths(arguments, context)
+        source, destination = self.transfer_paths(arguments, context)
         _ensure_distinct(source, destination)
         return "\n".join((
             f"Source: {source}",
@@ -74,7 +74,7 @@ class FilesystemMoveCapability(Capability[FilesystemMoveArguments]):
         ))
 
     def execute(self, arguments: FilesystemMoveArguments, context: CapabilityContext) -> dict:
-        source, destination = self._paths(arguments, context)
+        source, destination = self.transfer_paths(arguments, context)
         _ensure_distinct(source, destination)
         placed = False
         if (context.authorized_resource is None or destination != Path(context.authorized_resource)
@@ -112,7 +112,7 @@ class FilesystemMoveCapability(Capability[FilesystemMoveArguments]):
                 raise RuntimeError("The moved file state could not be verified after placement.") from exc
             _raise_path_error(exc, source=source, destination=destination)
 
-    def _paths(self, arguments: FilesystemMoveArguments, context) -> tuple[Path, Path]:
+    def transfer_paths(self, arguments: FilesystemMoveArguments, context) -> tuple[Path, Path]:
         source = self.policy.resolve_move_source(arguments.source_path)
         destination = self.policy.resolve_move_destination(arguments.destination_path)
         from app.security.confidentiality import inside_workspace

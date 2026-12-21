@@ -360,7 +360,7 @@ def test_uncooperative_timeout_poisons_executor_until_restart(tmp_path: Path):
     assert next_capability.execution_count == 0
 
 
-def test_executor_is_sequential_and_busy_call_can_retry_later(tmp_path: Path):
+def test_executor_admits_independent_reads_without_retry(tmp_path: Path):
     blocking = BlockingCapability()
     first = prepare(blocking, tmp_path, call_id="call-first")
     second_capability = RecordingCapability()
@@ -375,14 +375,16 @@ def test_executor_is_sequential_and_busy_call_can_retry_later(tmp_path: Path):
     )
     thread.start()
     assert blocking.started.wait(1.0)
-    busy = executor.execute(second, allow(second))
-    blocking.release.set()
-    thread.join(1.0)
+    try:
+        concurrent = executor.execute(second, allow(second))
+        assert thread.is_alive() and concurrent.success
+    finally:
+        blocking.release.set()
+        thread.join(1.0)
     retried = executor.execute(second, allow(second))
 
     assert holder["result"].success
-    assert busy.error.code == CapabilityErrorCode.EXECUTOR_BUSY
-    assert retried.success
+    assert retried.error.code == CapabilityErrorCode.CALL_REPLAYED
     assert second_capability.execution_count == 1
 
 

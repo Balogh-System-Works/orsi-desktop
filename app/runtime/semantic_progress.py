@@ -23,6 +23,7 @@ class ProgressEvent:
 
 
 class OperationKind(StrEnum):
+    QUEUED = "queued"
     READ = "read"
     INSPECT = "inspect"
     EDIT = "edit"
