@@ -387,6 +387,9 @@ class ThreadCoordinator(QObject):
             self.reload_catalog()
         for view in self.views:
             item = view.service.store.thread_summary()
+            preview = getattr(getattr(view.service, "titles", None), "preview", None)
+            if not item["named"] and preview and preview[0] == item["session_id"]:
+                item["preview"] = preview[1]
             previous = getattr(view, "_listed_thread", None)
             if previous and previous != item["session_id"]:
                 view.runtime.failed = False

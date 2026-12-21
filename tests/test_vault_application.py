@@ -128,6 +128,32 @@ def test_personal_records_history_goals_and_archives_are_profile_owned(profile, 
         reopened.lock()
 
 
+def test_automatic_title_waits_for_encrypted_evidence_checkpoint(profile):
+    from app.inference.openai_replay import OpenAIReplay
+
+    session, vault = profile
+    path = session.path("state/conversation_v1/conversation.json")
+    store = ConversationStore(path)
+    turn = store.begin_turn(MARKER)
+    store.start_goal(turn)
+    origin = store.title_origin(turn)
+    revision = vault.record_version(path.key)
+    replay = OpenAIReplay(model="synthetic", response_id="resp_synthetic", items_json=json.dumps([{
+        "type": "function_call", "id": "fc_read", "call_id": "call_read",
+        "name": "filesystem.read", "arguments": "{}",
+    }]))
+    store.record_response(turn, "read-scope", replay)
+    assert store.rename_session(store.session_id, "Warehouse Simulation", origin=origin)
+    assert store.thread_summary()["title"] == "Warehouse Simulation"
+    assert vault.record_version(path.key) == revision
+    assert any("/pending_evidence_v1" in key for key in vault.list_paths())
+    store.close_session()
+    reopened = ConversationStore(path)
+    assert reopened.thread_summary()["title"] == "Warehouse Simulation"
+    assert reopened.turns()[-1].provider_responses[0].replay == replay
+    assert not any("/pending_evidence_v1" in key for key in vault.list_paths())
+
+
 def test_encrypted_settlement_is_recovered_without_rewriting_history_per_result(profile, monkeypatch):
     from app.agent.contracts import AgentRunStatus, SettledCall
     from app.capabilities.contracts import CapabilityResult

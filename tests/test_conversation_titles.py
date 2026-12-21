@@ -252,7 +252,7 @@ def test_reasoning_model_has_room_for_contextual_name(tmp_path, make_engine):
         service.run("I have a problem. The invoices do not match the ledger.")
         service.titles.drain()
         assert service.store.thread_summary()["title"] == "Invoice reconciliation"
-        assert len(requests) == 2 and "tools" not in requests[-1]
+        assert len(requests) == 2 and "tools" not in next(body for body in requests if "text" in body)
     finally:
         service.shutdown()
 
@@ -266,14 +266,15 @@ def test_compatible_cloud_projects_once_and_respects_recipient(tmp_path, monkeyp
     bodies = []
     def request(body, **options):
         bodies.append(body)
-        text = "A reply" if len(bodies) == 1 else '{"title":"Delivery route planning"}'
+        text = '{"title":"Delivery route planning"}' if "Name a conversation" in body["messages"][0]["content"] else "A reply"
         return {"content": text}, {"choices": [{"finish_reason": "stop"}]}
     monkeypatch.setattr(cloud, "_request_message", request)
     service = desktop(HybridInferenceEngine(local=None, cloud=cloud), tmp_path / "chat.json")
     try:
         service.run("It is time to figure out how to plan the delivery routes.")
         service.titles.drain()
-        assert len(bodies) == 2 and bodies[-1]["max_tokens"] <= 128 and "tools" not in bodies[-1]
+        title = next(body for body in bodies if "Name a conversation" in body["messages"][0]["content"])
+        assert len(bodies) == 2 and title["max_tokens"] <= 128 and "tools" not in title
         assert service.store.thread_summary()["title"] == "Delivery route planning"
         cloud.set_api_key("another-synthetic-key")
         assert not service.suggest_thread_title() and len(bodies) == 2
@@ -281,7 +282,7 @@ def test_compatible_cloud_projects_once_and_respects_recipient(tmp_path, monkeyp
         service.shutdown()
 
 
-def test_lazy_local_projection_after_reply_has_no_tools_or_history(tmp_path):
+def test_lazy_local_projection_before_reply_has_no_tools_or_history(tmp_path):
     from app.inference.engine import InferenceEngine
     from app.inference.hybrid import HybridInferenceEngine, LazyInferenceEngine
     from app.inference.summary_request import summary_token_limit
@@ -290,7 +291,7 @@ def test_lazy_local_projection_after_reply_has_no_tools_or_history(tmp_path):
     class Local(InferenceEngine):
         def respond(self, messages):
             calls.append((summary_token_limit(), messages))
-            return "A private answer" if len(calls) == 1 else '{"title":"Thread title generation"}'
+            return '{"title":"Thread title generation"}' if summary_token_limit() else "A private answer"
 
     engine = HybridInferenceEngine(local=LazyInferenceEngine(Local, context_length=8192), cloud=None)
     service = desktop(engine, tmp_path / "chat.json")
@@ -298,10 +299,10 @@ def test_lazy_local_projection_after_reply_has_no_tools_or_history(tmp_path):
     try:
         assert service.run(prompt) == "A private answer"
         assert service.store.thread_summary()["title"] == "Thread title generation"
-        assert [limit for limit, _ in calls] == [None, 64] and summary_token_limit() is None
-        assert [m["role"] for m in calls[-1][1]] == ["system", "user"]
-        assert calls[-1][1][-1]["content"] == prompt
-        assert "A private answer" not in str(calls[-1])
+        assert [limit for limit, _ in calls] == [64, None] and summary_token_limit() is None
+        assert [m["role"] for m in calls[0][1]] == ["system", "user"]
+        assert calls[0][1][-1]["content"] == prompt
+        assert "A private answer" not in str(calls[0])
         assert len(service.store.turns()) == 1
     finally:
         service.shutdown()
@@ -336,6 +337,65 @@ def test_unicode_length_and_formatting():
     assert _fallback("Segíts megérteni, hogyan működik a mesterséges intelligencia") == "A mesterséges intelligencia"
 
 
+WAREHOUSE_REQUEST = (
+    "Create a workspace on my Desktop named ORSI-Benchmark-B. Build a complete local warehouse simulation "
+    "application using Python and a browser-based frontend. Implement inventory management, inbound and "
+    "outbound shipments, simulated order generation, warehouse capacity tracking and a real-time statistics "
+    "dashboard. Generate synthetic data, implement at least 25 automated tests, execute the tests, fix failures "
+    "and verify the frontend visually. Produce technical documentation and a final validation report. Work "
+    "through each implementation stage independently and report progress throughout. Use localhost only. "
+    "Keep all generated files inside ORSI-Benchmark-B. Do not access existing personal files or repositories."
+)
+
+
+def test_title_prioritizes_deliverable_over_setup_and_prohibitions():
+    assert _fallback(WAREHOUSE_REQUEST) == "Warehouse Simulation"
+    assert _fallback("Build a weather app") == "Weather App"
+    assert _fallback("Create a budget tracker") == "Budget Tracker"
+    assert _fallback("Create a folder for my project. Build a local train schedule dashboard using Python. "
+                     "Do not touch existing data.") == "Train Schedule Dashboard"
+
+
+def test_cloud_title_during_blocked_first_reply(tmp_path, make_engine):
+    from concurrent.futures import ThreadPoolExecutor
+    started, release, saved = Event(), Event(), Event()
+    requests = []
+
+    async def handle(wire):
+        body = json.loads(wire.content)
+        requests.append(body)
+        if "text" in body:
+            while not started.is_set() and not release.is_set():
+                await asyncio.sleep(.01)
+            payload = response('{"title":"existing personal files"}', id="resp_name")
+        else:
+            started.set()
+            while not release.is_set():
+                await asyncio.sleep(.01)
+            payload = response("Finished", id="resp_reply")
+        return httpx.Response(200, content=encode(events(payload)), headers={"content-type": "text/event-stream"})
+
+    service = desktop(make_engine(handle), tmp_path / "chat.json")
+    service.titles.changed = saved.set
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            reply = pool.submit(service.run, WAREHOUSE_REQUEST)
+            assert started.wait(5) and saved.wait(5)
+            assert not reply.done() and service.store.pending_turn()
+            assert service.store.thread_summary()["title"] == "Warehouse Simulation"
+            assert service.store.visible_messages()[0].content == WAREHOUSE_REQUEST
+            assert len(requests) == 2
+            title_request = next(body for body in requests if "text" in body)
+            prompt = title_request["input"][-1]["content"]
+            assert "warehouse simulation" in prompt and "existing personal files" not in prompt
+            release.set()
+            assert reply.result(timeout=5) == "Finished"
+            assert service.store.thread_summary()["title"] == "Warehouse Simulation"
+        finally:
+            release.set()
+            service.shutdown()
+
+
 def test_sdk_title_is_accounted_without_streaming_into_chat(tmp_path, make_engine):
     def handle(wire):
         body = json.loads(wire.content)
@@ -357,6 +417,36 @@ def test_sdk_title_is_accounted_without_streaming_into_chat(tmp_path, make_engin
         service.shutdown()
 
 
+def test_recipient_change_stops_inflight_title_without_resending(tmp_path, make_engine):
+    entered, stopped = Event(), Event()
+    requests = []
+
+    async def handle(wire):
+        body = json.loads(wire.content)
+        requests.append(body)
+        if "text" in body:
+            entered.set()
+            try:
+                await asyncio.sleep(30)
+            finally:
+                stopped.set()
+        return httpx.Response(200, content=encode(events(response("Synthetic reply"))),
+                              headers={"content-type": "text/event-stream"})
+
+    engine = make_engine(handle)
+    service = desktop(engine, tmp_path / "chat.json")
+    try:
+        assert service.run("Build a budget tracker") == "Synthetic reply"
+        assert entered.wait(3)
+        engine.set_api_key("another-synthetic-key")
+        assert stopped.wait(3)
+        service.titles.drain()
+        assert len(requests) == 2 and not engine._title_runners
+        assert service.store.thread_summary()["title"] == "Budget Tracker"
+    finally:
+        service.shutdown()
+
+
 def test_next_reply_preempts_slow_tool_free_title_projection(tmp_path, make_engine):
     entered = Event()
     requests = []
@@ -373,7 +463,7 @@ def test_next_reply_preempts_slow_tool_free_title_projection(tmp_path, make_engi
     try:
         assert service.run("Explain Git branches") == "Synthetic reply"
         assert entered.wait(3)
-        title = requests[1]
+        title = next(body for body in requests if "text" in body)
         assert title["text"]["format"]["name"] == "conversation_title"
         assert title["max_output_tokens"] <= 128 and "tools" not in title and not title["store"]
         assert service.run("Show a branch example") == "Synthetic reply"

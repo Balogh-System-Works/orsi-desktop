@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from copy import deepcopy
 import hashlib
 import json
+import logging
 import re
 from pathlib import Path
 from threading import RLock
@@ -307,6 +308,7 @@ class ConversationStore:
         self._archive_revision = 0
         self._saved_signature = None
         self._evidence_head = None
+        self._pending_title = None
         self._settled_ids = set()
         self._provider_ids = set()
         self._staged_turn_id = None
@@ -381,6 +383,7 @@ class ConversationStore:
             self._archive_revision += 1
             self._saved_signature = None
             self._evidence_head = None
+            self._pending_title = None
             self._settled_ids.clear()
             self._provider_ids.clear()
             self._conversation = None
@@ -1152,6 +1155,15 @@ class ConversationStore:
         self._conversation = validated
         self.attachment_store.conversation_id = validated.conversation_id
         self._index_settled(validated)
+        if self._pending_title is not None and self._evidence_head is None:
+            # Only attempt optional metadata after the evidence is durable.
+            origin, title, usage = self._pending_title
+            self._pending_title = None
+            if origin[0] == validated.conversation_id:
+                try:
+                    self.rename_session(origin[0], title, origin=origin, usage=usage)
+                except Exception:
+                    logging.getLogger(__name__).warning("Deferred conversation title could not be saved.")
 
     def _persist_document(self, path, document, value, *, delete_records=()):
         if hasattr(self.attachment_store, "commit_document"):
@@ -1571,7 +1583,10 @@ class ConversationStore:
                     return False
             # Never checkpoint over a turn's pending tool receipts.
             if active and self._evidence_head is not None:
-                return False
+                if origin is None or self._pending_title is not None:
+                    return False
+                self._pending_title = (origin, title, tuple(usage))
+                return True
             proposed = chat.model_copy(update={"title": title,
                 "auxiliary_completions": [*chat.auxiliary_completions, *usage]})
             encoded = proposed.model_dump_json(exclude_none=True)
@@ -1603,7 +1618,10 @@ class ConversationStore:
 
     def thread_summary(self):
         with self._lock:
-            return self._thread_summary(self._conversation)
+            summary = self._thread_summary(self._conversation)
+            if self._pending_title is not None and self._pending_title[0][0] == summary["session_id"]:
+                summary.update(named=True, title=self._pending_title[1])
+            return summary
 
     def thread_sources(self):
         """Only names and capability labels from the current workspace."""

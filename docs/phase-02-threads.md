@@ -189,15 +189,24 @@ and closing leave that order intact. Message times also recover the order
 of archives whose previous open time replaced their update time. Workspace
 names appear beside status and search still matches workspace paths.
 
+Once Desktop saves the first prompt, the sidebar shows a locally derived
+subject while the selected model refines it in the user's language. For
+example, a request to create a workspace and build a warehouse simulation
+starts as **Warehouse Simulation**. The title helper filters setup and
+restrictions from the naming request. The task receives the full prompt.
+If the model copies the opening or a discarded restriction, Desktop uses
+the local subject. A title can remain unavailable without a clear subject.
+
+The separate naming request has no tools and uses up to 1,200 characters
+from both ends of a long prompt. The local model runs before the reply
+under the turn lock with a 64-token limit. Cloud naming can run alongside
+the reply and may use billable tokens. The OpenAI client uses a separate
+transport with the original recipient and shared rate limits.
+
 Automatic names follow the original conversation ID even when a workspace
-change archives the conversation before the title arrives. After the first
-reply, Desktop asks the selected model for a subject and intent in the
-user's language. The separate request has no tools and uses up to 1,200
-characters of the first message, keeping both ends of a long prompt.
-The local model runs under the turn lock with a 64-token limit. Cloud
-requests stay with the original recipient and may use billable tokens.
-If generation fails or copies the opening, Desktop tries a local subject
-phrase. A title can remain unavailable if no suitable phrase is found.
+change archives the conversation before the title arrives. If encrypted
+tool receipts are pending, Desktop displays the name and waits for the
+next successful checkpoint before saving it.
 
 Existing names are preserved. **Suggest title** requests an editable preview
 for an idle thread using the first user message in the current workspace.
@@ -211,6 +220,19 @@ tray restoration before sending Enter. A broader run passed 60 of 65.
 The same five failures reproduced with the original code at `22ce9c7` and
 remain open. They cover hidden sidebar refresh, the encrypted snapshot
 failure fixture, a history write error and two provider error expectations.
+
+### First-message naming verification
+
+All 16 native Windows thread tests passed. A final offscreen run passed
+47 cases covering titles, follow-ups, encrypted evidence and three thread
+scenarios. The sidebar showed **Warehouse Simulation** with local naming
+paused and kept that label after a simulated model returned a restriction.
+A mock cloud stream also confirmed that the name saved before the reply
+finished. These checks used synthetic profiles and no live model calls.
+
+Two rate-limit simulations expected a wait that did not occur in the
+21-request and 32-step scenarios. Both failures also reproduced with the
+original modules from `16f8750`. Their assertions remain unchanged.
 
 ### Visual review
 

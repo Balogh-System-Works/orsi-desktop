@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import CancelledError
 from collections import OrderedDict
+from contextlib import ExitStack
 from hashlib import sha256
 import logging
 import json
@@ -328,6 +329,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             selection_path.parent / "image_generation_v1.json" if selection_path is not None else None)
         self._lock = RLock()
         self._runner = None
+        self._title_runners = set()
         self._websocket_runner = None
         self._text_observer = None
         self._request_cancellation = None
@@ -421,6 +423,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             if key == self._api_key and record_version == self._saved_recipient:
                 return
             runner, self._runner = self._runner, None
+            titles, self._title_runners = self._title_runners, set()
             websocket_runner, self._websocket_runner = self._websocket_runner, None
             self._api_key = key
             self._saved_recipient = record_version
@@ -438,7 +441,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                 self._rate_pacer = self._profile_pacers.setdefault(
                     credential_scope(self.config, record_version), self._rate_pacer)
         try:
-            self._close_runner(runner)
+            self._close_http_runners(runner, titles)
         finally:
             if websocket_runner is not None:
                 websocket_runner.close()
@@ -477,6 +480,12 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         if websocket_runner is not None:
             websocket_runner.cancel()
             websocket_runner.close()
+
+    def _close_http_runners(self, runner, titles):
+        # A failed client shutdown must not strand the other transports.
+        with ExitStack() as cleanup:
+            for client in (runner, *titles):
+                cleanup.callback(self._close_runner, client)
 
     @staticmethod
     def _close_runner(runner):
@@ -706,12 +715,24 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         return normalize_text_response(self._request(messages, projection_token=cancellation))
 
     def project_title(self, messages, *, cancellation):
-        return normalize_text_response(self._request(messages, projection_token=cancellation, title=True))
+        # The reply runner serializes requests and owns mutable HTTP hooks.
+        # A short-lived title runner shares the recipient and rate ledger only.
+        with self._lock:
+            self._ensure_open()
+            runner = OpenAIRequestRunner()
+            self._title_runners.add(runner)
+        try:
+            return normalize_text_response(self._request(messages, projection_token=cancellation, title_runner=runner))
+        finally:
+            with self._lock:
+                self._title_runners.discard(runner)
+            self._close_runner(runner)
 
     def _request(self, inputs: list[dict], *, tools: list[dict] | None = None,
                  attachment_estimate: int | None = None, count_only: bool = False,
                  image_generation: bool = False, request_phase: str | None = None,
-                 source_messages=None, projection_token=None, title=False) -> dict:
+                 source_messages=None, projection_token=None, title_runner=None) -> dict:
+        title = title_runner is not None
         projection = projection_token is not None
         with self._lock:
             self._ensure_open()
@@ -738,9 +759,14 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             if recipient != self.processing_recipient() or pacer is not self._rate_pacer:
                 raise CloudInferenceError("The cloud connection changed while preparing the request. Try again.",
                                           code=CloudErrorCode.AUTHENTICATION)
-            if self._runner is None:
-                self._runner = OpenAIRequestRunner()
-            runner = self._runner
+            if title:
+                if title_runner not in self._title_runners:
+                    raise recipient_changed()
+                runner = title_runner
+            else:
+                if self._runner is None:
+                    self._runner = OpenAIRequestRunner()
+                runner = self._runner
         wire_guard = openai_wire_guard(api_key)
         contract = CHAT_CONTRACTS[profile.id]
         body: dict[str, Any] = {
@@ -1185,8 +1211,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                 pacer.settle(reservation)
 
         async def suggestion_request():
-            # The runner serializes SDK hooks and rate reservations. Cancel only
-            # this operation, including during quota waits or a hung first byte.
+            # Cancel only this operation, including during quota waits or a hung first byte.
             task = asyncio.create_task(request())
             try:
                 while not task.done():
@@ -1349,12 +1374,13 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             self._last_input_usage = None
             self.last_attachment_capacity = None
             runner, self._runner = self._runner, None
+            titles, self._title_runners = self._title_runners, set()
             websocket_runner, self._websocket_runner = self._websocket_runner, None
             self._api_key = ""
             self._text_observer = None
             self._request_cancellation = None
         try:
-            self._close_runner(runner)
+            self._close_http_runners(runner, titles)
         finally:
             if websocket_runner is not None:
                 websocket_runner.close()

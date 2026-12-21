@@ -632,7 +632,7 @@ class ConversationService:
         source = cancellation_source or CancellationSource()
         self._turn_result = None
         turn_id = None
-        title_job = None
+        local_title = None
         answer = None
         auxiliary = []
         self._auxiliary_completions = auxiliary
@@ -823,7 +823,7 @@ class ConversationService:
                                                                    processing_scope=processing_scope)
                 if self.titles is not None and _resume_turn_id is None and not live_delegated:
                     try:
-                        title_job = self.titles.prepare(turn_id, text)
+                        local_title = self.titles.prepare(turn_id, text)
                     except Exception:
                         log.warning("Skipped optional conversation title.")
                 if admission_observer is not None:
@@ -831,6 +831,8 @@ class ConversationService:
                         admission_observer()
                     except Exception:
                         log.warning('The submitted-turn notification could not be delivered.')
+                if local_title is not None and not source.token.is_cancelled:
+                    local_title()
                 self._context_measurement = None
                 self._active_turn_id = turn_id
                 self._turn_result = None
@@ -1042,15 +1044,7 @@ class ConversationService:
             except Exception:
                 log.warning("Conversation state could not be refreshed after the turn ended.")
             finally:
-                try:
-                    # Release the shared provider only after the reply stream
-                    # and evidence have settled. Never retry a failed reply.
-                    if title_job is not None and committed:
-                        title_job(allow_model=turn_error is None and not source.token.is_cancelled)
-                except Exception:
-                    log.warning("Skipped optional conversation title.")
-                finally:
-                    self._run_lock.release()
+                self._run_lock.release()
 
     @staticmethod
     def _outcome_for_error(error):

@@ -19,7 +19,8 @@ Read the whole message. Identify the underlying task and its specific subject.
 Write a natural noun phrase in the user's language, at most 28 characters including
 spaces. Never copy the opening words or use a truncated sentence. For example,
 "Can you help me figure out why my app goes blank when I change tabs?" becomes
-"Tab switching flicker". Ignore greetings and setup instructions. No generic
+"Tab switching flicker". Name the main deliverable or problem. Ignore workspace
+setup, implementation checklists, progress reporting and restrictions. No generic
 labels, prefixes, quotes, emoji, trailing punctuation, paths or private identifiers.
 If there is no clear subject return {"title":null}."""
 
@@ -43,7 +44,12 @@ def _clean(value):
 
 def _excerpt(text):
     # Keep the actual request when a long message starts with background.
-    return text if len(text) <= 1200 else text[:597] + "\n…\n" + text[-600:]
+    if len(text) <= 1200:
+        return text
+    # A severed word can look like a new subject in the local fallback.
+    head = re.sub(r"\S+$", "", text[:597]) if not text[597].isspace() else text[:597]
+    tail = re.sub(r"^\S+", "", text[-600:]) if not text[-601].isspace() else text[-600:]
+    return (head or text[:597]) + "\n…\n" + (tail or text[-600:])
 
 
 def _clipped(title, text):
@@ -64,6 +70,38 @@ _FILLER = frozenset("""
 """.split())
 
 
+_CONSTRAINT = re.compile(
+    r"^(?:do not|don't|never|avoid|without|must not|keep (?:all |everything)|"
+    r"use .+ only\b|work through\b|report progress\b|(?:create|make) (?:a |the )?(?:workspace|folder|directory)\b)",
+    re.I,
+)
+_DELIVERABLE = re.compile(
+    r"\b(?:build|develop|design|create|implement|make|write)\s+"
+    r"(?:(?:a|an|the|complete|fully|functional|local|new|simple|small|working|standalone|full)\s+)*"
+    r"([\w+#'-]+(?:\s+[\w+#'-]+){0,5}?)"
+    r"(?=\s+(?:app|application|using|with|for|that|in|which|to)\b|[,.!?;:\n]|$)", re.I,
+)
+
+
+def _focus(text):
+    """Keep the request when setup and operating constraints surround it."""
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text)
+    primary = [part for part in parts if part.strip() and not _CONSTRAINT.match(part.strip())]
+    return " ".join(primary) if primary and len(primary) < len(parts) else text
+
+
+def _deliverable(text):
+    """Prefer what the user wants built over setup or implementation details."""
+    for match in _DELIVERABLE.finditer(text):
+        subject = match[1].strip()
+        if len(subject.split()) == 1 and re.match(r"\s+(?:app|application)\b", text[match.end():], re.I):
+            subject += " app"
+        name = _clean(" ".join(w[:1].upper() + w[1:] for w in subject.split()))
+        if len(name.split()) >= 2 and len(name) <= 28 and not _clipped(name, text):
+            return name
+    return ""
+
+
 def _subject(text):
     """Choose a whole topical phrase from across the request without model access."""
     phrases = []
@@ -82,14 +120,13 @@ def _subject(text):
                 phrase.pop(0)
     if not phrases:
         return ""
-    # Prefer specific multiword subjects. Break ties toward the actual ask
-    # at the end of a message that also supplies background.
-    best = max(reversed(phrases), key=lambda p: min(3, len(p.split())))
+    best = max(phrases, key=lambda p: min(3, len(p.split())))
     return _clean(best[:1].upper() + best[1:])
 
 
 def _fallback(text):
     """Derive a subject locally when the model cannot return a usable name."""
+    text = _focus(text)
     # Keep prose around Markdown links and inline code. A URL or a code
     # delimiter anywhere in the first line used to invalidate the whole name.
     text = re.sub(r"\[([^\]\n]+)\]\([^\n)]*\)", r"\1", text)
@@ -99,6 +136,9 @@ def _fallback(text):
     text = text.replace("\x60", "").strip().lstrip("#* ").strip()
     text = re.sub(r"^/(?:goal|sources)\s+", "", text, flags=re.I)
     text = re.sub(r"^(?:/image |/ui |please |kérlek,? )", "", text, flags=re.I)
+    deliverable = _deliverable(text)
+    if deliverable:
+        return deliverable
     text = re.sub(r"^(?:help me understand|explain) how (.+) works?$", r"Understanding \1", text, flags=re.I)
     text = re.sub(r"^(?:help me understand|explain|investigate|tell me|segíts megérteni|magyarázd el)"
                   r",?\s+(?:(?:how|why|the|hogyan|működik)\s+)*", "", text, flags=re.I)
@@ -118,6 +158,8 @@ def navigation_title(record):
     title = record["title"]
     if record.get("named") or title == "New conversation":
         return title
+    if record.get("preview"):
+        return record["preview"]
     if contains_credential(title, commentary=True):
         return "Private conversation"
     subject = _fallback(title)
@@ -146,6 +188,7 @@ class ConversationTitles:
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="orsi-title")
         self._current = None
         self._last_origin = None
+        self.preview = None
         self._closed = False
 
     def yield_to_reply(self):
@@ -154,6 +197,7 @@ class ConversationTitles:
 
     def stop(self):
         self._closed = True
+        self.preview = None
         self.yield_to_reply()
         self._pool.shutdown(wait=False, cancel_futures=True)
 
@@ -162,7 +206,7 @@ class ConversationTitles:
         self.changed = None
         self.thread_named = None
 
-    def _projector(self, *, explicit=False):
+    def _projector(self):
         validate_bound_recipient(self.inference)
         recipient = capture_recipient(self.inference)
         backend = getattr(self.inference, "follow_up_backend", self.inference)
@@ -170,7 +214,7 @@ class ConversationTitles:
         local = (getattr(self.inference, "mode", None) == "local"
                  and getattr(backend, "supports_local_titles", False) is True)
         if local:
-            project = partial(self._local_title, backend, explicit=explicit)
+            project = partial(self._local_title, backend)
         return recipient, project, local
 
     def prepare(self, turn_id, text):
@@ -182,23 +226,19 @@ class ConversationTitles:
         recipient, project, local = self._projector()
         self._last_origin = origin
         self._current = CancellationSource()
+        # Available to the sidebar on admission, even during cold model startup.
+        subject = self._suggest(text, recipient, None, self._current.token, [], allow_model=False)
+        self.preview = (origin[0], subject or "New conversation")
         generate = partial(self._generate, origin, text, recipient, project, self._current.token)
-        if callable(project):
-            def after_reply(*, allow_model):
-                if not self._closed and self.store.title_origin(turn_id) == origin:
-                    if local:
-                        # The turn still owns the service lock. Never let a
-                        # background job re-enter the single-user local model.
-                        generate(allow_model=allow_model)
-                    else:
-                        self._pool.submit(generate, allow_model=allow_model)
-            return after_reply
-        self._pool.submit(generate, allow_model=False)
+        if local:
+            # Run before the reply on its worker, under the service lock.
+            return partial(generate, allow_model=True)
+        self._pool.submit(generate, allow_model=callable(project))
 
     def suggest(self, text):
         """Explicit suggestion under the service lock. Only the user saves it."""
         self.yield_to_reply()
-        recipient, project, _ = self._projector(explicit=True)
+        recipient, project, _ = self._projector()
         self._current = CancellationSource()
         usage = []
         identity = self.store.session_id
@@ -209,13 +249,12 @@ class ConversationTitles:
             if usage:
                 self.store.record_auxiliary_completions(usage, session_id=identity)
 
-    def _local_title(self, backend, messages, *, cancellation, explicit):
+    def _local_title(self, backend, messages, *, cancellation):
         from app.conversation.context import count_message_tokens
         from app.inference.summary_request import task_summary_request
 
         if (self._closed or cancellation.is_cancelled or self.inference.mode != "local"
                 or getattr(self.inference, "follow_up_backend", self.inference) is not backend
-                or (not explicit and not getattr(backend, "is_loaded", True))
                 or count_message_tokens(backend, messages) + 64 > backend.context_length):
             return ""
         with task_summary_request(64):
@@ -226,6 +265,7 @@ class ConversationTitles:
         if self._closed or not text or contains_credential(text, commentary=True) or sensitive(text):
             return ""
         text = _excerpt(text)
+        focus = _focus(text)
         title = ""
         if allow_model and not token.is_cancelled:
             try:
@@ -233,12 +273,13 @@ class ConversationTitles:
                     validate_bound_recipient(self.inference)
                     response = auxiliary_response(self.inference, [
                         {"role": "system", "content": _POLICY},
-                        {"role": "user", "content": text},
+                        {"role": "user", "content": focus},
                     ], usage.extend, respond=partial(project, cancellation=token))
                     title = _parse(response)
             except Exception:
                 log.info("Optional title unavailable.")
-        if not title or _clipped(title, text):
+        if (not title or _clipped(title, text) or title.casefold() == focus.strip().casefold()
+                or (title.casefold() in text.casefold() and title.casefold() not in focus.casefold())):
             title = _fallback(text)
         if (self._closed or not title or _clipped(title, text)
                 or contains_credential(title, commentary=True) or sensitive(title)):

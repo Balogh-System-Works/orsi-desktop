@@ -540,6 +540,44 @@ def test_reopen_long_thread_pages_display_and_keeps_full_context(tmp_path):
         assert not view.earlier_messages.isVisible()
 
 
+def test_warehouse_subject_visible_while_local_title_and_reply_are_pending(tmp_path, monkeypatch):
+    from threading import Event
+    from app.inference.summary_request import summary_token_limit
+    from tests.test_conversation_titles import WAREHOUSE_REQUEST
+
+    started, release = Event(), Event()
+    reply = Independent.respond
+
+    def respond(self, messages):
+        if summary_token_limit() is None:
+            return reply(self, messages)
+        started.set()
+        assert release.wait(15)
+        return '{"title":"existing personal files"}'
+
+    monkeypatch.setattr(Independent, "supports_local_titles", True, raising=False)
+    monkeypatch.setattr(Independent, "respond", respond)
+    with desktop(tmp_path, encrypted=True) as owner:
+        host = owner.threads
+        host.new_thread()
+        view = owner.window
+        view.follow_up_toggle.setChecked(False)
+        view.input.setPlainText(WAREHOUSE_REQUEST)
+        view.submit()
+        key = view.service.store.session_id
+        try:
+            until(lambda: started.is_set() and host.records[key].get("preview") == "Warehouse Simulation")
+            current = host.left.items.currentItem()
+            assert "Warehouse Simulation" in current.data(Qt.ItemDataRole.AccessibleTextRole)
+            assert not view.inference.local.inputs
+        finally:
+            release.set()
+        until(lambda: host.records[key]["named"] and view.runtime.partial_text)
+        assert host.records[key]["title"] == "Warehouse Simulation"
+        view.inference.local.release.set()
+        until(lambda: view.thread is None)
+
+
 def test_contextual_local_name_and_explicit_preview_preserve_history(tmp_path, monkeypatch):
     from app.inference.summary_request import summary_token_limit
     from app.ui.threads import QInputDialog
@@ -560,7 +598,9 @@ def test_contextual_local_name_and_explicit_preview_preserve_history(tmp_path, m
         prompt = "I have a question for you. Why are my calendar events disappearing after sync?"
         view = send(owner, prompt)
         key = view.service.store.session_id
-        assert not calls and not host.left.suggest.isEnabled()
+        assert len(calls) == 1 and not host.left.suggest.isEnabled()
+        until(lambda: host.records[key]["named"])
+        assert view.thread.isRunning() and host.records[key]["title"] == "Missing calendar entries"
         view.inference.local.release.set()
         until(lambda: view.thread is None and host.records[key]["named"])
         assert host.records[key]["title"] == "Missing calendar entries"
