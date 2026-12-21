@@ -342,11 +342,15 @@ class ConversationStore:
             self.history_only = self._thread_record and any(t.voice_task for t in self._conversation.turns)
             self._index_settled(self._conversation)
             self._recover_evidence(start_fresh=start_fresh)
+            # Opening and closing a view are not conversation activity. Only
+            # advance the revision here if recovery actually changes history.
+            recovered = self._evidence_head is not None
             # A prior process never resumes or replays an unfinished turn.
             for turn in self._conversation.turns:
                 if turn.outcome is None:
                     if preserve_pending and turn is self._conversation.turns[-1] and turn.goal is not None:
                         continue  # The runtime must validate its committed safe boundary before resuming.
+                    recovered = True
                     if turn.goal is not None:
                         turn.goal = finish_goal(turn.goal, completed=False)
                     turn.outcome = AgentRunResult(status=AgentRunStatus.INTERNAL_FAILURE,
@@ -358,7 +362,7 @@ class ConversationStore:
                         content=self._stopped_text(turn.outcome), stopped=True))
             self._conversation.session_status = "active"
             self.attachment_store.conversation_id = self._conversation.conversation_id
-            self._save()
+            self._commit(self._conversation, touch=recovered)
 
     def __getattribute__(self, name):
         if name == "_conversation":
@@ -992,7 +996,7 @@ class ConversationStore:
         with self._lock:
             proposed = self._conversation.model_copy(deep=True)
             proposed.session_status = "closed"
-            self._commit(proposed)
+            self._commit(proposed, touch=False)
 
     @staticmethod
     def _turn(conversation: Conversation, turn_id: str) -> TurnRecord:
@@ -1114,8 +1118,9 @@ class ConversationStore:
         self._save_with_display_capacity(self.path, self._conversation.conversation_id, save)
         self._evidence_head = head
 
-    def _commit(self, proposed: Conversation, *, delete_records=(), optional_replay_tail=None) -> None:
-        proposed.updated_at = _now()
+    def _commit(self, proposed: Conversation, *, delete_records=(), optional_replay_tail=None, touch=True) -> None:
+        if touch:
+            proposed.updated_at = _now()
         encoded = proposed.model_dump_json(exclude_none=True)
         size = len(encoded.encode("utf-8"))
         if optional_replay_tail is not None and size > _MAX_CONVERSATION_BYTES:
@@ -1585,6 +1590,7 @@ class ConversationStore:
     def _thread_summary(cls, document):
         last = document.turns[-1] if document.turns else None
         return {**cls._session_summary(document), "named": bool(document.title), "directory": document.working_directory,
+                "activity_at": document.messages[-1].timestamp if document.messages else document.created_at,
                 "status": str(last.outcome.status) if last and last.outcome else ("interrupted" if last else "idle")}
 
     def thread_summary(self):
@@ -1636,6 +1642,10 @@ class ConversationStore:
                               title=value.get("title"))
         summary = cls._session_summary(header)
         summary["named"] = bool(header.title)
+        # Older Desktop versions also touched updated_at on every open/close.
+        messages = value["messages"]
+        activity = messages[-1].get("timestamp") if messages and isinstance(messages[-1], dict) else value.get("created_at")
+        summary["activity_at"] = activity if isinstance(activity, str) else header.updated_at
         directory = value.get("working_directory")
         summary["directory"] = directory if isinstance(directory, str) else None
         turns = value.get("turns")
@@ -1782,6 +1792,3 @@ class ConversationStore:
             raise TurnHistoryError(
                 "Saved voice-task state can be viewed but cannot be continued in this version. "
                 "Start a new conversation; saved history was preserved.")
-
-    def _save(self) -> None:
-        self._commit(self._conversation)

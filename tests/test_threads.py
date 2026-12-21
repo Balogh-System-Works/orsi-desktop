@@ -60,6 +60,7 @@ def desktop(tmp_path, *, tools=False, encrypted=False):
             store = services[0].store.open_thread(identity) if services else ConversationStore(
                 profile_session.storage_path("state/conversation_v1/conversation.json"))
             service = ConversationService(agent.model if agent else engine, store, agent_runtime=agent,
+                                          automatic_titles=True,
                                           portable_root=root if agent else None)
             service.profile_session = profile_session
             service.workstation_thread = True
@@ -173,7 +174,23 @@ def test_thread_navigation_keeps_native_window(tmp_path):
         assert second.input.toPlainText() == "Second draft"
 
 
-def test_switch_stream_bound_detach_and_cancel(tmp_path):
+def thread_groups(host):
+    items = host.left.items
+    groups = {}
+    for index in range(items.count()):
+        item = items.item(index)
+        if item.isHidden():
+            continue
+        key = item.data(Qt.ItemDataRole.UserRole)
+        if not key:
+            section = item.data(Qt.ItemDataRole.AccessibleTextRole)
+            groups[section] = []
+        else:
+            groups[section].append(key)
+    return groups
+
+
+def test_switch_concurrent_streams_detach_and_cancel(tmp_path):
     with desktop(tmp_path) as owner:
         host = owner.threads
         project = tmp_path / "Field notes"
@@ -188,7 +205,7 @@ def test_switch_stream_bound_detach_and_cancel(tmp_path):
         assert first.runtime.partial_text != second.runtime.partial_text
         assert "release notes" not in second.inference.local.inputs[0]
         assert host.active == 2 and other != key and first.worker.run_id != second.worker.run_id
-        assert host.right.fields["Active"].text() == "2 / 2"
+        assert host.right.fields["Active"].text() == "2"
         shot(owner, "concurrent")
         second.history_button.click()
         assert not host.left.isVisible() and host.right.isVisible()
@@ -201,11 +218,19 @@ def test_switch_stream_bound_detach_and_cancel(tmp_path):
         shot(owner, "threads")
         second.inspect_button.click()
         second.new_session_button.click()
-        third = owner.window
-        third.input.setPlainText("Keep this draft")
-        third.submit()
-        assert third.thread is None and third.input.toPlainText() == "Keep this draft"
-        assert not third.inference.local.inputs
+        third = send(owner, "Explain `merge` conflicts")
+        latest = third.service.store.session_id
+        assert host.active == 3 and host.right.fields["Active"].text() == "3"
+        assert len({view.worker.run_id for view in (first, second, third)}) == 3
+        until(lambda: host.records[latest]["named"])
+        assert host.records[latest]["title"] == "Merge conflicts"
+        assert thread_groups(host) == {"Active": [latest, other, key]}
+        host.new_thread()
+        fourth = owner.window
+        draft = fourth.service.store.session_id
+        fourth.input.setPlainText("Keep this draft")
+        assert thread_groups(host) == {"Active": [latest, other, key], "Inactive": [draft]}
+        shot(owner, "grouped")
         sampler = host.sampler
         before = monotonic()
         items = host.left.items
@@ -216,22 +241,27 @@ def test_switch_stream_bound_detach_and_cancel(tmp_path):
         assert first.chat.stream_preview.text() == first.runtime.partial_text
         workers = first.worker, second.worker
         first.close()
-        assert not first.isVisible() and first.thread.isRunning() and second.thread.isRunning()
+        assert not first.isVisible() and all(v.thread.isRunning() for v in (first, second, third))
         owner.activate()
         assert owner.window is first and workers == (first.worker, second.worker)
         first.cancel_current_task()
         until(lambda: first.thread is None)
         assert first.inference.local.stopped.is_set() and not second.inference.local.stopped.is_set()
+        assert thread_groups(host) == {"Active": [latest, other], "Inactive": [key, draft]}
+        third.inference.local.release.set()
+        until(lambda: third.thread is None)
         second.inference.local.release.set()
         until(lambda: second.thread is None)
+        assert thread_groups(host) == {"Inactive": [other, latest, key, draft]}
         assert other in host.unread
         shot(owner, "unread")
         host.select(other)
         assert owner.window is second and other not in host.unread
         assert "Draft 2" in second.service.store.messages()[-1]["content"]
         assert "Draft 2" not in str(first.service.store.messages())
-        host.select(third.service.store.session_id)
-        assert third.input.toPlainText() == "Keep this draft"
+        host.select(draft)
+        assert fourth.input.toPlainText() == "Keep this draft"
+        assert thread_groups(host) == {"Inactive": [other, latest, key, draft]}
 
 
 @pytest.mark.parametrize("switch", [True, False])
@@ -269,6 +299,7 @@ def test_competing_approvals(tmp_path):
         one, two = first.service.agent_runtime, second.service.agent_runtime
         assert one.executor is two.executor and one.approval_manager is not two.approval_manager
         x, y = first.runtime.pending_approval.approval_id, second.runtime.pending_approval.approval_id
+        assert thread_groups(host) == {"Active": [second.service.store.session_id, first.service.store.session_id]}
         assert x != y and not a.exists() and not b.exists()
         with pytest.raises((LookupError, ValueError)):
             one.resolve_approval(y, True)
@@ -277,6 +308,7 @@ def test_competing_approvals(tmp_path):
         second.close()
         owner.activate()
         assert second._approval_panel._record.approval_id == y
+        until(second._approval_panel.hasFocus, 5)
         QTest.keyClick(second._approval_panel, Qt.Key.Key_Return)
         until(lambda: second.thread is None)
         assert b.read_bytes() == b"Draft 2\n" and not a.exists()
@@ -506,6 +538,51 @@ def test_reopen_long_thread_pages_display_and_keeps_full_context(tmp_path):
             until(lambda: view.thread is None)
             assert shown()[:-2] == [m.content for m in messages[-count:]]
         assert not view.earlier_messages.isVisible()
+
+
+def test_archived_title_arrives_after_workspace_change_without_reordering(tmp_path, monkeypatch):
+    from threading import Event
+    from app.conversation.titles import ConversationTitles
+
+    release = Event()
+    generate = ConversationTitles._generate
+
+    def delayed(self, *args, **kwargs):
+        if release.wait(20):
+            generate(self, *args, **kwargs)
+
+    monkeypatch.setattr(ConversationTitles, "_generate", delayed)
+    with desktop(tmp_path, encrypted=True) as owner:
+        host = owner.threads
+        host.new_thread()
+        view = send(owner, "Explain [cloud costs](https://example.test/guide)")
+        key = view.service.store.session_id
+        try:
+            view.inference.local.release.set()
+            until(lambda: view.thread is None)
+            assert not host.records[key]["named"]
+            project = tmp_path / "Research"
+            project.mkdir()
+            view.service.new_session(preserve_history=True, directory=project)
+            view._show_new_scope()
+            new = view.service.store.session_id
+            order = thread_groups(host)
+            assert order["Inactive"][:2] == [new, key]
+        finally:
+            release.set()
+        until(lambda: host.records[key]["named"], 5)
+        assert host.records[key]["title"] == "Cloud costs"
+        assert not host.records[new]["named"] and thread_groups(host) == order
+        host.left.search.setText("research")
+        assert thread_groups(host) == {"Inactive": [new]}
+        host.left.search.clear()
+        before = host.records[key]["updated_at"]
+        host.select(key)
+        assert owner.window.service.store.session_id == key
+        assert host.records[key]["updated_at"] == before and thread_groups(host) == order
+        host.release_current()
+        until(lambda: all(v.service.store.session_id != key for v in host.views))
+        assert host.records[key]["updated_at"] == before and thread_groups(host) == order
 
 
 def test_search_release_and_continue_encrypted_thread(tmp_path):

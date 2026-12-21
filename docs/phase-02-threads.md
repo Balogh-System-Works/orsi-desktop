@@ -40,8 +40,8 @@ under state/phase02 and will be removed. Expected scratch below 100 MiB.
   owns manual review state. Share the profile's journaled executor across
   separately composed runtimes. Its existing locked admission excludes
   concurrent mutations, caps parallel reads and retains poison/replay checks.
-  Never construct a second recovery journal over live calls. Bound concurrent
-  turns at two, independent of how many conversations are saved.
+  Never construct a second recovery journal over live calls. The original
+  two-turn limit was removed in the navigation follow-up below.
 - The active store historically snapshots to archives on replacement. Open
   additional conversations on their own canonical archive path. Keep existing
   title rules, attachment identity, evidence handling, scope checks, recovery
@@ -91,8 +91,9 @@ is 84 including the baseline, failed attempts and reruns.
 | Inspector | `app/ui/observability.py` reads Windows system-time deltas, physical RAM, application-volume free space and runtime state. One sampler survives selection. Thread data comes from actual worker phases, the context gauge, recorded request totals and measured cached input. No missing reading is treated as an observed zero. The sources list is a short projection of draft and saved files, skills, delivered references and successful capability names. |
 | Verification | `tests/test_threads.py` uses temporary installations, profiles, scripted models, synthetic documents, real capability approval and execution, Windows Qt and a temporary Git repository. This document records integration, implementation and verification. |
 
-Two foreground turns can execute at once, including turns awaiting approval.
-A third request keeps its draft. The existing executor permits bounded parallel
+Desktop admits one turn per thread with no fixed limit across threads.
+Available memory, provider quotas and local model capacity still apply.
+The existing executor permits bounded parallel
 reads. A write conflicts with another active capability and receives a busy
 result. No automatic replay is introduced. Durable interrupted records and
 uncertain operations retain existing evidence and review gates. A verified
@@ -177,6 +178,30 @@ latency for every archive.
 All 13 Windows thread cases and 35 focused offscreen cases passed. The
 encrypted paging test checks message order, revision changes, draft
 retention, continued access to the first message and paging after a reply.
+
+### Follow-up on concurrent threads and navigation
+
+The sidebar lists **Active** threads first, including approvals, running
+turns, stopping turns and answer visualizations. **Inactive** includes idle
+drafts, finished conversations and saved history. Each group sorts by the
+latest message, using creation time for empty threads. Opening, renaming
+and closing leave that order intact. Message times also recover the order
+of archives whose previous open time replaced their update time. Workspace
+names appear beside status and search still matches workspace paths.
+
+Automatic first-message names follow the original conversation ID even
+when a workspace change archives the conversation before the title arrives.
+The local fallback can use surrounding prose when a prompt includes links
+or inline code. Manual names take precedence. Opening a saved thread does
+not send history to a model for renaming.
+
+All 14 native Windows thread tests passed, including three simultaneous
+scripted streams. All 27 title cases and three overlapping thread cases
+passed offscreen. The approval test now waits for keyboard focus after
+tray restoration before sending Enter. A broader run passed 60 of 65.
+The same five failures reproduced with the original code at `22ce9c7` and
+remain open. They cover hidden sidebar refresh, the encrypted snapshot
+failure fixture, a history write error and two provider error expectations.
 
 ### Visual review
 

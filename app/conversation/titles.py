@@ -40,6 +40,14 @@ def _clean(value):
 
 def _fallback(text):
     """Keep whole subject words in the original language on single-user local engines."""
+    # Keep prose around Markdown links and inline code. A URL or a code
+    # delimiter anywhere in the first line used to invalidate the whole name.
+    text = re.sub(r"\[([^\]\n]+)\]\([^\n)]*\)", r"\1", text)
+    text = re.sub(r"\S*://\S+|<[^>\n]*>", " ", text)
+    text = re.sub(r"\x60{3}.*?(?:\x60{3}|$)", " ", text, flags=re.S)
+    text = re.sub(r"\x60[^\x60\n]*[\\/][^\x60\n]*\x60", " ", text)
+    text = text.replace("\x60", "").strip().lstrip("#* ").strip()
+    text = re.sub(r"^/(?:goal|sources)\s+", "", text, flags=re.I)
     text = re.split(r"[\n!?。！？]|\.(?:\s|$)", text, maxsplit=1)[0].strip()
     text = re.sub(r"^(?:/image |/ui |please |kérlek,? )", "", text, flags=re.I)
     text = re.sub(r"^(?:help me understand|explain) how (.+) works?$", r"Understanding \1", text, flags=re.I)
@@ -93,6 +101,7 @@ class ConversationTitles:
     def __init__(self, inference, store):
         self.inference, self.store = inference, store
         self.changed = None
+        self.thread_named = None
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="orsi-title")
         self._current = None
         self._last_origin = None
@@ -110,6 +119,7 @@ class ConversationTitles:
     def drain(self):
         self._pool.shutdown(wait=True, cancel_futures=True)
         self.changed = None
+        self.thread_named = None
 
     def prepare(self, turn_id, text):
         if self._closed or not text:
@@ -154,7 +164,10 @@ class ConversationTitles:
             if (self._closed or not title or contains_credential(title, commentary=True)
                     or getattr(self.inference, "contains_cloud_credential", lambda _: False)(title)):
                 return
-            if self.store.rename_session(origin[0], title, origin=origin, usage=usage) and self.changed:
-                self.changed()
+            if self.store.rename_session(origin[0], title, origin=origin, usage=usage):
+                if self.thread_named:
+                    self.thread_named(origin[0], title)
+                elif self.changed:
+                    self.changed()
         except Exception:
             log.warning("Optional conversation title could not be saved.")

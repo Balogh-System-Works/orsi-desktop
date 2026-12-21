@@ -220,6 +220,16 @@ def test_failed_projection_keeps_a_readable_local_title(tmp_path, invalid):
         service.shutdown()
 
 
+def test_markdown_subjects_keep_words_without_links_or_code_blocks():
+    from app.conversation.titles import navigation_title
+    assert _fallback("Explain `merge` conflicts") == "Merge conflicts"
+    assert _fallback("/goal Review [expenses](https://example.test/expenses)") == "Review expenses"
+    assert _fallback("Debug `C:\\private\\report.py` startup") == "Debug startup"
+    assert _fallback("Fix the parser ```python\nprivate_value = 10") == "Fix the parser"
+    assert navigation_title({"title": "Explain `merge` conflicts"}) == "Merge conflicts"
+    assert navigation_title({"title": "My own name", "named": True}) == "My own name"
+
+
 def test_unicode_length_and_formatting():
     assert _parse(json.dumps({"title": "“🚂 " + "o\u030b" * 28 + "!”"})) == "ő" * 28
     assert _parse(json.dumps({"title": "会" * 27 + " 名"})) == ""

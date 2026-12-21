@@ -131,27 +131,38 @@ class Navigation(Rail):
         signature = (groups, current)
         if signature == self.signature:
             return
+        if self.signature and self.signature[0] == groups:
+            # Selection alone never reorders or rebuilds the list.
+            with QSignalBlocker(self.items):
+                for index in range(self.items.count()):
+                    item = self.items.item(index)
+                    if item.data(Qt.ItemDataRole.UserRole) == current:
+                        self.items.setCurrentItem(item)
+                        break
+            self.signature = signature
+            return
         moved = self.signature is None or current != self.signature[1]
         self.signature = signature
         scroll = self.items.verticalScrollBar().value()
         with QSignalBlocker(self.items):
             self.items.clear()
-            for directory, rows in groups:
+            for section, rows in groups:
+                if not rows:
+                    continue
                 heading = QListWidgetItem(self.items)
                 heading.setFlags(Qt.ItemFlag.NoItemFlags)
+                heading.setData(Qt.ItemDataRole.AccessibleTextRole, section)
                 heading.setSizeHint(QSize(180, 39))
-                group = label("", "section")
+                group = label(section, "section")
                 group.setContentsMargins(6, 8, 0, 0)
                 self.items.setItemWidget(heading, group)
-                group.ensurePolished()
-                name = Path(directory).name or directory
-                group.setText(group.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, 171))
-                group.setToolTip("<qt>" + escape(directory) + "</qt>")
-                for identity, title, status, unread in rows:
+                for identity, title, status, unread, directory in rows:
                     item = QListWidgetItem(self.items)
+                    workspace = (Path(directory).name or directory) if directory else ""
+                    detail = f"{status} · {workspace}" if workspace else status
                     item.setData(Qt.ItemDataRole.UserRole, identity)
-                    item.setData(Qt.ItemDataRole.UserRole + 1, (directory + " " + title).casefold())
-                    item.setData(Qt.ItemDataRole.AccessibleTextRole, title + ", " + status)
+                    item.setData(Qt.ItemDataRole.UserRole + 1, ((directory or "No workspace") + " " + title).casefold())
+                    item.setData(Qt.ItemDataRole.AccessibleTextRole, title + ", " + detail)
                     item.setSizeHint(QSize(180, 57))
                     row = QWidget()
                     layout = QVBoxLayout(row)
@@ -161,18 +172,23 @@ class Navigation(Rail):
                     layout.addWidget(name)
                     role = "live" if status == "Running" else (
                         "attention" if status in {"Awaiting approval", "Failed", "Interrupted"} else "caption")
-                    layout.addWidget(label(("●  " if unread else "") + status, role))
+                    caption = label("", role)
+                    layout.addWidget(caption)
                     self.items.setItemWidget(item, row)
                     name.ensurePolished()
-                    name.setText(name.fontMetrics().elidedText(title, Qt.TextElideMode.ElideMiddle, 177))
-                    name.setToolTip("<qt>" + escape(title) + "</qt>")
+                    caption.ensurePolished()
+                    name.setText(name.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 177))
+                    caption.setText(caption.fontMetrics().elidedText(("●  " if unread else "") + detail,
+                                                                  Qt.TextElideMode.ElideRight, 177))
+                    tip = "<qt>" + escape(title) + ("<br>" + escape(directory) if directory else "") + "</qt>"
+                    item.setToolTip(tip)
+                    row.setToolTip(tip)
                     if identity == current:
                         self.items.setCurrentItem(item)
         self.filter()
+        self.items.verticalScrollBar().setValue(scroll)
         if moved and self.items.currentItem():
             self.items.scrollToItem(self.items.currentItem())
-        else:
-            self.items.verticalScrollBar().setValue(scroll)
 
 
 class Inspector(Rail):

@@ -11,7 +11,6 @@ from app.ui.thread_panels import Inspector, Navigation, button, inspector_icon
 from app.ui.workstation import WorkstationRuntime
 
 log = logging.getLogger(__name__)
-MAX_TURNS = 2
 
 
 class GitRead(QRunnable):
@@ -28,6 +27,10 @@ class GitRead(QRunnable):
             pass  # The unlock ended.
 
 
+def is_active(view):
+    return view is not None and (view.runtime.turn is not None or view._visualization_band is not None)
+
+
 def status(view, saved):
     if view:
         runtime = view.runtime
@@ -35,7 +38,7 @@ def status(view, saved):
             return "Stopping"
         if runtime.pending_approval:
             return "Awaiting approval"
-        if runtime.turn or view._visualization_band is not None:
+        if is_active(view):
             return "Running"
         if view.service.store.history_only:
             return "View only"
@@ -48,6 +51,7 @@ def status(view, saved):
 class ThreadCoordinator(QObject):
     """All membership and selection changes occur on the Qt event thread."""
     git_ready = Signal(int, object)
+    thread_named = Signal(str, str)
 
     def __init__(self, owner, preferences):
         super().__init__(owner)
@@ -67,6 +71,7 @@ class ThreadCoordinator(QObject):
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(1)
         self.git_ready.connect(self._receive_git, Qt.ConnectionType.QueuedConnection)
+        self.thread_named.connect(self._receive_title, Qt.ConnectionType.QueuedConnection)
         self.state = JsonStore(preferences.path.parent / "thread_view_v1.json")
         self.records = {}
         try:
@@ -109,6 +114,8 @@ class ThreadCoordinator(QObject):
             self.stack.addWidget(view)
         self.views.append(view)
         view.threads = self
+        if getattr(view.service, "titles", None) is not None:
+            view.service.titles.thread_named = self.thread_named.emit
         view.runtime.admit = lambda: self.can_start(view, resume=True)
         view.runtime.changed.connect(lambda: self._changed(view))
         view.runtime.progress_changed.connect(lambda *_: self.progress(view))
@@ -130,6 +137,17 @@ class ThreadCoordinator(QObject):
         view.app_controls.layout().addWidget(view.inspect_button)
         view.app_controls.setFixedWidth(view.app_controls.width() + 38)
         view.installEventFilter(self)
+
+    def _receive_title(self, identity, title):
+        if self.closed:
+            return
+        # A workspace change may have archived the originating conversation
+        # while its name was being generated. Refresh live stores last so a
+        # newer manual rename wins over any queued notification.
+        record = self.records.get(identity)
+        if record and not record["named"]:
+            self.records[identity] = dict(record, title=title, named=True)
+        self.refresh()
 
     def _sources_changed(self, view):
         if not self.closed and self.owner.window is view and not view._closing:
@@ -182,7 +200,7 @@ class ThreadCoordinator(QObject):
 
     @property
     def active(self):
-        return sum(view.runtime.turn is not None or view._visualization_band is not None for view in self.views)
+        return sum(is_active(view) for view in self.views)
 
     def siblings_busy(self, view):
         return any(other is not view and (other.thread is not None or other._settings_busy
@@ -192,9 +210,7 @@ class ThreadCoordinator(QObject):
     def can_start(self, view, resume=False):
         if self.closed or view is not self.owner.window or self.switching or view._closing:
             return False
-        if self.active >= MAX_TURNS:
-            view._attachment_notice("Two threads are active. Finish or stop one before sending.")
-        elif view.service.store.history_only:
+        if view.service.store.history_only:
             view._attachment_notice("Saved voice tasks are view only. Start a new thread.")
         elif not resume and view.service.pending_task is not None:
             view._attachment_notice("Resume this checkpoint from Threads or start a new thread.")
@@ -375,18 +391,19 @@ class ThreadCoordinator(QObject):
                 view.runtime.failed = False
             view._listed_thread = item["session_id"]
             self.records[item["session_id"]] = item
-        groups = {}
-        for record in sorted(self.records.values(), key=lambda row: row["updated_at"], reverse=True):
+        groups = {"Active": [], "Inactive": []}
+        for record in sorted(self.records.values(), key=lambda row: (row["activity_at"], row["session_id"]), reverse=True):
             key = record["session_id"]
-            directory = record["directory"] or "No workspace"
-            rows = groups.setdefault(directory, [])
-            rows.append((key, navigation_title(record), status(live.get(key), record["status"]), key in self.unread))
+            view = live.get(key)
+            rows = groups["Active" if is_active(view) else "Inactive"]
+            rows.append((key, navigation_title(record), status(view, record["status"]),
+                         key in self.unread, record["directory"]))
         self.left.populate(list(groups.items()), selected)
         self.resume.setVisible(current.service.pending_task is not None)
         self.left.rename.setEnabled(current.thread is None)
         self.left.release.setVisible(current is not self.views[0])
         self.left.release.setEnabled(current.thread is None)
-        self.right.show_values({"Active": f"{self.active} / {MAX_TURNS}", "Runtime": health(self.views)})
+        self.right.show_values({"Active": str(len(groups["Active"])), "Runtime": health(self.views)})
         self.progress(current)
         if current.service.selected_directory != self.directory:
             self.inspect()
