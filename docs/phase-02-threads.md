@@ -157,6 +157,27 @@ checks separate drafts, maximized navigation, restore and tray reattachment.
 After the fix, three focused native cases, 28 offscreen cases and all 12
 thread cases on Windows passed. These runs overlap and used synthetic data.
 
+### Follow-up on slow thread loading
+
+The Desktop view now builds widgets for the latest six messages. **Load
+earlier messages** prepends the next page. The service keeps the full
+conversation and applies the same model context rules as before. The view
+retains loaded pages and drafts when switching away and back. New pages
+start inside the existing window with styling applied before construction
+of the controls.
+
+On native Windows, a synthetic thread with 120 messages took 7.94 seconds
+to open before this change and 1.09 seconds in the final run. A 600-message
+thread took 1.08 seconds. Switching back took 0.05 and 0.13 seconds,
+respectively. These are individual timings from selection through the
+first Qt event processing pass, with a scripted backend, repeated Markdown
+and code blocks. They exclude provider and model startup and do not predict
+latency for every archive.
+
+All 13 Windows thread cases and 35 focused offscreen cases passed. The
+encrypted paging test checks message order, revision changes, draft
+retention, continued access to the first message and paging after a reply.
+
 ### Visual review
 
 Eight local PNGs under `state/phase02-screenshots/` are review deliverables

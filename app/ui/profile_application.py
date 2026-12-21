@@ -384,8 +384,11 @@ class ProfileApplication(QObject):
 
     def make_view(self, runtime_owner, host, error, preferences, *, old=None, legacy=False,
                   locked=False, setup_required=False, message="", section=None):
+        options = {}
+        if self.threads and self.window_factory is MainWindow:
+            options["thread_stack"] = self.threads.stack
         window = self.window_factory(runtime_owner.service, host["hostname"], error,
-                                     runtime_owner.inference, preferences, runtime=runtime_owner)
+                                     runtime_owner.inference, preferences, runtime=runtime_owner, **options)
         if self.tray is not None:
             window.notifications.shared_backend = self.tray
         window.shutdown_completed.connect(self._shutdown_completed)
@@ -583,7 +586,8 @@ class ProfileApplication(QObject):
         self._retired = keep
 
     def eventFilter(self, watched, event):  # noqa: N802
-        closing_desktop = (event.type() == QEvent.Type.Close
+        kind = event.type()
+        closing_desktop = (kind == QEvent.Type.Close
                            and (watched is self.window or self.threads and watched is self.threads.frame)
                            and not watched._closing and not (self.threads and self.threads.closed))
         if closing_desktop and self.tray is not None and not self._quit_requested and not self._shutting_down:
@@ -606,13 +610,13 @@ class ProfileApplication(QObject):
                 self.application.setQuitOnLastWindowClosed(False)
             self.threads.close_all(watched)
         if self._unlock_worker is not None and (
-                watched is self.window and event.type() == QEvent.Type.Close
-                or watched is self.application and event.type() == QEvent.Type.Quit):
+                watched is self.window and kind == QEvent.Type.Close
+                or watched is self.application and kind == QEvent.Type.Quit):
             self._close_after_unlock = True
             self._unlock_worker.cancellation.cancel()
             event.ignore()
             return True
-        if not self._detached and event.type() in {QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
+        if not self._detached and kind in {QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
                             QEvent.Type.Wheel, QEvent.Type.TouchBegin}:
             self.last_activity = monotonic()
         return False

@@ -341,10 +341,15 @@ class MainWindow(QMainWindow):
         inference=None,
         preferences_store=None,
         semantic_progress_enabled=None,
-        *, runtime=None,
+        *, runtime=None, thread_stack=None,
     ):
-        super().__init__()
-        _load_ui_font()
+        super().__init__(thread_stack)
+        if thread_stack is not None:
+            # Embed before building the widget tree to avoid a second full
+            # style and layout pass when the page joins the native frame.
+            self.setWindowFlags(Qt.WindowType.Widget)
+        else:
+            _load_ui_font()
         del hostname
         self.runtime = runtime or WorkstationRuntime(service, inference)
         self.service = self.runtime.service
@@ -369,7 +374,10 @@ class MainWindow(QMainWindow):
         except ValueError:
             self._gui_language_unavailable = True
             prepared = self.language_runtime.prepare("en")
-        self.language_runtime.apply(prepared)
+        if thread_stack is None or self.language_runtime.code != prepared[0]:
+            self.language_runtime.apply(prepared)
+        elif prepared[1] is not None:
+            prepared[1].deleteLater()
         self.theme_controller = ThemeController(self, preferences_store)
         self._greeting_message = self._load_greeting_message()
         self._tool_approval_required = self._load_tool_approval_required()
@@ -441,12 +449,14 @@ class MainWindow(QMainWindow):
         self.runtime.turn_stopped.connect(self._turn_stopped)
 
         self.setObjectName("mainWindow")
+        apply_theme_style(self, _STYLE)
         self.setWindowTitle(ui_text('O.R.S.I'))
         from app.ui.branding import app_icon
         self.setWindowIcon(app_icon())
         self._window_frame = WindowsFrame(self)
-        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint)
+        if thread_stack is None:
+            self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint)
         self.resize(*DEFAULT_WINDOW_SIZE)
         self.setMinimumSize(760, 600)
 
@@ -824,7 +834,6 @@ class MainWindow(QMainWindow):
                                         input_layout=input_layout, send_button=self.send)
 
         self.setCentralWidget(root)
-        apply_theme_style(self, _STYLE)
         _apply_ui_font(self.input)
         self.send.clicked.connect(self.submit)
         QApplication.instance().applicationStateChanged.connect(self._voice_application_state)
@@ -865,7 +874,16 @@ class MainWindow(QMainWindow):
         _apply_greeting_font(self.startup_greeting)
         visible_history = getattr(getattr(service, "store", None), "visible_messages", None)
         if callable(visible_history):
-            self._render_conversation()
+            if getattr(service, "workstation_thread", False):
+                # The runtime owns the full conversation. Build only the
+                # newest page of widgets until earlier pages are requested.
+                page = service.read_session_page(self._view_session_id)
+                self._history_cursor = page["next_cursor"]
+                self._view_paged = self._history_cursor is not None
+                self._render_conversation(page["messages"], message_start=page["message_start"])
+                self.earlier_messages.setVisible(self._view_paged)
+            else:
+                self._render_conversation()
             if self.chat._messages:
                 self._intro_active = False
         self._refresh_directory_composer()
@@ -2696,9 +2714,15 @@ class MainWindow(QMainWindow):
         if self._view_directory_changed:
             return None, None
         store = getattr(self.service, "store", None)
-        history = getattr(store, "visible_messages", None)
-        messages = [] if self._browsing_history else history(current_workspace_only=True) if callable(history) else []
-        latest = self._view_latest if self._browsing_history else messages[-1] if messages else None
+        if self._browsing_history:
+            latest = self._view_latest
+        elif getattr(self.service, "workstation_thread", False):
+            page = self.service.read_session_page(store.session_id, limit=1)
+            latest = page["messages"][-1] if page["latest_in_current_workspace"] and page["messages"] else None
+        else:
+            history = getattr(store, "visible_messages", None)
+            messages = history(current_workspace_only=True) if callable(history) else []
+            latest = messages[-1] if messages else None
         batch = getattr(latest, "question_batch", None)
         if batch is None or latest.role != "assistant" or latest.stopped:
             return None, None
@@ -3547,6 +3571,13 @@ class MainWindow(QMainWindow):
 
     def _load_earlier_history(self):
         if self._history_cursor is not None:
+            if self.threads and not self._browsing_history:
+                # A saved visualization or resumed checkpoint can advance the
+                # revision without going through the normal send callback.
+                self._history_cursor = self.service.store.history_cursor_before(self._history_oldest_key)
+                if self._history_cursor is None:
+                    self.earlier_messages.hide()
+                    return
             self._open_conversation(self._view_session_id, cursor=self._history_cursor)
 
     @Slot(object)

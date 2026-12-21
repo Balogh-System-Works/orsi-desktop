@@ -465,6 +465,49 @@ def test_shared_executor_excludes_conflicting_calls(tmp_path):
     assert result[0].success
 
 
+def test_reopen_long_thread_pages_display_and_keeps_full_context(tmp_path):
+    from tests.test_paged_history import stored_dialogue
+
+    with desktop(tmp_path, encrypted=True) as owner:
+        host = owner.threads
+        store = host.root.store.open_thread()
+        messages = stored_dialogue(26)
+        store._commit(store._conversation.model_copy(update={"messages": messages}))
+        key = store.session_id
+        host.reload_catalog()
+        host.select(key)
+        view = owner.window
+        assert view.service.store.session_id == key
+        assert not view.inference.local.inputs
+
+        def shown():
+            return [str(band._content) for band in view.chat._messages]
+
+        assert shown() == [m.content for m in messages[-6:]]
+        assert view.earlier_messages.isVisible()
+        # A non-chat update can advance the revision between page reads.
+        current = view.service.store
+        current._commit(current._conversation.model_copy(deep=True))
+        view.input.setPlainText("Unsaved draft")
+        view.earlier_messages.click()
+        until(lambda: view.thread is None)
+        assert shown() == [m.content for m in messages[-12:]]
+        host.select(host.root.store.session_id)
+        host.select(key)
+        assert owner.window is view and view.input.toPlainText() == "Unsaved draft"
+        assert shown() == [m.content for m in messages[-12:]]
+        send(owner, "Continue this thread")
+        view.inference.local.release.set()
+        until(lambda: view.thread is None)
+        assert "Message 0." in view.inference.local.inputs[0]
+        assert len(view.service.store.visible_messages()) == len(messages) + 2
+        for count in (18, 24, 26):
+            view.earlier_messages.click()
+            until(lambda: view.thread is None)
+            assert shown()[:-2] == [m.content for m in messages[-count:]]
+        assert not view.earlier_messages.isVisible()
+
+
 def test_search_release_and_continue_encrypted_thread(tmp_path):
     with desktop(tmp_path, encrypted=True) as owner:
         host = owner.threads

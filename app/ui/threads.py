@@ -104,7 +104,8 @@ class ThreadCoordinator(QObject):
 
     def _attach(self, view):
         if view is not self.frame:
-            view.setParent(self.stack, Qt.WindowType.Widget)
+            if view.isWindow() or view.parentWidget() is not self.stack:
+                view.setParent(self.stack, Qt.WindowType.Widget)
             self.stack.addWidget(view)
         self.views.append(view)
         view.threads = self
