@@ -142,7 +142,8 @@ def _worker_result(operation, data):
                 "invalid_search_response": "DuckDuckGo returned an unrecognized page, so results are unknown.",
             }.get(reason)
             if message:
-                raise Error(Code.INACCESSIBLE, message + " Do not repeat this search. If needed, request a known "
+                raise Error(Code.INACCESSIBLE, message + " This response does not establish that web access is disabled. "
+                    "Do not repeat this search. If needed, request a known "
                     "official URL with web.read for separate approval or report the gap.")
         failures = {
             "blocked_url": (Code.PERMISSION_DENIED, "Only public web destinations are allowed."),
@@ -210,6 +211,7 @@ class WebAccess:
 
 class _WebCapability(Capability):
     permission = PermissionClass.READ
+    max_calls_per_batch = 16  # Full native response capacity, independent across turns.
     requires_exact_approval = True
     execution_isolation = ExecutionIsolation.IN_PROCESS_COOPERATIVE
     timeout_seconds = 25.0

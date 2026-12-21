@@ -94,8 +94,8 @@ is 84 including the baseline, failed attempts and reruns.
 Desktop admits one turn per thread with no fixed limit across threads.
 Available memory, provider quotas and local model capacity still apply.
 The shared executor admits independent tools across threads without a fixed
-concurrency cap. Each individual model batch still has a bounded pool for
-parallel reads. No automatic replay is introduced. Durable interrupted records and
+concurrency cap. Each individual filesystem batch still has a bounded pool
+for parallel reads. No automatic replay is introduced. Durable interrupted records and
 uncertain operations retain existing evidence and review gates. A verified
 checkpoint in the workstation requires explicit Resume. Ordinary closed
 conversations reopen for reading and a new user turn. Saved voice tasks remain
@@ -264,6 +264,33 @@ single and batched calls. The incomplete-response case of
 `test_rejected_tool_proposals_never_enter_public_history` failed to raise
 the expected error both here and at `44c94a7`. It remains open and was
 excluded from the final Windows rerun.
+
+### Parallel public web requests
+
+Cloud threads can run independent searches and page reads at the same
+time. There is no shared web worker cap. Each web-only batch can use the
+full native response capacity of 16 tool calls. The model chooses how many
+to submit. Reads that depend on a search result need a later request.
+Mixed tool proposals and repeated identical calls retain serial handling.
+
+Desktop reviews each query or URL separately in proposal order. Approved
+requests start without waiting for later reviews. Worker results return
+to the model in proposal order, including individual denials and failures.
+Each worker keeps its own process, pipes, timeout and cancellation checks.
+Web settings, cloud mode, credential screening, public destination checks
+and exact approval still apply. Changes to required skill references stop
+further dispatch while already approved results are collected.
+
+DuckDuckGo and individual sites can challenge, refuse or rate-limit
+requests. A refusal applies to the reported request. Desktop does not
+automatically retry it or forward a query to another provider.
+
+Verification used simulated public responses. One batch overlapped 16
+searches and six threads overlapped 18. Six Windows worker processes
+returned distinct synthetic results through their own pipes. The final
+64 focused checks also covered denial, cancellation, changed references,
+failure during dispatch and ordered result retention. Live site availability
+was outside these checks.
 
 ### First-message naming verification
 

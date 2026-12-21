@@ -1,6 +1,8 @@
 """Exact tool preparation, approval and journal boundary; no model or task loop."""
 from __future__ import annotations
 import logging, math
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
@@ -213,9 +215,10 @@ class ToolHost:
         deadline_cancellation: _DeadlineCancellationToken,
         activity_observer: Callable[[str], None] | None = None,
         queue_observer: Callable[[str], None] | None = None,
+        web_workers: ThreadPoolExecutor | None = None,
         tool_paths=None,
         delivered_inspections=frozenset(),
-    ) -> _CallOutcome:
+    ) -> _CallOutcome | Future[_CallOutcome]:
         phase_timings = {}
         preparation_started = perf_counter()
         if call.capability not in advertised_names:
@@ -375,6 +378,17 @@ class ToolHost:
                 rejected = rejected.model_copy(update={"metadata": {**rejected.metadata, "authorization_denied": True}})
             return _CallOutcome(result=rejected)
 
+        args = (prepared, authorization, phase_timings, deadline_cancellation, user_cancellation)
+        if web_workers is not None:
+            # Keep review on the turn thread. Only the exact approved request
+            # may overlap the review and network time of later requests.
+            if not read_only or not capability.requires_exact_approval or call.capability not in {"web.search", "web.read"}:
+                raise ValueError("Only independently authorized public web reads may use this pool.")
+            return web_workers.submit(copy_context().run, self._execute_authorized, *args)
+        return self._execute_authorized(*args)
+
+    def _execute_authorized(self, prepared, authorization, phase_timings, deadline_cancellation, user_cancellation):
+        read_only = prepared.request.permission == PermissionClass.READ
         try:
             execution_started = perf_counter()
             result = (self.executor.execute_read(prepared, authorization) if read_only
@@ -384,9 +398,9 @@ class ToolHost:
         except Exception:
             log.exception("Capability result persistence failed unexpectedly.")
             message = "The capability result could not be persisted safely. Review its outcome before retrying."
-            if not (has_external_side_effect(capability.permission) and self.executor.restart_required):
+            if not (has_external_side_effect(prepared.request.permission) and self.executor.restart_required):
                 return _CallOutcome(stop_status=AgentRunStatus.INTERNAL_FAILURE, stop_message=message)
-            result = failure_result(internal_call_id, call.capability, CapabilityFailure(
+            result = failure_result(prepared.request.call_id, prepared.request.capability, CapabilityFailure(
                 code=CapabilityErrorCode.OUTCOME_UNKNOWN, message=message))
         if result.error is not None and result.error.code == CapabilityErrorCode.OUTCOME_UNKNOWN:
             return _CallOutcome(result=result, stop_status=AgentRunStatus.ACTION_OUTCOME_UNKNOWN,

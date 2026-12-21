@@ -462,17 +462,21 @@ class AgentRuntime(ToolHost):
                 return True
             return False
 
-        def check(excerpts=()):
+        def stop_reason(excerpts=()):
             stop = self._stop_status(started, user, deadline)
             if stop is not None:
-                return result(*stop)
+                return stop
             if self._closed.is_set():
-                return result(AgentRunStatus.CANCELLED, "The task runtime was closed.")
+                return AgentRunStatus.CANCELLED, "The task runtime was closed."
             if continuation_guard is not None:
                 blocked = continuation_guard(excerpts) if excerpts else continuation_guard()
                 if blocked:
-                    return result(AgentRunStatus.INCOMPLETE, blocked)
+                    return AgentRunStatus.INCOMPLETE, blocked
             return None
+
+        def check(excerpts=()):
+            stop = stop_reason(excerpts)
+            return result(*stop) if stop is not None else None
 
         def observed_context_budget(messages):
             if usage_boundary is None or usage_scope != (schema_key, definitions, bounded_level):
@@ -938,7 +942,8 @@ class AgentRuntime(ToolHost):
                     report_activity(commentary_observer, NarrativeItem(
                         message_id, response.assistant_text, live_text=response.live_commentary))
                 supplements = [rejected_reads] if rejected_reads is not None else []
-                parallel_reads = self._can_parallelize_reads(operations, advertised, continuation_guard)
+                parallel_web = self._can_parallelize_web(operations, advertised)
+                parallel_reads = parallel_web or self._can_parallelize_reads(operations, advertised, continuation_guard)
                 serial_batch = not parallel_reads and len(operations) > 1
                 stopped = check()
                 if stopped is not None:
@@ -956,33 +961,50 @@ class AgentRuntime(ToolHost):
                     prepared_calls = tuple(zip(response.capability_calls, node_ids, strict=True))
                     batch_persistence = settled_batch_observer is not None
                     batch_started = perf_counter()
-                    report_activity(activity_observer, "Reading requested files…")
+                    report_activity(activity_observer,
+                        "Researching public sources…" if parallel_web else "Reading requested files…")
+                    # The provider protocol already bounds the size of one
+                    # response. There is no shared web pool or per-turn quota.
+                    worker_count = (len(prepared_calls) if parallel_web
+                                    else min(MAX_PARALLEL_READ_WORKERS, len(prepared_calls)))
                     with ThreadPoolExecutor(
-                        max_workers=min(MAX_PARALLEL_READ_WORKERS, len(prepared_calls)),
-                        thread_name_prefix="orsi-read-batch",
+                        max_workers=worker_count,
+                        thread_name_prefix="orsi-web-batch" if parallel_web else "orsi-read-batch",
                     ) as workers:
-                        futures = [workers.submit(
-                            copy_context().run,
-                            self._process_call,
-                            call,
-                            internal_call_id=node_id,
-                            advertised_names=advertised,
-                            session_id=session_id,
-                            turn_id=turn_id,
-                            portable_root=portable_root,
-                            allowed_read_roots=allowed_read_roots,
-                            host_access_policy=host_access_policy,
-                            cancellation=token,
-                            started=started,
-                            user_cancellation=user,
-                            deadline_cancellation=deadline,
-                            activity_observer=None, queue_observer=queued,
-                            tool_paths=tool_paths,
-                        ) for call, node_id in prepared_calls]
+                        options = dict(advertised_names=advertised, session_id=session_id, turn_id=turn_id,
+                            portable_root=portable_root, allowed_read_roots=allowed_read_roots,
+                            host_access_policy=host_access_policy, cancellation=token, started=started,
+                            user_cancellation=user, deadline_cancellation=deadline,
+                            queue_observer=queued, tool_paths=tool_paths)
+                        submissions = []
+                        for call, node_id in prepared_calls:
+                            if parallel_web:
+                                # One approval surface per thread. Start each
+                                # network worker as soon as its review completes.
+                                try:
+                                    # Recheck the same boundaries as serial dispatch.
+                                    # Finish the turn only after collecting in-flight results.
+                                    stop = stop_reason()
+                                    if stop is not None:
+                                        pending = _CallOutcome(stop_status=stop[0], stop_message=stop[1])
+                                    else:
+                                        pending = self._process_call(call, internal_call_id=node_id,
+                                            activity_observer=activity_observer, web_workers=workers, **options)
+                                except Exception:
+                                    # Drain already-started requests and retain their results.
+                                    pending = _CallOutcome(stop_status=AgentRunStatus.INTERNAL_FAILURE,
+                                        stop_message="A web request could not be scheduled. No request was retried.")
+                                submissions.append(pending)
+                                if isinstance(pending, _CallOutcome) and pending.stop_status is not None:
+                                    submissions.extend([_CallOutcome()] * (len(prepared_calls) - len(submissions)))
+                                    break
+                            else:
+                                submissions.append(workers.submit(copy_context().run, self._process_call, call,
+                                    internal_call_id=node_id, activity_observer=None, **options))
                         outcomes = []
-                        for future in futures:
+                        for item in submissions:
                             try:
-                                outcomes.append(future.result())
+                                outcomes.append(item if isinstance(item, _CallOutcome) else item.result())
                             except Exception:
                                 log.exception("Parallel read capability failed unexpectedly.")
                                 outcomes.append(_CallOutcome(
@@ -1153,6 +1175,18 @@ class AgentRuntime(ToolHost):
                         provider_call_id=self._fallback_call_id_factory(), capability=name,
                         arguments=decision["arguments"]),))
         return parsed.model_copy(update={"completion": response.completion})
+
+    def _can_parallelize_web(self, calls, advertised):
+        if (len(calls) < 2 or getattr(self.model, "mode", None) != "cloud"
+                or (self.tool_approval_required and self._approval_requester is None)):
+            return False
+        names = {call.capability for call in calls}
+        if not names <= {"web.search", "web.read"} or not names <= advertised:
+            return False
+        if len({call_fingerprint(call) for call in calls}) != len(calls):
+            return False
+        return all(tool.permission == PermissionClass.READ and tool.requires_exact_approval
+                   for tool in map(self.registry.resolve, names))
 
     def _can_parallelize_reads(self, calls, advertised, continuation_guard):
         if (continuation_guard is not None or len(calls) < 2

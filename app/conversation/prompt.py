@@ -713,9 +713,14 @@ def compact_agent_system_prompt(
         "from other tools. Wait for results before proposing dependent edits or running checks. "
         if "filesystem.edit_text" in capability_names else ""
     )
+    web_batch_guidance = (
+        "Group distinct independent web.search queries and web.read requests for known public URLs "
+        "in a web-only batch. Wait for search results before selecting pages from them. "
+        if _WEB_CAPABILITIES <= set(capability_names) else ""
+    )
     call_guidance = (
         "You may batch up to seven independent filesystem.stat calls in one response when advertised. "
-        f"{read_batch_guidance}{edit_batch_guidance}"
+        f"{read_batch_guidance}{edit_batch_guidance}{web_batch_guidance}"
         "Keep all other tool calls single. Never mix calls with assistant prose. "
         "Keep discovery within the requested scope; reuse settled results unless fresh evidence is needed. "
         if allow_read_batches else
