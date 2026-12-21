@@ -16,7 +16,7 @@ from app.agent.task_completion import CompletionReview
 from app.agent.review_diagnostics import ReviewFailure
 from app.agent.context_diagnostics import ContextRecoveryFailure
 from app.settings.agent_limits import (
-    MAX_AGENT_STEPS, MAX_AGENT_CAPABILITY_CALLS,
+    MAX_AGENT_STEPS, MAX_AGENT_CAPABILITY_CALLS, MAX_PROVIDER_REPAIRS,
 )
 
 
@@ -116,7 +116,7 @@ class AgentRunResult(BaseModel):
     protocol_failures: int = Field(ge=0)
     consecutive_format_failures: int = Field(default=0, ge=0, le=MAX_AGENT_STEPS)
     semantic_corrections: int = Field(default=0, ge=0)
-    output_repairs: int = Field(default=0, ge=0, le=2)
+    output_repairs: int = Field(default=0, ge=0, le=MAX_PROVIDER_REPAIRS)
     model_requests: int = Field(default=0, ge=0)
     # Includes compaction requests; it is accounting, not the execution budget.
     inference_requests: int = Field(default=0, ge=0)

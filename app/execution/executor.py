@@ -20,6 +20,7 @@ from app.capabilities.contracts import (
     CapabilityFailure,
     CapabilityResult,
     ExecutionIsolation,
+    FailureStage,
     PermissionClass,
 )
 from app.execution.resources import Resources, resources_for
@@ -258,6 +259,7 @@ class CapabilityExecutor:
                     break
 
             if stop_code is not None:
+                stage = FailureStage.DEADLINE if stop_code == CapabilityErrorCode.TIMED_OUT else FailureStage.CANCELLATION
                 control.cancel(stop_message)
                 worker.join(self._limits.cancellation_grace_seconds)
                 if worker.is_alive():
@@ -271,6 +273,7 @@ class CapabilityExecutor:
                     stop_code,
                     stop_message,
                     executor_poisoned=poisoned,
+                    stage=stage,
                 )
 
             if worker_error is not None:
@@ -480,7 +483,7 @@ class CapabilityExecutor:
         if isinstance(error, TaskCancelled):
             if has_external_side_effect(prepared.request.permission):
                 return self._failure(prepared, started, CapabilityErrorCode.OUTCOME_UNKNOWN,
-                    "The action was interrupted; its outcome needs review before any retry.")
+                    "The action was interrupted; its outcome needs review before any retry.", stage=FailureStage.CANCELLATION)
             return self._failure(
                 prepared,
                 started,
@@ -488,11 +491,11 @@ class CapabilityExecutor:
                 "The capability call was cancelled.",
             )
         if isinstance(error, CapabilityExecutionError):
-            return self._failure(prepared, started, error.code, str(error))
+            return self._failure(prepared, started, error.code, str(error), stage=error.stage)
         if isinstance(error, _InvalidCapabilityOutput):
             if has_external_side_effect(prepared.request.permission):
                 return self._failure(prepared, started, CapabilityErrorCode.OUTCOME_UNKNOWN,
-                    "The action result could not be verified. Review the target before any retry.")
+                    "The action result could not be verified. Review the target before any retry.", stage=FailureStage.INVALID_OUTPUT)
             return self._failure(
                 prepared,
                 started,
@@ -512,6 +515,7 @@ class CapabilityExecutor:
             ("The action result could not be verified. Review the target before any retry."
              if has_external_side_effect(prepared.request.permission)
              else "The capability failed unexpectedly."),
+            stage=FailureStage.WORKER_EXCEPTION,
         )
 
     def _bound_output(
@@ -583,17 +587,18 @@ class CapabilityExecutor:
         message: str,
         *,
         executor_poisoned: bool = False,
+        stage: FailureStage | None = None,
     ) -> CapabilityResult:
+        metadata = self._metadata(prepared, executor_poisoned=executor_poisoned)
+        if code == CapabilityErrorCode.OUTCOME_UNKNOWN and isinstance(stage, FailureStage):
+            metadata["failure_stage"] = stage.value
         return CapabilityResult(
             call_id=prepared.request.call_id,
             capability=prepared.request.capability,
             success=False,
             error=CapabilityFailure(code=code, message=message),
             duration_ms=self._duration_ms(started),
-            metadata=self._metadata(
-                prepared,
-                executor_poisoned=executor_poisoned,
-            ),
+            metadata=metadata,
         )
 
     def _metadata(

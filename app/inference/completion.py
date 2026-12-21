@@ -4,7 +4,7 @@ from typing import Annotated, Any, Literal, get_args
 from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 from app.agent.verification_summary import VerificationSummary
-from app.capabilities.contracts import CapabilityErrorCode
+from app.capabilities.contracts import CapabilityErrorCode, FailureStage
 from app.inference.diagnostics import completion_diagnostics
 from app.inference.openai_metrics import OpenAIRequestMetrics
 from app.settings.agent_limits import MAX_AGENT_CAPABILITY_CALLS
@@ -87,6 +87,28 @@ class _HistoricalToolFailure(BaseModel):
     error_code: CapabilityErrorCode
 
 
+_OperationName = Literal["shell.run", "project.verify", "project.inspect", "application.launch",
+    "filesystem.write_text", "filesystem.edit_text", "filesystem.copy", "filesystem.move",
+    "filesystem.mkdir", "filesystem.trash", "deploy.publish", "deploy.rollback", "other"]
+
+
+class ToolStop(BaseModel):
+    """Content-free turn diagnostics, separate from the provider response."""
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    reason: Literal["outcome_unknown", "review_required", "recovery_exhausted"]
+    operation: _OperationName | None = None
+    stage: FailureStage | None = None
+    duration_ms: int | None = Field(default=None, ge=0)
+
+    @classmethod
+    def uncertain(cls, result):
+        stage = result.metadata.get("failure_stage")
+        return cls(reason="outcome_unknown",
+                   operation=result.capability if result.capability in get_args(_OperationName) else "other",
+                   stage=next((known for known in FailureStage if known.value == stage), None),
+                   duration_ms=result.duration_ms)
+
+
 class CompletionMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     finish_reason: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,64}$")
@@ -100,6 +122,7 @@ class CompletionMetadata(BaseModel):
         "step_limit", "capability_call_limit", "protocol_failure_limit", "model_request_limit", "action_outcome_unknown",
         "approval_required", "transcript_limit", "context_limit", "model_unavailable", "internal_failure",
     ] | None = None
+    tool_stop: ToolStop | None = Field(default=None, exclude_if=lambda value: value is None)
     # Missing in older histories: absence is not proof a function call existed.
     request_phase: Literal['reply', 'completion_review', 'image_generation', 'context_compaction'] | None = None
     observed_function_call: bool | None = None

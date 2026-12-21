@@ -258,6 +258,55 @@ def test_serialized_output_keeps_status_inside_executor_envelope(tmp_path):
     assert output["exit_code"] == 0 and output["stop_reason"] is None
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+def test_worker_home_contention_never_relaunches_command(tmp_path, monkeypatch, persistent):
+    from app.capabilities import project_verification as worker
+    from app.inference.request_report import request_report
+
+    original = worker.TemporaryDirectory
+    attempts = []
+
+    class LockedHome(original):
+        def cleanup(self):
+            attempts.append(1)
+            if persistent or len(attempts) == 1:
+                if len(attempts) == 5:
+                    super().cleanup()  # Dispose the fixture even on the simulated final failure.
+                error = PermissionError("PRIVATE LOCK DETAILS")
+                error.winerror = 32
+                raise error
+            super().cleanup()
+
+    monkeypatch.setattr(worker, "TemporaryDirectory", LockedHome)
+    model = RoomyScriptedModel([call(1, "shell.run", **arguments(tmp_path,
+        "Add-Content -LiteralPath 'marker.txt' -Value 'once'")), ModelResponse.text("Finished.")])
+    runtime = build_agent_runtime(model, config=AgentFeatureConfig(filesystem_stat_enabled=True, shell_run_enabled=True),
+        portable_root=tmp_path, state_directory=tmp_path / "state")
+    runtime.set_tool_approval_required(False)
+    service = ConversationService(model, ConversationStore(tmp_path / "chat.json"),
+                                  agent_runtime=runtime, portable_root=tmp_path)
+    try:
+        service.run("Run the command once.")
+        outcome = service._turn_result
+        assert (tmp_path / "marker.txt").read_text().splitlines() == ["once"]
+        assert len(attempts) == (5 if persistent else 2)
+        assert len(runtime.executor.journal.records) == len(outcome.settled_calls) == 1
+        assert bool(runtime.executor.journal.review_required) == persistent
+        restored = ConversationStore(service.store.path).turns()[0].outcome
+        report = request_report(restored.completion, restored.completion_history)
+        assert all(secret not in report for secret in ("marker.txt", "PRIVATE", "Add-Content", tmp_path.name))
+        if persistent:
+            assert outcome.status == AgentRunStatus.ACTION_OUTCOME_UNKNOWN
+            stop = json.loads(report)["turn"]["tool_stop"]
+            assert stop == {"operation": "shell.run", "stage": "home_cleanup", "reason": "outcome_unknown",
+                            "duration_ms": outcome.settled_calls[0].result.duration_ms}
+        else:
+            assert outcome.status == AgentRunStatus.COMPLETED
+            assert "tool_stop" not in json.loads(report)["turn"]
+    finally:
+        service.shutdown()
+
+
 @pytest.mark.parametrize("mode", ["approve", "deny", "automatic"])
 def test_real_shell_through_conversation_approval_execution_and_durable_recall(tmp_path, mode):
     approve = mode != "deny"

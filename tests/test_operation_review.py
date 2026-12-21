@@ -54,7 +54,9 @@ def test_read_only_check_can_inspect_uncertain_changes_without_acknowledging(tmp
         assert result.status == AgentRunStatus.COMPLETED
         assert capability.values == ["inspection"]
         assert journal.get("interrupted-call").review_required
-        assert journal.get("internal-call-1").result_success
+        # Read receipts live on the turn. Only mutations enter the crash journal.
+        assert len(result.settled_calls) == 1 and result.settled_calls[0].result.success
+        assert [row.call_id for row in journal.records] == ["interrupted-call"]
     finally:
         runtime.shutdown()
 
@@ -67,7 +69,8 @@ def test_read_only_recovery_keeps_normal_permission_denials(tmp_path):
     try:
         result = run(runtime, tmp_path)
         assert result.settled_calls[0].result.error.code == CapabilityErrorCode.PERMISSION_DENIED
-        assert journal.get("internal-call-1").state == CallLifecycleState.DENIED
+        assert len(result.settled_calls) == 1 and not result.settled_calls[0].result.success
+        assert [row.call_id for row in journal.records] == ["interrupted-call"]
         assert journal.get("interrupted-call").review_required and not capability.values
     finally:
         runtime.shutdown()
@@ -173,7 +176,10 @@ def test_persistence_failure_still_allows_chat_but_blocks_tools_until_restart(tm
     runtime.executor._persistence_failed = True
     try:
         assert run(runtime, tmp_path).status == AgentRunStatus.COMPLETED
-        result = run(runtime, tmp_path)
+        # Reusing turn-1 would return the cached chat response without testing the guard.
+        result = runtime.run([{"role": "user", "content": "Inspect the file."}],
+            session_id="session-1", turn_id="turn-2", portable_root=tmp_path, allowed_read_roots=(tmp_path,))
+        assert len(model.requests) == 2
         assert result.status == AgentRunStatus.INTERNAL_FAILURE
         assert "Restart O.R.S.I" in result.message
         assert not capability.values and not journal.records
@@ -207,8 +213,10 @@ def test_restart_review_then_fresh_write_keeps_normal_approval_and_prior_task_un
     service, _ = edit_service(tmp_path, [])
     uncertain(service.agent_runtime.executor.journal, service.portable_root)
     service.shutdown()
-    service, approvals = edit_service(tmp_path, [ModelResponse.text("Hello."),
+    service, approvals = edit_service(tmp_path, [
         edit_call(target), edit_call(target), ModelResponse.text("The edit succeeded.")])
+    # A greeting uses the ordinary chat adapter, outside the tool request script.
+    service.inference.respond = lambda messages: "Hello."
     try:
         assert service.run("Hello") == "Hello."
         with pytest.raises(RuntimeError, match="Review interrupted operations"):

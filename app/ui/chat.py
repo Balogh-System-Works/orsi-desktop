@@ -208,6 +208,13 @@ class _Message(QFrame):
                           if self.completion.finish_reason == "length" else
                           ui_text("Incomplete response.") if self.completion.incomplete else
                           ui_text("Incomplete code block — closing fence missing."))
+            stop = self.completion.tool_stop
+            if stop and stop.reason == "outcome_unknown" and stop.operation == "shell.run":
+                indication = ui_extra("Shell command outcome uncertain. Check its effects before retrying.")
+            elif stop and stop.reason == "review_required":
+                indication = ui_extra("Tool recovery paused. Check Review interrupted operations before continuing.")
+            elif stop and stop.reason == "recovery_exhausted" and self.completion.failure_reason == "provider_unavailable":
+                indication = ui_extra("The provider interrupted tool generation repeatedly. The incomplete call was discarded.")
             if getattr(content, "status_message", None):
                 indication = ui_text("{indication}\n{detail}", indication=indication, detail=content.status_message)
             elif self.completion.failure_message and self.completion.failure_message not in content:

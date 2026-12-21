@@ -107,10 +107,22 @@ class CapabilityContext:
     queue_observer: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
 
 
+class FailureStage(StrEnum):
+    PROCESS_RELEASE = "process_release"
+    OUTPUT_DRAIN = "output_drain"
+    HOME_CLEANUP = "home_cleanup"
+    CANCELLATION = "cancellation"
+    DEADLINE = "deadline"
+    INVALID_OUTPUT = "invalid_output"
+    WORKER_EXCEPTION = "worker_exception"
+    JOURNAL = "journal"
+
+
 class CapabilityExecutionError(RuntimeError):
-    def __init__(self, code: CapabilityErrorCode, message: str):
+    def __init__(self, code: CapabilityErrorCode, message: str, *, stage: FailureStage | None = None):
         super().__init__(message)
         self.code = code
+        self.stage = stage
 
 
 class CapabilityArgumentError(ValueError):

@@ -1,6 +1,7 @@
 """Explicit environment shared by owned Windows subprocesses."""
 import os
 from pathlib import Path
+from time import sleep
 
 
 SYSTEM = frozenset({"systemroot", "systemdrive", "windir"})
@@ -20,3 +21,17 @@ def isolated_home(environment, root):
                        HOMEDRIVE=root.drive, HOMEPATH=str(root)[len(root.drive):],
                        XDG_CONFIG_HOME=str(root), XDG_CACHE_HOME=str(root), XDG_DATA_HOME=str(root),
                        NETRC=os.devnull)
+
+
+def cleanup_worker_home(home):
+    """Retry only cleanup of the private worker home after process release."""
+    for delay in (0.05, 0.1, 0.2, 0.4):
+        try:
+            home.cleanup()
+            return
+        except OSError as error:
+            # Windows can briefly retain a file handle after a child exits.
+            if getattr(error, "winerror", None) not in {5, 32, 33, 145}:
+                raise
+            sleep(delay)
+    home.cleanup()  # A persistent failure still requires review.

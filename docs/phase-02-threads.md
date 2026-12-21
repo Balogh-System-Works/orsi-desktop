@@ -275,6 +275,27 @@ single and batched calls. The incomplete-response case of
 the expected error both here and at `44c94a7`. It remains open and was
 excluded from the final Windows rerun.
 
+### Interrupted operations and cloud recovery
+
+An uncertain shell outcome pauses new changes across the unlocked profile.
+Use **Review interrupted operations** to identify the command and check its
+effects before acknowledging it. The same operation ID refers to one call
+even when the notice appears in several views. Reads remain available.
+If Windows temporarily locks a worker's private home after process release,
+Desktop retries that cleanup for up to four additional attempts. It never
+restarts the command. Persistent failures still require review.
+
+An interrupted cloud proposal is discarded before dispatch. Desktop can
+request two smaller proposals per turn. It can request a third only for
+provider interruptions with a successful tool result after each previous
+interruption. An output cutoff, a lack of progress or pending review prevents
+the extension. Each new proposal still needs its own authorization.
+
+For new failures, **Copy technical details** can include `turn.tool_stop`.
+It distinguishes an uncertain tool result, blocked recovery and exhausted
+recovery. When available, it includes the operation type, elapsed milliseconds
+and failure stage. It excludes commands, paths, output and exception text.
+
 ### Parallel public web requests
 
 Cloud threads can run independent searches and page reads at the same

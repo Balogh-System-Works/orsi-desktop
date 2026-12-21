@@ -189,6 +189,49 @@ def test_complete_repaired_batch_can_repeat_a_settled_text_write(harness, after_
     assert (project/"fresh.txt").read_text() == "unused"
 
 
+@pytest.mark.parametrize("last", ["success", "interrupted", "review"])
+def test_separated_provider_interruptions_use_one_extra_repair_only_after_progress(harness, last):
+    from app.inference.request_report import request_report
+    from tests.test_operation_review import uncertain
+
+    make, app, project, state, policy = harness
+    def write(index):
+        return call("filesystem.write_text", {"path": str(project / f"{index}.txt"), "text": "saved"}, f"w{index}")
+
+    def third_interruption(messages):
+        if last == "review":
+            uncertain(runtime.executor.journal, app)
+        return provider_cut()
+
+    responses = [provider_cut(), write(1), provider_cut(), write(2), third_interruption, write(3),
+                 provider_cut() if last == "interrupted" else ModelResponse.text("done")]
+    service, runtime, model = make(responses)
+    result = execute(runtime, app, project, policy)
+    assert result.output_repairs == len(result.settled_calls) == (2 if last == "review" else 3)
+    assert all(item.result.success for item in result.settled_calls)
+    assert len(model.requests) == (5 if last == "review" else 7)
+    assert (project / "3.txt").exists() == (last != "review")
+    assert "DISCARDED PRIVATE PARTIAL" not in str(model.requests)
+    assert AgentRunResult.model_validate_json(result.model_dump_json()) == result
+    report = json.loads(request_report(result.completion, result.completion_history))
+    if last == "success":
+        assert result.status == AgentRunStatus.COMPLETED
+    else:
+        assert result.status == AgentRunStatus.INCOMPLETE
+        assert report["final"]["failure_reason"] == "provider_unavailable"
+        assert report["turn"]["tool_stop"]["reason"] == (
+            "review_required" if last == "review" else "recovery_exhausted")
+        assert "Tool results recorded" in result.partial_text
+
+
+def test_repeated_provider_failure_without_progress_keeps_two_repair_limit(harness):
+    make, app, project, state, policy = harness
+    service, runtime, model = make([provider_cut(), provider_cut(), provider_cut(), ModelResponse.text("unused")])
+    result = execute(runtime, app, project, policy)
+    assert result.status == AgentRunStatus.INCOMPLETE and result.output_repairs == 2
+    assert len(model.requests) == 3 and not result.settled_calls
+
+
 def test_uncertain_prior_write_prevents_recovery(harness):
     from tests.test_operation_review import uncertain
     make, app, project, state, policy = harness

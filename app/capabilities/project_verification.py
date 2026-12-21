@@ -20,11 +20,12 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.capabilities.contracts import (Capability, CapabilityErrorCode as Code,
-    CapabilityExecutionError as Error, ExecutionIsolation, PermissionClass)
+    CapabilityExecutionError as Error, ExecutionIsolation, FailureStage, PermissionClass)
 from app.runtime.browser_runtime import (BROWSER_BUNDLE, BROWSER_REGISTRY, HEADLESS_SHELL,
                                          browser_executable, browser_revisions)
 from app.runtime.git_runtime import bundled_git_executable
 from app.runtime.owned_process import start_owned_process
+from app.runtime.process_environment import cleanup_worker_home, isolated_home
 from app.security.path_policy import resolve_read_path
 
 MAX_INSPECTION_IMAGES = 5  # Four explicit checkpoints and the final viewport.
@@ -343,7 +344,6 @@ def run_worker(command: list[str], *, cwd: Path, timeout: int, cancellation, lim
         env = worker_environment()
         if environment is not None:
             env.update(environment)
-        from app.runtime.process_environment import isolated_home
         temporary_home = TemporaryDirectory(prefix="orsi-worker-home-")
         isolated_home(env, temporary_home.name)
         process = start_owned_process(command, cwd=cwd, env=env, stdout=write_fd, stderr=write_fd,
@@ -364,15 +364,25 @@ def run_worker(command: list[str], *, cwd: Path, timeout: int, cancellation, lim
             sleep(0.01)
         exit_code = process.poll()
     finally:
-        if process is not None:
-            process.close()  # Includes descendants even after the parent has exited.
-        if write_fd is not None:
-            os.close(write_fd)
-        reader.join(5)
+        try:
+            if process is not None:
+                process.close()  # Includes descendants even after the parent has exited.
+        except OSError as exc:
+            raise Error(Code.OUTCOME_UNKNOWN, "Worker shutdown could not be confirmed. Review the operation before retrying.",
+                        stage=FailureStage.PROCESS_RELEASE) from exc
+        finally:
+            if write_fd is not None:
+                os.close(write_fd)
+            reader.join(5)
         if temporary_home is not None:
-            temporary_home.cleanup()
+            try:
+                cleanup_worker_home(temporary_home)
+            except OSError as exc:
+                raise Error(Code.OUTCOME_UNKNOWN, "Worker home cleanup failed. Review the operation before retrying.",
+                            stage=FailureStage.HOME_CLEANUP) from exc
     if not finished.is_set():
-        raise Error(Code.OUTCOME_UNKNOWN, "The owned worker output did not settle after cleanup.")
+        raise Error(Code.OUTCOME_UNKNOWN, "The owned worker output did not settle after cleanup. Review before retrying.",
+                    stage=FailureStage.OUTPUT_DRAIN)
     if exceeded.is_set():
         reason = "output_limit"
     return {"exit_code": exit_code, "stop_reason": reason,

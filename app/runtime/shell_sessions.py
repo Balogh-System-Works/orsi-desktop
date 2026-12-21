@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from app.capabilities.contracts import CapabilityErrorCode as Code, CapabilityExecutionError as Error
 from app.runtime.owned_process import start_owned_process
-from app.runtime.process_environment import isolated_home
+from app.runtime.process_environment import cleanup_worker_home, isolated_home
 
 
 MAX_ACTIVE_SESSIONS = 4
@@ -40,7 +40,7 @@ class ShellSession:
         except BaseException:
             os.close(read_fd)
             if self._temporary_home is not None:
-                self._temporary_home.cleanup()
+                cleanup_worker_home(self._temporary_home)
             raise
         finally:
             os.close(write_fd)
@@ -61,7 +61,7 @@ class ShellSession:
             self._watcher.start()
         except BaseException:
             self._process.close()
-            self._temporary_home.cleanup()
+            cleanup_worker_home(self._temporary_home)
             if self._reader.ident is not None:
                 self._reader.join(5)
             else:
@@ -96,7 +96,7 @@ class ShellSession:
             try:
                 self._process.close()  # Also closes descendants after exit or a monitor error.
                 self._reader.join(5)
-                self._temporary_home.cleanup()
+                cleanup_worker_home(self._temporary_home)
                 with self._lock:
                     self._released = not self._reader.is_alive()
                     if not self._released:

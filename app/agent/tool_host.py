@@ -14,7 +14,7 @@ from app.agent.feedback import failure_result
 from app.settings.agent import AgentRuntimeLimits
 from app.settings.compaction import CompactionConfig
 from app.capabilities.contracts import (CapabilityArgumentError, CapabilityContext, CapabilityErrorCode,
-    CapabilityExecutionError, CapabilityFailure, CapabilityResult, PermissionClass)
+    CapabilityExecutionError, CapabilityFailure, CapabilityResult, FailureStage, PermissionClass)
 from app.capabilities.filesystem_edit_text import EditSourceMismatch
 from app.capabilities.registry import CapabilityLookupError, CapabilityRegistry
 from app.execution.audit import JournaledCapabilityExecutor
@@ -402,6 +402,7 @@ class ToolHost:
                 return _CallOutcome(stop_status=AgentRunStatus.INTERNAL_FAILURE, stop_message=message)
             result = failure_result(prepared.request.call_id, prepared.request.capability, CapabilityFailure(
                 code=CapabilityErrorCode.OUTCOME_UNKNOWN, message=message))
+            result.metadata["failure_stage"] = FailureStage.JOURNAL.value
         if result.error is not None and result.error.code == CapabilityErrorCode.OUTCOME_UNKNOWN:
             return _CallOutcome(result=result, stop_status=AgentRunStatus.ACTION_OUTCOME_UNKNOWN,
                                 stop_message=result.error.message)

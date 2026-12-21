@@ -65,6 +65,39 @@ def test_report_drops_forged_content_and_provider_identifiers():
     assert report["final"]["model"] is None and report["final"]["input_tokens"] is None
 
 
+def test_report_never_copies_arbitrary_operation_labels_or_failure_details():
+    from app.inference.completion import ToolStop
+    secret = "PRIVATE command or path"
+    forged = ToolStop(reason="outcome_unknown").model_copy(update={"operation": secret, "stage": secret})
+    report = request_report(cutoff(tool_stop=forged))
+    assert secret not in report and "tool_stop" not in json.loads(report)["turn"]
+
+
+@pytest.mark.parametrize("reason, expected", [
+    ("outcome_unknown", "Shell command outcome uncertain"),
+    ("review_required", "Review interrupted operations"),
+    ("recovery_exhausted", "incomplete call was discarded"),
+])
+def test_restored_failure_explains_which_recovery_stopped(monkeypatch, reason, expected):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from app.inference.completion import ToolStop
+    from app.ui.chat import ChatView
+
+    qt = QApplication.instance() or QApplication([])
+    item = (CompletionMetadata(local_stop_reason="action_outcome_unknown",
+                               tool_stop=ToolStop(reason=reason, operation="shell.run"))
+            if reason == "outcome_unknown" else
+            CompletionMetadata(finish_reason="error", failure_reason="provider_unavailable",
+                               tool_stop=ToolStop(reason=reason)))
+    chat = ChatView()
+    try:
+        chat.add_message("Agent", CompletionText("Saved results", CompletionMetadata.model_validate_json(item.model_dump_json())))
+        assert expected in chat._messages[-1].completion_label.text()
+    finally:
+        chat.close()
+
+
 def test_saved_failure_exposes_budgets_and_copies_only_safe_history(monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QPoint, Qt
@@ -100,7 +133,7 @@ def test_real_sdk_repeated_cutoffs_shrink_operation_shapes_preserving_work_state
     from app.agent.contracts import AgentRunStatus
     from app.security.host_access import HostAccessPolicy
     from app.settings.agent import AgentFeatureConfig
-    from app.settings.cloud import load_cloud_config
+    from app.settings.openai_cloud import OpenAICloudConfig, OpenAIModelProfile
     from tests.test_openai_phase1 import response
     from tests.test_openai_tools import scripted_sdk, function
     app, project = tmp_path/"app", tmp_path/"project"
@@ -108,7 +141,11 @@ def test_real_sdk_repeated_cutoffs_shrink_operation_shapes_preserving_work_state
     path = project/"answer.txt"; path.write_text("original")
     policy = HostAccessPolicy.full_local(application_root=app, user_home=tmp_path, acknowledged=True)
     payloads = []
-    engine, client, bodies, _ = scripted_sdk(monkeypatch, payloads, engine_config=load_cloud_config())
+    # Match the synthetic response allowance independently of the installed default model.
+    profile = OpenAIModelProfile(id="gpt-6-luna", context_length=1_050_000,
+                                 max_input_tokens=922_000, max_output_tokens=128_000)
+    engine, client, bodies, _ = scripted_sdk(monkeypatch, payloads,
+        engine_config=OpenAICloudConfig(profiles=(profile,)))
     runtime = build_agent_runtime(engine, config=AgentFeatureConfig(filesystem_stat_enabled=True,
         filesystem_read_text_enabled=True, filesystem_write_text_enabled=True, full_local_read_enabled=True),
         portable_root=app, state_directory=app/"state", host_access_policy=policy)
