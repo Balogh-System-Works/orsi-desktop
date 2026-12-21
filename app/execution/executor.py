@@ -356,6 +356,13 @@ class CapabilityExecutor:
             self._completed_call_ids.add(call_id)
             if authorization.approval_id is not None:
                 self._used_approval_ids.add(authorization.approval_id)
+            # Commands, inspections and research have no declared file writes.
+            # Track them for cancellation without entering the file queue.
+            if not resources.paths and not resources.deployment_files:
+                if prepared.context.cancellation.is_cancelled:
+                    return CapabilityErrorCode.CANCELLED, "The capability call was cancelled before execution."
+                self._active_calls[call_id] = (None, None, resources)
+                return None
             self._waiting[call_id] = resources
         announced = False
         try:
@@ -385,8 +392,8 @@ class CapabilityExecutor:
     def _conflicts(self, call_id, resources):
         if any(resources.conflicts(active) for _, _, active in self._active_calls.values()):
             return True
-        # A younger reader cannot starve an older writer. Unrelated callers
-        # bypass the queue without acquiring partial locks on either path.
+        # Writers to the same target keep their arrival order. A move
+        # acquires both endpoints together or waits without holding either.
         for earlier, waiting in self._waiting.items():
             if earlier == call_id:
                 break

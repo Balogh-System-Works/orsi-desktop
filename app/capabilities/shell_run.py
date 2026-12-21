@@ -105,7 +105,8 @@ class ShellRunCapability(Capability):
         "Running proves process liveness, not server readiness: check the reported local URL before claiming ready. "
         "Runs with the current account's file and network access; no OS sandbox or automatic administrator elevation. "
         "Approval covers the entire command, shell, directory and deadline; do not bypass denied operations or embed credentials. "
-        "Prefer structured file tools for source edits and project.verify/project.inspect for recorded build/test/UI evidence. "
+        "Commands in the same folder can run concurrently across threads. Use structured file tools for source edits "
+        "so writes to the same file are coordinated. Prefer project.verify/project.inspect for recorded build/test/UI evidence. "
         "Exit code proves only this command; report errors, limits and unrun checks honestly.")
     arguments_model = ShellRunArguments
     permission = PermissionClass.EXECUTE

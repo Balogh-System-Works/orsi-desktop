@@ -520,18 +520,13 @@ def test_six_desktop_threads_write_independently(tmp_path, monkeypatch):
 
 
 def test_shared_executor_queues_conflicting_calls(tmp_path):
-    from dataclasses import replace
-    from threading import Thread, Event
-    from tests.test_capability_executor import BlockingCapability, RecordingCapability, prepare, ask
-    from app.capabilities.contracts import PermissionClass
+    from threading import Thread
+    from tests.test_tool_queue import Probe, ask
     first = agent_for(tmp_path, 1, None)
     second = agent_for(tmp_path, 2, first)
-    blocking, waiting = BlockingCapability(), RecordingCapability()
-    blocking.permission = waiting.permission = PermissionClass.WRITE
-    a = prepare(blocking, tmp_path, call_id="first")
-    b = prepare(waiting, tmp_path, call_id="second")
-    queued = Event()
-    b = replace(b, context=replace(b.context, queue_observer=lambda _: queued.set()))
+    blocking = Probe(tmp_path / "shared.txt", hold=True)
+    waiting = Probe(blocking.path)
+    a, b = blocking.prepare("first"), waiting.prepare("second")
     result = []
     worker = Thread(target=lambda: result.append(first.executor.executor.execute(a, ask(a))))
     follower = Thread(target=lambda: result.append(second.executor.executor.execute(b, ask(b))))
@@ -539,7 +534,7 @@ def test_shared_executor_queues_conflicting_calls(tmp_path):
         worker.start()
         assert blocking.started.wait(2), result
         follower.start()
-        assert queued.wait(2)
+        assert waiting.queued.wait(2)
         assert not waiting.execution_count
     finally:
         blocking.release.set()

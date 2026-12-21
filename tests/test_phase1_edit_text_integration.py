@@ -26,6 +26,12 @@ pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows host-write adap
 
 
 class EditModel(InferenceEngine):
+    def set_request_cancellation(self, token=None):
+        self.cancellation = token
+
+    def cancel_current_request(self):
+        pass
+
     def __init__(self):
         self.arguments = {}
         self.seen = []
@@ -254,8 +260,9 @@ def test_unverified_edit_blocks_retry_and_restart(service, tmp_path, monkeypatch
         raise RuntimeError("Interrupted verification")
     monkeypatch.setattr(module, "atomic_write_text_file", interrupted)
     service.set_approval_requester(lambda r: service.resolve_approval(r.approval_id, True))
-    with pytest.raises(RuntimeError, match="(?i)review"):
-        service.run("Edit the file")
+    answer = service.run("Edit the file")
+    assert "review" in answer.casefold()
+    assert service.store.turns()[0].settled_calls[0].result.error.code.value == "outcome_unknown"
     assert target.read_bytes().startswith(b"new")
     journal = service.agent_runtime.executor.journal
     assert journal.review_required

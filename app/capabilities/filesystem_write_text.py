@@ -72,13 +72,16 @@ class FilesystemWriteTextCapability(Capability[FilesystemWriteTextArguments]):
         digest = hashlib.sha256(data).hexdigest()
         try:
             with pinned_parent(path, context.cancellation) as (_, parent_identity):
-                binding = _target_binding(path, parent_identity)
-                if binding != context.authorized_resource_identity:
-                    raise CapabilityExecutionError(CapabilityErrorCode.PERMISSION_DENIED,
-                        "The target file changed after the preview. Request a new approval.")
-                operation = "replaced" if os.path.lexists(path) else "created"
+                def check_target():
+                    if _target_binding(path, parent_identity) != context.authorized_resource_identity:
+                        raise CapabilityExecutionError(CapabilityErrorCode.PERMISSION_DENIED,
+                            "The target file changed after the preview. Request a new approval.")
+
+                check_target()
+                operation = "created" if context.authorized_resource_identity.endswith("|missing") else "replaced"
                 context.cancellation.raise_if_cancelled()
-                identity = atomic_write_text_file(path, data, context.cancellation)
+                identity = atomic_write_text_file(path, data, context.cancellation,
+                                                  before_replace=check_target, create_only=operation == "created")
                 context.cancellation.raise_if_cancelled()
                 if _read_digest(path) != digest:
                     raise RuntimeError("The written file content could not be verified.")
@@ -89,7 +92,7 @@ class FilesystemWriteTextCapability(Capability[FilesystemWriteTextArguments]):
             _raise_path_error(exc)
 
 
-def atomic_write_text_file(path: Path, data: bytes, cancellation, *, before_replace=None) -> str:
+def atomic_write_text_file(path: Path, data: bytes, cancellation, *, before_replace=None, create_only=False) -> str:
     temp_path = _temporary_path(path)
     replaced = False
     try:
@@ -101,7 +104,15 @@ def atomic_write_text_file(path: Path, data: bytes, cancellation, *, before_repl
         if before_replace is not None:
             before_replace()
         cancellation.raise_if_cancelled()
-        os.replace(temp_path, path)
+        if create_only and os.name == "nt":
+            # Windows rename fails if a command creates the file after the final check.
+            try:
+                os.rename(temp_path, path)
+            except FileExistsError as exc:
+                raise CapabilityExecutionError(CapabilityErrorCode.PERMISSION_DENIED,
+                    "The target file changed after the preview. Request a new approval.") from exc
+        else:
+            os.replace(temp_path, path)
         replaced = True
         try:
             return file_identity(path)

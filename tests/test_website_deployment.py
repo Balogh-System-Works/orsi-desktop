@@ -16,6 +16,7 @@ from app.deployment import ftps
 from app.deployment.profiles import DeploymentProfile, DeploymentVault
 from app.deployment.service import DeploymentService
 from app.execution.executor import CapabilityExecutor
+from app.execution.resources import Resources, resources_for
 from app.runtime.cancellation import CancellationSource, CancellationToken, TaskCancelled
 from app.security.default_permissions import build_default_permission_gate
 from app.security.host_access import HostAccessPolicy
@@ -199,6 +200,24 @@ def test_profiles_validate_and_reject_credentials_or_command_fields():
         with pytest.raises(ValidationError) as error:
             profile(**invalid)
         assert PASSWORD not in str(error.value)
+
+
+def test_publish_reserves_remote_changes_and_profile_but_leaves_local_build_free(deployment):
+    _, source, store, _, _, _, prepare, run = deployment
+
+    def claims(name):
+        result = run("preview", profile=name)
+        assert result.success, result.error
+        return resources_for(prepare("publish", profile=name, plan_id=result.output["plan_id"]))
+
+    site = claims("site")
+    assert not site.conflicts(Resources(paths=frozenset({source, source / "index.html"})))
+    store.configure(profile(name="alias", credential_ref="alias"), USER, PASSWORD)
+    assert site.conflicts(claims("alias"))
+    (source / "index.html").write_bytes(b"old")
+    (source / "other.html").write_bytes(b"new")
+    assert not site.conflicts(claims("alias"))
+    assert site.conflicts(claims("site"))
 
 
 def test_dry_run_approval_verified_upload_and_noop(deployment):

@@ -24,6 +24,12 @@ _PROVIDER_CALL_COUNTER = 0
 
 
 class PlannerWriteTextModel(InferenceEngine):
+    def set_request_cancellation(self, token=None):
+        self.cancellation = token
+
+    def cancel_current_request(self):
+        pass
+
     def respond(self, messages):
         return "Conversation only."
 
@@ -228,14 +234,15 @@ def test_unverified_write_blocks_retry_and_survives_restart(service, tmp_path, m
     native_write = write_module.atomic_write_text_file
     target = tmp_path / "created-but-unverified.txt"
 
-    def fail_after_write(path, data, cancellation):
-        native_write(path, data, cancellation)
+    def fail_after_write(path, data, cancellation, **kwargs):
+        native_write(path, data, cancellation, **kwargs)
         raise RuntimeError("Verification interrupted.")
 
     monkeypatch.setattr(write_module, "atomic_write_text_file", fail_after_write)
     service.set_approval_requester(lambda record: service.resolve_approval(record.approval_id, True))
-    with pytest.raises(RuntimeError, match="(?i)review"):
-        service.run(f'write "final" to "{target}"')
+    answer = service.run(f'write "final" to "{target}"')
+    assert "review" in answer.casefold()
+    assert service.store.turns()[0].settled_calls[0].result.error.code.value == "outcome_unknown"
     assert target.read_text(encoding="utf-8") == "final"
     journal = service.agent_runtime.executor.journal
     assert journal.review_required

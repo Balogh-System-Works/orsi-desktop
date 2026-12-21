@@ -203,7 +203,7 @@ def test_timeline_stacks_settled_operations_and_keeps_notes_readable_and_bounded
 
 
 @pytest.mark.parametrize("batch", [False, True])
-def test_queued_operation_visible_before_settlement_without_model_retry(app, tmp_path, batch):
+def test_inspections_pass_an_active_writer_without_a_queue_row(app, tmp_path, batch):
     from tests.test_tool_queue import Probe, ask
 
     service, model, runtime, _ = task_service(tmp_path)
@@ -219,19 +219,50 @@ def test_queued_operation_visible_before_settlement_without_model_retry(app, tmp
             assert failure is None
             window.input.setPlainText("Inspect the two supplied files")
             window.submit()
+            wait_for(lambda: window.thread is None)
+            timeline = window.chat._active_timeline
+            assert [row.caption.text() for row in timeline.entries if hasattr(row, "operation")] == [
+                "Inspected files", "Inspected files"]
+            assert len(model.requests) == (2 if batch else 3)
+            assert len(service.store.turns()[0].settled_calls) == 2
+    finally:
+        wait_for(lambda: window.thread is None)
+        window.close()
+        service.shutdown()
+
+
+def test_queued_write_visible_before_settlement_without_model_retry(app, tmp_path):
+    from tests.test_tool_queue import Probe, ask
+    from tests.test_tool_approval_preferences import native_runtime
+
+    target = tmp_path / "shared.txt"
+    runtime = native_runtime(tmp_path, "filesystem.write_text", {"path": str(target), "text": "saved"})
+    root = tmp_path / "portable"
+    service = ConversationService(runtime.model, ConversationStore(root / "chat.json"),
+                                  agent_runtime=runtime, portable_root=root)
+    blocker = Probe(target).prepare("other-thread")
+    window = MainWindow(service, "fixture", semantic_progress_enabled=True)
+    window.notifications.enabled = False
+    window._set_tool_approval_required(False)
+    window.show()
+    try:
+        with runtime.executor.executor.admission(blocker, ask(blocker)) as failure:
+            assert failure is None
+            window.input.setPlainText(f'Write text to "{target}":\nsaved')
+            window.submit()
             wait_for(lambda: window.chat._active_timeline is not None and any(
                 getattr(entry, "operation", None) == OperationKind.QUEUED
                 for entry in window.chat._active_timeline.entries))
             timeline = window.chat._active_timeline
             assert timeline.isVisible()
             assert timeline.entries[-1].caption.text() == "Tool usage queued up"
-            assert len(model.requests) == 1
+            assert not target.exists() and len(runtime.model.requests) == 1
         wait_for(lambda: window.thread is None)
         assert [row.caption.text() for row in timeline.entries if hasattr(row, "operation")] == [
-            "Tool usage queued up", "Inspected files", "Inspected files"]
-        assert len(model.requests) == (2 if batch else 3)
-        assert all("Tool usage queued up" not in str(request) for request in model.requests)
-        assert len(service.store.turns()[0].settled_calls) == 2
+            "Tool usage queued up", "Updated files"]
+        assert target.read_text() == "saved" and len(runtime.model.requests) == 2
+        assert all("Tool usage queued up" not in str(request) for request in runtime.model.requests)
+        assert len(service.store.turns()[0].settled_calls) == 1
     finally:
         wait_for(lambda: window.thread is None)
         window.close()

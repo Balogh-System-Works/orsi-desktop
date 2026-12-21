@@ -82,7 +82,7 @@ is 84 including the baseline, failed attempts and reruns.
 | --- | --- |
 | Desktop | `app/ui/profile_application.py` retains one application, installation owner, tray, profile lifecycle and selected runtime. Each unlocked session keeps one native window. `ThreadCoordinator` switches between conversation pages inside it. Quit waits for all views. |
 | Unlocked profile | `app/startup.py` composes a new service and adapters using the same profile, agent features and skill registry. `app/vault/session.py`, `credentials.py` and `profiles.py` track live stores, protect open history, and propagate saved credential policy, replacement and deletion across connection bindings. User-entered keys remain connection-local. |
-| Capability execution | `app/agent/bootstrap.py` and `tool_host.py` give each thread a private approval manager, registry bound to its own model, task state and cancellation lifetime. The profile shares review policy, journal, executor, atomic read/write claims, replay protection, poison and recovery review. Only the primary owns executor shutdown. |
+| Capability execution | `app/agent/bootstrap.py` and `tool_host.py` give each thread a private approval manager, registry bound to its own model, task state and cancellation lifetime. The profile shares review policy, journal, executor, write reservations, replay protection, poison and recovery review. Only the primary owns executor shutdown. |
 | Provider | `app/inference/hybrid.py` selects the archived mode without connecting. Existing recipient checks continue to gate requests. `openai_backend.py` and `openai_rate_limits.py` share a locked numeric quota ledger for the same saved recipient version while separating stream observers, runners, recipient revisions, request state and prompt cache namespaces. Rate waits release the lock. |
 | Thread | `app/conversation/store.py` keeps the original startup record and opens other IDs at their existing hashed archive paths. A scope change creates a different record when required. Attachments, histories, evidence, working directory, compaction, questions, sources, accounting and run IDs follow their owner. `titles.py` applies the original localized fallback and 28-character budget to transient labels. |
 | Navigation | `app/ui/threads.py` handles admission, unread activity and selection. `thread_panels.py` provides search, grouping, rename, release of idle secondary views, resume and independent toggles. Closing a thread preserves history. The primary remains available for the unlock. The profile's `state/thread_view_v1.json` holds panel preferences and unread IDs. Below 1,150 pixels the most recently requested panel takes priority. |
@@ -223,22 +223,27 @@ failure fixture, a history write error and two provider error expectations.
 
 ### Tool scheduling across threads
 
-The shared executor reserves all resources for a call together. Readers
-can share a file. A writer waits for overlapping reads or writes on the
-same path, an ancestor or a descendant. Separate files in the same folder
-can be written concurrently. Existing hard links match by file ID. A copy
-reads the source and writes the destination. A move changes both.
-Earlier conflicting waiters have priority, so a stream of reads cannot
-starve a waiting writer. Unrelated work can pass the queue.
+The shared executor has no fixed limit on concurrent calls between threads.
+Commands, project checks, file inspections and web research can run together
+in the same working directory. A read can see an earlier version of a file
+or miss a file that has yet to be created. To check a finished change, read
+the file again after the writer reports success.
 
-Shell commands reserve their declared working directory tree. Project
-checks reserve the project tree. Use separate working directories for
-independent tasks. A command can still access resources outside its
-directory, including absolute paths, network ports and external services.
-The scheduler cannot infer those effects or track a background process's
-future accesses after the launch call returns. Desktop interaction and
-deployment operations also coordinate shared resources. Unresolved targets,
-unscoped mutations and system-wide actions require exclusive access.
+Structured file tools reserve only the paths they change. Writes to separate
+files in the same directory run together. Writes to the same path or existing
+file ID wait in arrival order, including writes through hard links. A copy
+reserves its destination. A move reserves both endpoints together. Removing
+an empty directory conflicts with creating an entry directly inside it.
+Deployments reserve the profile's saved state and the remote paths they
+change. The local build directory remains available.
+
+Shell commands and project scripts do not declare their output paths.
+Use structured file tools when edits need coordination across threads.
+Commands can still race with one another or a file tool, including through
+background jobs. Text writes recheck the approved file identity before
+publication. On Windows, creating a new file also fails if another process
+creates it first. Exact text edits recheck both identity and contents.
+Operating system sharing rules, machine capacity and provider limits apply.
 
 When a call waits, its own progress timeline shows **Tool usage queued up**
 once. This event contains no arguments or file names and stays out of
@@ -253,10 +258,15 @@ during that wait is recoverable as an interruption before execution.
 Resource claims stay held through result publication so a waiting call
 can see a predecessor's uncertain outcome before it starts.
 
-The final focused checks passed 61 execution, approval and recovery cases
-and 28 Windows thread and progress cases. Six native PowerShell commands
-reached a rendezvous in six separate folders. Six Desktop threads held
-concurrent writes, then saved six distinct files and receipts. Only the
+Six native PowerShell commands reached a rendezvous without queue events
+in one folder and again in six separate folders. While all six commands
+were active in the shared folder, two more threads created and inspected
+a file there without waiting. In a mixed test, two
+editors targeted the same file while other threads read it, created and
+checked a sibling file, and ran a simulated web search. Only the second
+editor waited. The first edit invalidated the second editor's approval.
+Six Desktop threads held concurrent writes, then saved six distinct files
+and receipts. Only the
 test fixture extended the write timeout to accommodate opening six views.
 The tests also covered queue order, unrelated work passing a waiter,
 cancellation, changed targets, unknown outcomes and timeline events for
