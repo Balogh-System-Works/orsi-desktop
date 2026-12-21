@@ -7,6 +7,11 @@ from PySide6.QtCore import QLockFile, QObject, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 
+def installation_name(root):
+    canonical = os.path.normcase(str(Path(root).resolve()))
+    return "orsi-desktop-" + sha256(canonical.encode()).hexdigest()
+
+
 class DesktopInstance(QObject):
     activation_requested = Signal()
 
@@ -14,7 +19,7 @@ class DesktopInstance(QObject):
         super().__init__(parent)
         root = Path(root).resolve()
         self.state = root / "state"
-        self.name = "orsi-desktop-" + sha256(os.path.normcase(str(root)).encode()).hexdigest()
+        self.name = installation_name(root)
         self.lock = QLockFile(str(self.state / "desktop_instance_v1.lock"))
         # A long-running app is not stale merely because its lock is old. Qt
         # still checks process liveness when recovering a crashed owner.

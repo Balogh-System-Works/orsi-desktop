@@ -94,7 +94,7 @@ def main(*, profile_session=None) -> int:
                 return build_application(agent_config_override=startup_agent_config,
                     full_local_read_acknowledged=full_local_read_acknowledged, **kwargs)
             owner = ProfileApplication(app, PATHS.root, compose, manager=manager, initial_session=profile_session,
-                initial_geometry=loading.geometry, initial_cover=loading,
+                initial_geometry=loading.geometry, initial_cover=loading, persistent=True,
                 legacy_logging=lambda: configure_logging(PATHS.state / "orsi.log"))
             instance.activation_requested.connect(owner.activate)
             if getattr(loading, "close_requested", False) is not True:

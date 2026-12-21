@@ -28,6 +28,7 @@ class NotifyIconData(ctypes.Structure):
 
 class WindowsNotifications(QWidget):
     clicked = Signal()
+    context_requested = Signal()
     callback_message = 0x8000 + 102
 
     def __init__(self, parent):
@@ -63,7 +64,9 @@ class WindowsNotifications(QWidget):
         data.uID = 1
         return data
 
-    def _install(self):
+    def install(self):
+        if self._closed:
+            return False
         if self._installed:
             return True
         data = self._data()
@@ -78,7 +81,7 @@ class WindowsNotifications(QWidget):
         return self._installed
 
     def show_message(self, title, message):
-        if self._closed or not self._install():
+        if not self.install():
             return False
         data = self._data()
         data.uFlags = 0x10  # NIF_INFO
@@ -95,11 +98,14 @@ class WindowsNotifications(QWidget):
         native = wintypes.MSG.from_address(int(message))
         if self.taskbar_created and native.message == self.taskbar_created and not self._closed:
             self._installed = False
-            self._install()
+            self.install()
             return True, 0
         elif native.message == self.callback_message:
-            if native.lParam & 0xffff in {0x405, 0x400, 0x401, 0x202}:
+            event = native.lParam & 0xffff
+            if event in {0x405, 0x400, 0x401, 0x202}:
                 self.clicked.emit()  # Balloon click, keyboard select or tray click.
+            elif event in {0x7B, 0x205}:  # WM_CONTEXTMENU or legacy right release
+                self.context_requested.emit()
             return True, 0
         return super().nativeEvent(event_type, message)
 

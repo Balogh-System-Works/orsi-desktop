@@ -58,7 +58,8 @@ from app.ui.skill_picker import SkillPicker
 from app.ui.settings_panel import SettingsPanel
 from app.ui.inputs import ScrollSafeComboBox
 from app.ui.notifications import NotificationManager
-from app.runtime.semantic_progress import ProgressPhase, SemanticProgress, attention_event
+from app.runtime.semantic_progress import ProgressPhase, attention_event
+from app.ui.workstation import WorkstationRuntime
 from app.runtime.skills.activation import SkillActivationError
 from app.ui.settings_motion import SettingsIconButton
 from app.ui.window_frame import CAPTION_HEIGHT, DEFAULT_WINDOW_SIZE, DragStrip, WindowControls, WindowsFrame
@@ -91,20 +92,6 @@ from app.ui.themes import ORIGINAL_FALLBACK_COLORS
 
 
 log = logging.getLogger(__name__)
-
-
-def shutdown_composition(service, inference):
-    """Release the conversation and close any inference it does not own."""
-    shutdown = getattr(service, "shutdown", None)
-    close = getattr(inference, "close", None)
-    inference_released = False
-    try:
-        if callable(shutdown):
-            shutdown()
-            inference_released = getattr(service, "inference", None) is inference
-    finally:
-        if not inference_released and callable(close):
-            close()
 
 
 _ICON_DIRECTORY = Path(__file__).with_name("assets")
@@ -327,7 +314,24 @@ class MainWindow(QMainWindow):
     _follow_up_ready = Signal(object, object)
     _title_changed = Signal()
     approval_requested = Signal(object)
+    shutdown_completed = Signal()
     gui_language_changed = Signal(str)
+
+    @property
+    def thread(self):
+        return self.runtime.turn_thread or self._view_thread
+
+    @thread.setter
+    def thread(self, value):
+        self._view_thread = value
+
+    @property
+    def worker(self):
+        return self.runtime.turn or self._view_worker
+
+    @property
+    def _progress(self):
+        return self.runtime.progress
 
     def __init__(
         self,
@@ -337,20 +341,21 @@ class MainWindow(QMainWindow):
         inference=None,
         preferences_store=None,
         semantic_progress_enabled=None,
+        *, runtime=None,
     ):
         super().__init__()
         _load_ui_font()
         del hostname
-        self.service = service
+        self.runtime = runtime or WorkstationRuntime(service, inference)
+        self.service = self.runtime.service
         self._semantic_progress_enabled = (os.environ.get("ORSI_ENABLE_SEMANTIC_PROGRESS", "1").lower()
             in {"1", "true", "yes", "on"}) if semantic_progress_enabled is None else semantic_progress_enabled
-        self._progress = None
         self._progress_timer = QTimer(self)
         self._progress_timer.setSingleShot(True)
         self._progress_timer.timeout.connect(self._flush_progress)
         self._operation_review_dialog = None
         self.setAcceptDrops(True)
-        self.inference = inference
+        self.inference = self.runtime.inference
         self.startup_error = startup_error
         self._preferences_store = preferences_store
         self.motion_controller = MotionController(self, preferences_store)
@@ -372,7 +377,7 @@ class MainWindow(QMainWindow):
         if callable(configure_approval):
             configure_approval(self._tool_approval_required)
         self.notifications = NotificationManager(self, preferences_store)
-        self.thread = None
+        self._view_thread = None
         self._closing = False
         self._profile_view_stopped = False
         self._close_started = None
@@ -397,7 +402,7 @@ class MainWindow(QMainWindow):
         self._image_request_draft = None
         self._image_in_flight = False
         self._image_stopping = False
-        self.worker = None
+        self._view_worker = None
         self._history_list_thread = None
         self._history_list_worker = None
         self._history_loaded = False
@@ -427,10 +432,11 @@ class MainWindow(QMainWindow):
         if getattr(service, "titles", None) is not None:
             self._title_changed.connect(self._refresh_titles, Qt.ConnectionType.QueuedConnection)
             service.titles.changed = self._title_changed.emit
-        self.approval_requested.connect(self._show_approval, Qt.ConnectionType.QueuedConnection)
-        bind_approval = getattr(service, "set_approval_requester", None)
-        if callable(bind_approval):
-            bind_approval(self.approval_requested.emit)
+        self.approval_requested.connect(self._show_approval)
+        self.runtime.approval_requested.connect(self.approval_requested)
+        self.runtime.preview_changed.connect(self._stream_preview)
+        self.runtime.progress_changed.connect(self._receive_progress)
+        self.runtime.turn_stopped.connect(self._turn_stopped)
 
         self.setObjectName("mainWindow")
         self.setWindowTitle(ui_text('O.R.S.I'))
@@ -1535,10 +1541,24 @@ class MainWindow(QMainWindow):
                                       clear=self._clear_profile_view)
         self.destroyed.connect(unregister)
 
+    def detach(self):
+        # Never leave a microphone or Live transport listening invisibly.
+        self.input.dismiss_suggestion()
+        self._restore_dictation()
+        self._close_voice_view()
+        if getattr(self, "_profile_locked", False):
+            page = self.personal_profile_page
+            for name in ("password", "recovery"):
+                field = getattr(page, name, None)
+                if field is not None:
+                    field.clear()
+        self.hide()
+
     def _stop_profile_view(self):
         if QThread.currentThread() != QWidget.thread(self):
             raise RuntimeError("Close the personal profile on the interface thread.")
         self._closing = True
+        self.runtime.revoke()
         self._restore_dictation()
         self._profile_view_stopped = True
         self.input.dismiss_suggestion()
@@ -2484,7 +2504,7 @@ class MainWindow(QMainWindow):
         self._set_busy(True, refresh_controls=not form_answer)
         if form_answer:
             self._collapse_questions()
-        self.worker = ConversationWorker(self.service, message, skill_name=skill_name, attachments=attachments,
+        worker = ConversationWorker(self.service, message, skill_name=skill_name, attachments=attachments,
                                          report_admission=first_send or self._question_panel is not None or self._browsing_history,
                                          narrative_enabled=self._semantic_progress_enabled or live_task_id is not None,
                                          resume_session_id=self._view_session_id if self._view_paged or self._browsing_history else None,
@@ -2493,7 +2513,7 @@ class MainWindow(QMainWindow):
                                          history_anchor=self._history_oldest_key, voice_task_id=live_task_id,
                                          voice_context=self._live_voice.tasks.tasks[live_task_id].context
                                          if live_task_id is not None else ())
-        self._start_conversation_worker(self.worker)
+        self._start_conversation_worker(worker)
         return True
 
     def _voice_submission_notice(self, notice, live_task_id):
@@ -2517,8 +2537,8 @@ class MainWindow(QMainWindow):
         self._status_refresh_band = band
         self._set_busy(True, thinking=False, refresh_controls=False)
         self.stop.setEnabled(False)
-        self.thread = QThread()
-        self.worker = StatusWorker(self.service, context=context, fresh=self._pending_new_chat)
+        self._view_thread = QThread()
+        self._view_worker = StatusWorker(self.service, context=context, fresh=self._pending_new_chat)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.finished.connect(self._status_succeeded)
@@ -2594,29 +2614,19 @@ class MainWindow(QMainWindow):
         if self.follow_up_toggle.isChecked() and worker.voice_task_id is None and not self._voice_view_active:
             from app.conversation.follow_up import FollowUp
             worker.follow_up = FollowUp()
-        self.thread = QThread()
-        self.worker = worker
-        self._progress = SemanticProgress(self.worker.task_id, self.worker.run_id)
-        self.worker.moveToThread(self.thread)
-        self.thread.started.connect(self.worker.run)
-        self.worker.finished.connect(self._worker_succeeded)
-        self.worker.failed.connect(self._worker_failed)
-        self.worker.activity.connect(self._set_working_activity)
-        self.worker.progress.connect(self._receive_progress, Qt.ConnectionType.QueuedConnection)
-        self.worker.narrative.connect(self._receive_narrative, Qt.ConnectionType.QueuedConnection)
-        self.worker.history_cursor.connect(self._continued_history_cursor)
-        self.worker.context_updated.connect(self._receive_context_budget, Qt.ConnectionType.QueuedConnection)
-        self.worker.text_updated.connect(self._stream_preview)
-        self.worker.skill_used.connect(self._set_user_message_skill)
-        self.worker.admitted.connect(self._attachment_admitted)
-        self.worker.draft_rejected.connect(self._restore_attachment_draft)
-        self.worker.finished.connect(self.thread.quit)
-        self.worker.failed.connect(self.thread.quit)
-        self.thread.finished.connect(self._thread_finished)
+        worker.finished.connect(self._worker_succeeded)
+        worker.failed.connect(self._worker_failed)
+        worker.activity.connect(self._set_working_activity)
+        worker.narrative.connect(self._receive_narrative, Qt.ConnectionType.QueuedConnection)
+        worker.history_cursor.connect(self._continued_history_cursor)
+        worker.context_updated.connect(self._receive_context_budget, Qt.ConnectionType.QueuedConnection)
+        worker.skill_used.connect(self._set_user_message_skill)
+        worker.admitted.connect(self._attachment_admitted)
+        worker.draft_rejected.connect(self._restore_attachment_draft)
         if getattr(self.service, "supports_context_reporting", False) is True:
             self._context_base = None
             self.context_window.set_preparing()
-        self.thread.start()
+        self.runtime.start(worker)
         return True
 
     @Slot()
@@ -2781,6 +2791,7 @@ class MainWindow(QMainWindow):
             self.composer, self.service, record, self._approval_finished,
         )
         if panel is None:
+            self.runtime.review_finished()
             return
         if self._question_exit:
             self._approval_transition.setCurrentTime(self._approval_transition.duration())
@@ -2818,13 +2829,13 @@ class MainWindow(QMainWindow):
         self.notifications.notify("approval")
 
     def _approval_finished(self) -> None:
+        self.runtime.review_finished()
         panel = self._approval_panel
         self._approval_panel = None
         voice_task_id = getattr(self.worker, "voice_task_id", None)
         if voice_task_id is not None:
             self._live_voice.approval(voice_task_id, False)
         if self._semantic_progress_enabled and self._progress is not None and not self._progress.closed:
-            self._progress.waiting = False
             self._display_progress(self._progress.phase)
         if panel is not None:
             self._composer_stack.removeWidget(panel)
@@ -2913,8 +2924,8 @@ class MainWindow(QMainWindow):
         self._set_busy(True)
         self.chat.set_thinking(False)
         self._preview_active = False
-        self.thread = QThread()
-        self.worker = AnswerVisualizationWorker(self.service, band.message_key)
+        self._view_thread = QThread()
+        self._view_worker = AnswerVisualizationWorker(self.service, band.message_key)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.finished.connect(self._visualization_succeeded)
@@ -3084,16 +3095,20 @@ class MainWindow(QMainWindow):
         self.input.finish_follow_up(job, prompt)
 
     @Slot()
+    def _turn_stopped(self):
+        if not self._browsing_history:
+            self._view_directory_changed = False
+        self._thread_finished()
+
+    @Slot()
     def _thread_finished(self) -> None:
         status_work = isinstance(self.worker, StatusWorker)
         history_open = isinstance(self.worker, HistoryWorker)
         new_session = isinstance(self.worker, NewSessionWorker)
-        if isinstance(self.worker, ConversationWorker) and not self._browsing_history:
-            self._view_directory_changed = False
-        if self.thread is not None:
-            self.thread.deleteLater()
-        self.thread = None
-        self.worker = None
+        if self._view_thread is not None:
+            self._view_thread.deleteLater()
+        self._view_thread = None
+        self._view_worker = None
         self._visualization_band = None
         self._active_user_message_band = None
         self._question_submission = False
@@ -3219,9 +3234,8 @@ class MainWindow(QMainWindow):
     def _cancel_worker_task(self):
         if self._approval_panel is not None:
             self._approval_panel.reject()
-        cancel = getattr(self.service, "cancel_current_task", None)
-        if callable(cancel):
-            if cancel():
+        if callable(getattr(self.service, "cancel_current_task", None)):
+            if self.runtime.cancel():
                 self._image_stopping = True
             self.stop.setEnabled(False)
             self._set_working_activity("Stopping…")
@@ -3276,15 +3290,14 @@ class MainWindow(QMainWindow):
             if live_text:
                 self._live_voice.narrate(voice_task_id, live_text)
 
-    @Slot(object)
-    def _receive_progress(self, event):
+    @Slot(object, object)
+    def _receive_progress(self, event, sentence=None):
         voice_task_id = getattr(self.worker, "voice_task_id", None)
         if (voice_task_id is not None and (event.task_id, event.run_id) == (self.worker.task_id, self.worker.run_id)):
             self._live_voice.progress(voice_task_id, event.phase)
         if (not self._semantic_progress_enabled or self._progress is None
                 or self.thread is None or self._image_stopping or getattr(self, "_closing", False)):
             return
-        sentence = self._progress.advance(event)
         if sentence is not None:
             self._display_progress(sentence)
         self._schedule_progress()
@@ -3379,8 +3392,8 @@ class MainWindow(QMainWindow):
         self._set_busy(True, thinking=False, refresh_controls=False)
         self.stop.setEnabled(False)
         self.context_window.clear(ui_extra("Opening conversation…"))
-        self.thread = QThread()
-        self.worker = NewSessionWorker(self.service, directory=self._view_directory, session_id=self._new_chat_id)
+        self._view_thread = QThread()
+        self._view_worker = NewSessionWorker(self.service, directory=self._view_directory, session_id=self._new_chat_id)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.finished.connect(self._new_session_ready)
@@ -3531,8 +3544,8 @@ class MainWindow(QMainWindow):
         self._set_busy(True)
         self.stop.setEnabled(False)
         self.chat.set_thinking(False)
-        self.thread = QThread()
-        self.worker = HistoryWorker(self.service, session_id, cursor=cursor)
+        self._view_thread = QThread()
+        self._view_worker = HistoryWorker(self.service, session_id, cursor=cursor)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.finished.connect(self._history_opened)
@@ -3907,8 +3920,8 @@ class MainWindow(QMainWindow):
         self._set_busy(True)
         self.stop.setEnabled(False)
         self.activity.set_activity(ui_text('Loading local model...'))
-        self.thread = QThread()
-        self.worker = ModelSwitchWorker(self.service, requested)
+        self._view_thread = QThread()
+        self._view_worker = ModelSwitchWorker(self.service, requested)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.finished.connect(self._local_model_selected)
@@ -4043,6 +4056,7 @@ class MainWindow(QMainWindow):
         self.input.dismiss_suggestion()
         self._close_started = monotonic()
         self._closing = True
+        self.runtime.revoke()
         self._restore_dictation()
         self.setEnabled(False)
         self._context_draft_timer.stop()
@@ -4081,7 +4095,7 @@ class MainWindow(QMainWindow):
     def _release_backend(self):
         try:
             try:
-                shutdown_composition(self.service, self.inference)
+                self.runtime.shutdown()
             finally:
                 self._ptt.drain()
         except Exception as error:
@@ -4114,6 +4128,7 @@ class MainWindow(QMainWindow):
         self.gui_language_settings.close()
         self._close_complete = True
         self.close()
+        self.shutdown_completed.emit()
 
     def _sync_inference_selector(self) -> None:
         if self.inference is None:

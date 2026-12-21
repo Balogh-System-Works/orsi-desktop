@@ -7,4 +7,23 @@
 - app/vault/ manages profile creation, encrypted storage, credentials, history, and backups. app/portable/ manages installation identity and development tooling. Runtime state and personal data are created locally.
 - app/ui/ provides the Qt desktop, themes, model and personality controls, and approval prompts. app/voice/ handles press-to-talk, audio and opt-in Live sessions. app/runtime/skills/ handles explicit selection and import of compatible instruction packages.
 
+## Desktop workstation lifetime
+
+DesktopInstance admits one owner per installation before profile startup.
+The user-only activation channel accepts no commands or profile data.
+ProfileApplication owns the Windows tray and the active WorkstationRuntime
+in the same Qt process. The runtime keeps the conversation service, engine,
+turn worker, thread, progress and current review across window closes.
+MainWindow stays cached to render changes and preserve drafts. Showing it
+again requires no model request, service reconstruction or settings reload.
+
+ConversationService and its AgentRuntime retain cancellation, permission and
+approval authority. Session revocation stops, drains and clears old consumers
+before the next profile can supply work. Quit and approved update restart
+use asynchronous shutdown while Qt continues delivering worker completions.
+The installation lock is released after profile shutdown. See
+[background operation](docs/getting-started.md#use-desktop-in-the-background).
+
+## Document support
+
 The app can read supported Office file formats as attachments using general parsers. The retired Office MCP implementation and registrations are absent. Compatibility readers can still display historical Office receipts locally and omit retired arguments and results from provider history. [Security architecture](docs/security-architecture.md).

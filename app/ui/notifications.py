@@ -29,6 +29,7 @@ class NotificationManager(QObject):
         self.enabled = True
         self.sound = "noti_1.ogg"
         self.backend = None
+        self.shared_backend = None
         self.player = None
         self.audio = None
         self.closed = False
@@ -120,13 +121,15 @@ class NotificationManager(QObject):
         self.play_sound(preview=False)
         QApplication.alert(self.window)
         try:
-            self._ensure_backend()
-            if self.backend is not None:
+            if self.shared_backend is None:
+                self._ensure_backend()
+            backend = self.shared_backend or self.backend
+            if backend is not None:
                 if sys.platform == "win32":
-                    if not self.backend.show_message(title, message):
+                    if not backend.show_message(title, message):
                         log.warning("Desktop notification could not be displayed.")
                 else:
-                    self.backend.showMessage(title, message)
+                    backend.showMessage(title, message)
         except Exception:
             log.warning("Desktop notifications are unavailable.")
 
@@ -156,6 +159,7 @@ class NotificationManager(QObject):
         if self.closed:
             return
         self.closed = True
+        self.shared_backend = None
         if self.player is not None:
             self.player.shutdown()
         if self.backend is not None:

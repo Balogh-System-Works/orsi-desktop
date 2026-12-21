@@ -8,7 +8,8 @@ from PySide6.QtCore import QEasingCurve, QEvent, QObject, QThread, QTimer, Signa
 
 from app.runtime.cancellation import CancellationSource, TaskCancelled
 from app.state.storage import JsonStore
-from app.ui.main_window import MainWindow, shutdown_composition
+from app.ui.main_window import MainWindow
+from app.ui.workstation import WorkstationRuntime
 from app.ui.motion_runtime import MotionVariantAnimation
 from app.ui.personal_profile import PersonalProfilePage, restore_dialog
 from app.ui.profile_loading import ProfileLoadingCover, ProfileLoadingWindow
@@ -41,7 +42,8 @@ class ProfileUnlockWorker(QThread):
 
 class ProfileApplication(QObject):
     def __init__(self, application, application_root, builder, *, manager=None, initial_session=None,
-                 legacy_logging=None, window_factory=None, initial_geometry=None, initial_cover=None):
+                 legacy_logging=None, window_factory=None, initial_geometry=None, initial_cover=None,
+                 persistent=False):
         super().__init__(application)
         self.application, self.builder = application, builder
         self.manager = manager or ProfileManager(application_root)
@@ -51,7 +53,11 @@ class ProfileApplication(QObject):
         self.window_factory = window_factory or MainWindow
         self.initial_geometry = initial_geometry
         self.initial_cover = initial_cover
-        self._composition = (None, None)
+        self.runtime = None
+        self.tray = None
+        self._persistent = persistent
+        self._detached = False
+        self._quit_requested = False
         self.window = None
         self._retired = []
         self._transitioning = False
@@ -79,6 +85,15 @@ class ProfileApplication(QObject):
             self.manager.known_roots.add(backend.root)
 
     def start(self):
+        if self._persistent and self.application.platformName() == "windows":
+            from app.ui.workstation_tray import WorkstationTray
+            tray = WorkstationTray(self.manager.application_root, self.activate, self.request_quit)
+            if tray.install():
+                self.enable_tray(tray)
+            else:
+                tray.shutdown()
+                tray.deleteLater()
+                logging.getLogger(__name__).warning("System tray unavailable. Window close will exit.")
         if (self.manager.locator is not None and not self.manager.encrypted and not self.manager.active
                 and not self.manager.deletion_pending):
             try:
@@ -87,6 +102,31 @@ class ProfileApplication(QObject):
                 self.render(public_error(error))
                 return
         self.render()
+
+    def enable_tray(self, tray):
+        self.tray = tray
+        self._quit_on_close = self.application.quitOnLastWindowClosed()
+        self.application.setQuitOnLastWindowClosed(False)
+
+    @Slot()
+    def request_quit(self):
+        if self._quit_requested or self._shutting_down:
+            return
+        if self._transitioning and self._unlock_worker is None:
+            # A cover can run a nested event loop during profile replacement.
+            QTimer.singleShot(100, self, self.request_quit)
+            return
+        self._quit_requested = True
+        self.idle_timer.stop()
+        if self.window is not None:
+            self.window.close()
+        else:
+            self.application.quit()
+
+    @Slot()
+    def _shutdown_completed(self):
+        if self.sender() is self.window and self._quit_requested:
+            self.application.quit()
 
     def _flush_preferences(self):
         window = self.window
@@ -117,7 +157,7 @@ class ProfileApplication(QObject):
         self._legacy_pending = None
 
     def transition(self, action, *, renew=False, success=""):
-        if self._transitioning or self._shutting_down:
+        if self._transitioning or self._shutting_down or self._quit_requested:
             return
         self._transitioning = True
         self.idle_timer.stop()
@@ -257,9 +297,14 @@ class ProfileApplication(QObject):
                     if cover is not None:
                         cover.close()
                         cover.deleteLater()
-                    self.window.close()
-                    if not self.window.isVisible():
-                        self.application.quit()
+                    if self.tray is not None and not self._quit_requested:
+                        self._close_after_unlock = False
+                        self._unlock_animation = None
+                        self.render()
+                    else:
+                        self.window.close()
+                        if self.tray is None and not self.window.isVisible():
+                            self.application.quit()
             else:
                 if self.manager.active:
                     self._legacy_selected = False
@@ -267,15 +312,28 @@ class ProfileApplication(QObject):
         finally:
             self._transitioning = False
 
+    @Slot()
     def activate(self):
+        if self._quit_requested or self._shutting_down or self._transitioning:
+            return
+        if self._detached:
+            # A resume or second launch may beat the idle timer after sleep.
+            self.check_idle()
         window = self.window
         if window is None or self._transitioning or self._shutting_down or getattr(window, "_closing", False):
             return
+        self._detached = False
         if window.isMinimized():
             window.showNormal()
         window.show()
         window.raise_()
         window.activateWindow()
+        # A platform may retain the same focused native handle across hide/show
+        # and omit the activation change. Restore widget shortcuts only when
+        # the platform already gave this window focus.
+        if (window.windowHandle() is not None and self.application.focusWindow() is window.windowHandle()
+                and self.application.activeWindow() is None):
+            self.application.setActiveWindow(window)
         page = window.personal_profile_page
         login = getattr(window, "login_panel", None)
         if login is not None:
@@ -283,6 +341,8 @@ class ProfileApplication(QObject):
             login.raise_()
         if not self.manager.active and hasattr(page, "password"):
             page.password.setFocus()
+        elif window._approval_panel is not None:
+            window._approval_panel.setFocus()
 
     def render(self, message="", *, show_profile=False, loading=None):
         try:
@@ -305,7 +365,7 @@ class ProfileApplication(QObject):
                         loading.dismiss(reveal=self.window)
                         if getattr(loading, "close_requested", False) and self.window is not None:
                             self.window.close()
-                            if not self.window.isVisible():
+                            if self.tray is None and not self.window.isVisible():
                                 self.application.quit()
                     finally:
                         loading.deleteLater()
@@ -358,8 +418,12 @@ class ProfileApplication(QObject):
                 self.legacy_logging()
             service, host, error, inference = self.builder(session_credentials=True)
             preferences = JsonStore(self.manager.application_root / "state/ui_preferences_v1.json")
-        self._composition = (service, inference)
-        self.window = self.window_factory(service, host["hostname"], error, inference, preferences)
+        self.runtime = WorkstationRuntime(service, inference)
+        self.window = self.window_factory(service, host["hostname"], error, inference, preferences,
+                                          runtime=self.runtime)
+        if self.tray is not None:
+            self.window.notifications.shared_backend = self.tray
+            self.window.shutdown_completed.connect(self._shutdown_completed)
         if old is not None:
             self.window.setGeometry(old.geometry())
         elif self.initial_geometry is not None:
@@ -443,7 +507,8 @@ class ProfileApplication(QObject):
             self.window.setWindowState(old.windowState())
         if getattr(cover, "close_requested", False) is True:
             return
-        self.window.show()
+        if not self._detached:
+            self.window.show()
         if locked:
             self.window.settings_panel.hide()
             self.window.login_panel.show()
@@ -484,6 +549,21 @@ class ProfileApplication(QObject):
         self._retired = keep
 
     def eventFilter(self, watched, event):  # noqa: N802
+        if (self.tray is not None and not self._quit_requested and not self._shutting_down
+                and watched is self.window and event.type() == QEvent.Type.Close
+                and not self.window._closing):
+            if getattr(self.window, "pending_update", None) or not self.tray.install():
+                self._quit_requested = True
+                self.idle_timer.stop()
+            else:
+                self._detached = True
+                self.window.detach()
+                if self._unlock_worker is None:
+                    event.ignore()
+                    return True
+                # Cancel an unfinished unlock before returning to a hidden login.
+                if self._unlock_cover is not None:
+                    self._unlock_cover.hide()
         if self._unlock_worker is not None and (
                 watched is self.window and event.type() == QEvent.Type.Close
                 or watched is self.application and event.type() == QEvent.Type.Quit):
@@ -491,7 +571,7 @@ class ProfileApplication(QObject):
             self._unlock_worker.cancellation.cancel()
             event.ignore()
             return True
-        if event.type() in {QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
+        if not self._detached and event.type() in {QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
                             QEvent.Type.Wheel, QEvent.Type.TouchBegin}:
             self.last_activity = monotonic()
         return False
@@ -513,6 +593,11 @@ class ProfileApplication(QObject):
             return
         self._shutting_down = True
         self.idle_timer.stop()
+        if self.tray is not None:
+            self.tray.shutdown()
+            self.tray.deleteLater()
+            self.tray = None
+            self.application.setQuitOnLastWindowClosed(self._quit_on_close)
         if self._unlock_worker is not None:
             self._unlock_worker.cancellation.cancel()
             if not self._unlock_worker.wait(30000):
@@ -542,7 +627,9 @@ class ProfileApplication(QObject):
                     if legacy:
                         window._stop_profile_view()
                     try:
-                        shutdown_composition(*self._composition)
+                        if self.runtime is not None:
+                            self.runtime.revoke()
+                            self.runtime.shutdown()
                     finally:
                         if legacy:
                             window._drain_profile_view()
@@ -552,7 +639,7 @@ class ProfileApplication(QObject):
         finally:
             try:
                 self.manager.lock()
-                credentials = getattr(self._composition[1], "credential_provider", None)
+                credentials = getattr(self.runtime.inference, "credential_provider", None) if self.runtime else None
                 if credentials is not None and getattr(credentials.session, "ephemeral", False):
                     credentials.session.lock()
             except Exception as error:

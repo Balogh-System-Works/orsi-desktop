@@ -10,6 +10,26 @@ The launcher prepares the portable CPython 3.12 runtime and dependencies and the
 
 Allow 2 GiB of free space for downloads, temporary staging, and the cloud runtime. The first setup or a repair needs HTTPS access to GitHub Releases, PyPI, and the Playwright browser CDN, including their download hosts. Browser preview inspection uses the application-local Chromium shell installed by the launcher. A valid runtime can be reused offline. Online provider, web search, and Live voice features still require network access.
 
+## Use Desktop in the background
+
+On Windows, closing the Desktop window leaves O.R.S.I. in the notification
+area. Click its icon or launch the same installation again to reopen the
+current session. An active reply keeps running. A pending approval still
+requires your decision and keeps its original expiry time. Closing the window
+stops microphone capture and disconnects Live voice. Reconnect to talk again.
+
+**Closing the window leaves the profile unlocked.** Use **Lock** in Personal
+profile before leaving a shared computer, or configure the idle lock.
+Locking or switching the profile stops its work. Sleep suspends availability.
+
+Right-click the icon and choose **Quit O.R.S.I.** to cancel active work and
+wait for shutdown before moving the installation or its data. If Windows
+cannot register the tray icon at startup, closing the window exits instead.
+To start this installation at sign-in, choose **Launch at Windows sign-in**
+in the tray menu. This is off by default and uses the current Windows account.
+Uncheck it before moving the folder. The normal launcher and profile unlock
+rules still apply. Exported Portable nodes retain their original lifecycle.
+
 ## Update a Git clone
 
 Use a regular Windows checkout of [Balogh-System-Works/orsi-desktop](https://github.com/Balogh-System-Works/orsi-desktop) with its own `.git` folder, a clean `main` branch and a single official `origin`. HTTPS, `git@github.com:` and `ssh://git@github.com/` origins are supported. Existing clones can keep `poetaservus/orsi-desktop` as their local origin. The updater leaves Git configuration unchanged and fetches directly from the organization. For versions before `41fca88`, see [one-time recovery](#recover-a-clone-that-missed-an-updater-change) first.
