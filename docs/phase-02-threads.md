@@ -1,0 +1,201 @@
+# Phase 02 · Threads and observability
+
+## Integration and baseline
+
+Reviewed all 12 changed files and the Phase 01 report. The initial checkout
+was clean on codex/phase-01-shared-runtime, one commit ahead of local and live
+origin/main at 978ebc0. Only one worktree. Product owner accepted Phase 01,
+including stopping Live and microphone capture on detach. Fast-forwarded main,
+pushed main alone and verified GitHub returned 578a2c0caf69fdebf634c806f556185091822de6.
+Deleted the merged local branch. Created codex/phase-02-threads-observability
+at that revision in this checkout, to retain locally for review.
+
+Portable v1.0.0 still resolves to afff027d and the 894-blob digest matches the
+pin. The local recovery tag remains c757f60. No tag updates. Carry forward
+the two accepted archive-audit failures and the Qt focus fallback warning.
+Windows sign-in, Explorer restart, sleep, real provider and audio hardware
+and fresh online Portable deployment remain release checks.
+
+The 56-case Phase 01 matched selection plus the eight offscreen workstation
+cases on unchanged 578a2c0 yielded 62 passes and the same two failures at
+test_privacy_security.py line 596. Reserve another 64 executions for comparison.
+Use at most 72 other cases including reruns and native checks. Reuse the
+installed CPython 3.12.16 and Qt runtime. Disposable synthetic data lives
+under state/phase02 and will be removed. Expected scratch below 100 MiB.
+
+## Findings and plan
+
+- ProfileApplication currently controls one view and WorkstationRuntime per
+  unlock. Keep one installation owner, tray, profile, vault and lifecycle.
+  Introduce a profile-scoped coordinator. Retain the original Qt conversation
+  surface per open thread for drafts, media, composer, history, review and voice.
+  Show only the selected surface. Switch without moving signal connections.
+- ConversationService owns its run lock, cancellation, active turn, skill and
+  reference selections, request measurements, workspace boundary, documents
+  and compaction context. Its inference adapter also has mutable text, activity,
+  recipient, cancellation and attachment bindings. Give each thread its own
+  service and adapter. Use the existing configuration and profile stores for
+  defaults. Never change recipients implicitly to continue old history.
+- AgentRuntime owns task caches, run gate and lifetime cancellation. ToolHost
+  owns manual review state. Share the profile's journaled executor across
+  separately composed runtimes. Its existing locked admission excludes
+  concurrent mutations, caps parallel reads and retains poison/replay checks.
+  Never construct a second recovery journal over live calls. Bound concurrent
+  turns at two, independent of how many conversations are saved.
+- The active store historically snapshots to archives on replacement. Open
+  additional conversations on their own canonical archive path. Keep existing
+  title rules, attachment identity, evidence handling, scope checks, recovery
+  and vault-backed metadata. Block deletion of open records. Require explicit
+  user action for checkpoint continuation.
+- Build theme-aware collapsible navigation and inspector using the existing
+  layout. Scope telemetry by thread, keep host sampling independent, avoid
+  model calls, and constrain background Git inspection to local read-only
+  operations. Validate on native Windows and inspect synthetic screenshots.
+- Run focused tests for isolation, cancellation, settings, restart and conflict
+  handling, followed by matched regression checks and artifact cleanup.
+
+## Implementation log
+
+The initial four offscreen cases exercised two live streams, the third-turn
+limit, switch, detach, cancellation and both encrypted profile transitions.
+Three passed. The two-review fixture did not reach manual review with a write
+inside the application installation. Move the test document to its own
+synthetic workspace and check the exact files and approval IDs. The inspector
+samples host counters every four seconds and requests an isolated local Git
+read on selection or refresh. No provider requests are used for telemetry.
+
+The corrected Windows review and streaming cases both passed. The first
+five renders showed a small inspector glyph and a stale placeholder before
+the second turn settled. Replaced the glyph with a mirrored history icon and
+requested the existing worker admission signal for immediate title updates.
+The restart, Git, selected accounting, encrypted startup and pin checks passed.
+The conflict fixture initially submitted two permitted reads, then used an
+insufficient allow decision for a write. Retained the busy assertion and
+tested two explicitly approved write-class requests. The second returned
+EXECUTOR_BUSY, with zero invocations. Seven other targeted recipient,
+workspace and startup checks passed. Execution count through this point
+is 84 including the baseline, failed attempts and reruns.
+
+## Delivered boundaries and file map
+
+| Owner | Implementation and timing |
+| --- | --- |
+| Desktop | `app/ui/profile_application.py` retains one application, installation owner, tray, profile lifecycle and selected runtime. It composes the original MainWindow per open conversation. Only the selected window is shown. Quit waits for all views. |
+| Unlocked profile | `app/startup.py` composes a new service and adapters using the same profile, agent features and skill registry. `app/vault/session.py`, `credentials.py` and `profiles.py` track live stores, protect open history, and propagate saved credential policy, replacement and deletion across connection bindings. User-entered keys remain connection-local. |
+| Capability execution | `app/agent/bootstrap.py` and `tool_host.py` give each thread a private approval manager, registry bound to its own model, task state and cancellation lifetime. The profile shares review policy, journal, executor, atomic read/write claims, replay protection, poison and recovery review. Only the primary owns executor shutdown. |
+| Provider | `app/inference/hybrid.py` selects the archived mode without connecting. Existing recipient checks continue to gate requests. `openai_backend.py` and `openai_rate_limits.py` share a locked numeric quota ledger for the same saved recipient version while separating stream observers, runners, recipient revisions, request state and prompt cache namespaces. Rate waits release the lock. |
+| Thread | `app/conversation/store.py` keeps the original startup record and opens other IDs at their existing hashed archive paths. A scope change creates a different record when required. Attachments, histories, evidence, working directory, compaction, questions, sources, accounting and run IDs follow their owner. `titles.py` applies the original localized fallback and 28-character budget to transient labels. |
+| Navigation | `app/ui/threads.py` handles admission, unread activity and selection. `thread_panels.py` provides search, grouping, rename, release of idle secondary views, resume and independent toggles. Closing a thread preserves history. The primary remains available for the unlock. The profile's `state/thread_view_v1.json` holds panel preferences and unread IDs. Below 1,150 pixels the most recently requested panel takes priority. |
+| Presentation | `app/ui/workstation.py` and `main_window.py` route each worker to its own runtime, draft, preview, progress, context gauge and inline panel. Switching hides the previous view with the same microphone and Live shutdown as tray detach. Model and response choices update that view and saved defaults for future views. Existing views retain their choices. Profile review changes apply to future decisions, leaving pending approvals intact. |
+| Shared settings | `app/ui/settings_panel.py` guards profile web changes while siblings work. `personal_profile.py`, `desktop_update.py` and `portable_deployment.py` check sibling activity before deletion or maintenance. Desktop deployment controls changed. Frozen Portable source and release references did not. |
+| Inspector | `app/ui/observability.py` reads Windows system-time deltas, physical RAM, application-volume free space and runtime state. One sampler survives selection. Thread data comes from actual worker phases, the context gauge, recorded request totals and measured cached input. No missing reading is treated as an observed zero. The sources list is a short projection of draft and saved files, skills, delivered references and successful capability names. |
+| Verification | `tests/test_threads.py` uses temporary installations, profiles, scripted models, synthetic documents, real capability approval and execution, Windows Qt and a temporary Git repository. This document records integration, implementation and verification. |
+
+Two foreground turns can execute at once, including turns awaiting approval.
+A third request keeps its draft. The existing executor permits bounded parallel
+reads. A write conflicts with another active capability and receives a busy
+result. No automatic replay is introduced. Durable interrupted records and
+uncertain operations retain existing evidence and review gates. A verified
+checkpoint in the workstation requires explicit Resume. Ordinary closed
+conversations reopen for reading and a new user turn. Saved voice tasks remain
+view-only.
+
+Git inspection uses bundled Git on a worker with a three-second process timeout,
+disposable metadata, isolated configuration and disabled optional locks. It
+looks only at the selected local root. A generation check discards stale
+results. It lists up to three changed paths. Submodules, linked worktrees,
+network drives, protected paths, large indexes and some unusual refs or object
+stores can lack readings. Filters and repository-specific settings are deliberately
+excluded, so the projection can differ from a configured Git client. Refresh
+after external edits.
+
+## Verification record
+
+Used the existing Windows runtime, local pytest dependencies and isolated
+scratch with caching and plugin autoload disabled. Count includes every
+executed parameter and rerun. No automatic full suite. The matched selection
+is the Phase 01 regression list in [the previous report](phase-01-workstation.md)
+plus `tests/test_workstation.py -k "not native_tray"`.
+
+| Run | Cases | Result |
+| --- | ---: | --- |
+| Unmodified baseline | 64 | 62 passed, 2 accepted archive failures |
+| Initial offscreen and native fixtures | 6 | 5 passed, 1 write fixture corrected above |
+| Storage, startup, conflict and recipient checks | 14 | 12 passed, 2 conflict fixture failures corrected above |
+| Quota, cancellation, accounting and compaction | 12 | 12 passed |
+| Native Windows with real tray and compact layout | 10 | 10 passed |
+| Reopened attachment, Git and path layout | 1 | Passed |
+| Explicit resume, uncertain dispatch, encrypted recovery and titles | 13 | 13 passed |
+| Native Windows final thread module | 11 | 11 passed |
+| Live context display and short no-repository label | 1 | Passed on Windows |
+| Matched regression | 64 | 61 passed, 2 accepted failures and one shutdown regression |
+| Shutdown correction and concurrent switching | 4 | 4 passed |
+| **Total** | **200** | **192 passes, 8 failed executions including repeats and corrected fixtures** |
+
+The matched run exposed a construction failure that could orphan an inference
+engine. The primary runtime now belongs to ProfileApplication before it calls
+the window factory. A child build failure explicitly releases its new runtime.
+Reran all three entry-point cleanup variants and the two-stream switching case.
+The last result for each matched case is 62 passing and the original two
+failures. There was no second full matched run after this correction.
+
+Both parameters of
+`test_delete_archive_cascades_run_nodes_and_handles_managed_backup_choice`
+still fail at `tests/test_privacy_security.py:596` because the expected run node
+is unavailable. Assertions were preserved. The Phase 01 exception was
+accepted for that phase only. This remains an open issue for Phase 02 review.
+Qt also warns about the retained setActiveWindow focus fallback.
+
+### Visual review
+
+Eight local PNGs under `state/phase02-screenshots/` are review deliverables
+excluded from Git. Verified the retained copies by hash, removed the
+37,987,865-byte task scratch tree under `state/phase02/` and verified its
+absence. The synthetic review panel includes the local fixture
+path. No actual user conversation or provider was used. Captures used
+QWidget.grab on visible Windows Qt windows with the normal tray installed.
+Inspected the composer, panel toggles, selected and unread rows, two live
+streams, two simultaneous review requests, keyboard approval, attachment,
+Git and usage display at 1440 × 900 and 860 × 670. A long path initially
+overlapped the directory caption. It now has a separate row with a shortened
+label and a full accessible value and tooltip. The active context estimate
+updates when the worker publishes its budget.
+
+| File | View |
+| --- | --- |
+| concurrent.png | Two running threads in Field notes |
+| approval.png | Independent pending writes and selected operation preview |
+| unread.png | A stopped turn and a completed unread sibling |
+| workspace.png | Reopened document, Git branch, changes, tokens and cache |
+| threads.png, inspector.png, chat.png | Left only, right only and both collapsed |
+| compact.png | Narrow layout with the inspector selected |
+
+### Integrity and readiness
+
+Verified remote main and both local main references at 578a2c0. Neither
+implementation branch was present remotely. Portable tag object
+266e7e543e0ed2218964393cdcb929764ea7854c peels to
+afff027dff93a0eaec1c0efbe8beaaf65dcca838. Reconstructed the pinned manifest
+from all 894 blobs, with CMD line endings as shipped, and matched
+`e81e16bc8eb91168a87f7c79c3661cd0a99c6401d59e34f788fbfb4827cc775a`.
+The recovery commit remains c757f60f612e90d488b2890c9080e7d1bab6a129.
+The dedicated local Phase 02 branch is retained in the original checkout for
+review. No extra worktree, detached checkout, new tag or Phase 02 push.
+
+Ready for product-owner review and Phase 03 design. The profile-scoped
+coordinator, session IDs, isolated runtimes and read-only projections are
+extension points. This change adds no memory service, daemon, session API,
+network integration or web client. Keep these release checks open.
+
+- Repeat concurrent work with a real provider and two local models. Measure
+  GPU capacity, cold opens and long-history switching. Each open thread keeps
+  its own Qt view and adapter, so memory rises with open views. Close idle
+  secondary threads to release backends. Large archives can take time to open.
+- Exercise Live, push-to-talk, dictation and real devices through a switch,
+  lock and tray close. Confirm microphone release and retained text turns.
+- Check alternate themes, languages, DPI, mixed monitors, Windows sign-in,
+  Explorer restart and sleep recovery. New panel labels currently use English.
+- Recheck multi-workspace projects and actual deployment on a clean Windows
+  installation. Run the existing online Portable release checks separately.
+- Resolve or explicitly disposition the archive issue before release. Approve
+  integration separately after reviewing these findings.

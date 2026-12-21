@@ -65,6 +65,16 @@ def _fallback(text):
     return capitalized if len(capitalized) <= 28 else result
 
 
+def navigation_title(record):
+    """Keep transient first-message excerpts within the title budget too."""
+    title = record["title"]
+    if record.get("named") or title == "New conversation":
+        return title
+    if contains_credential(title, commentary=True):
+        return "Private conversation"
+    return _fallback(title) or "New conversation"
+
+
 def _parse(response):
     if not isinstance(response, str) or len(response) > 1024:
         return ""

@@ -252,7 +252,11 @@ class SettingsPanel(QFrame):
         general.addWidget(self.web_search_feedback)
         def select_web_search(enabled):
             try:
+                if window.threads and window.threads.siblings_busy(window):
+                    raise RuntimeError("Wait for the other requests to finish.")
                 window.service.select_web_search(enabled)
+                if window.threads:
+                    window.threads.sync_web_search(enabled)
                 self.web_search_feedback.setText("")
             except (OSError, ValueError, RuntimeError):
                 window.web_search_toggle.blockSignals(True)

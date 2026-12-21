@@ -16,6 +16,7 @@ class WorkstationRuntime(QObject):
     preview_changed = Signal(str)
     progress_changed = Signal(object, object)
     turn_stopped = Signal()
+    changed = Signal()
 
     def __init__(self, service, inference):
         super().__init__()
@@ -28,15 +29,19 @@ class WorkstationRuntime(QObject):
         self.pending_approval = None
         self.cancelling = False
         self.revoked = False
+        self.admit = None
+        self.failed = False
         self._review.connect(self._receive_review, Qt.ConnectionType.QueuedConnection)
         bind = getattr(service, "set_approval_requester", None)
         if callable(bind):
             bind(self._review.emit)
 
     def start(self, worker):
-        if self.revoked or self.turn is not None or worker.service is not self.service:
+        if (self.revoked or self.turn is not None or worker.service is not self.service
+                or self.admit is not None and not self.admit()):
             raise RuntimeError("The workstation cannot admit this turn.")
         self.turn = worker
+        self.failed = False
         self.progress = SemanticProgress(worker.task_id, worker.run_id)
         self.partial_text = ""
         self.cancelling = False
@@ -46,9 +51,16 @@ class WorkstationRuntime(QObject):
         worker.text_updated.connect(self._preview)
         worker.progress.connect(self._advance)
         worker.finished.connect(thread.quit)
+        worker.failed.connect(self._failed)
         worker.failed.connect(thread.quit)
         thread.finished.connect(self._settled)
         thread.start()
+        self.changed.emit()
+
+    @Slot()
+    def _failed(self):
+        if self.sender() is self.turn:
+            self.failed = True
 
     @Slot(object)
     def _advance(self, event):
@@ -84,16 +96,19 @@ class WorkstationRuntime(QObject):
         if self.progress is not None:
             self.progress.waiting = True
         self.approval_requested.emit(record)
+        self.changed.emit()
 
     def review_finished(self):
         self.pending_approval = None
         if self.progress is not None:
             self.progress.waiting = False
+        self.changed.emit()
 
     def cancel(self):
         cancel = getattr(self.service, "cancel_current_task", None)
         if callable(cancel) and cancel():
             self.cancelling = True
+            self.changed.emit()
         return self.cancelling
 
     def revoke(self):
@@ -109,6 +124,7 @@ class WorkstationRuntime(QObject):
         self.partial_text = ""
         self.cancelling = False
         self.turn_stopped.emit()
+        self.changed.emit()
 
     def shutdown(self):
         """Release the conversation and close any inference it does not own."""

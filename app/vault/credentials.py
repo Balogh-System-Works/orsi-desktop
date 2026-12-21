@@ -36,7 +36,20 @@ class CredentialProvider:
         if not isinstance(stored, dict):
             raise ValueError("Invalid protected credential policies.")
         self._policies = {_connection(c): CredentialPolicy(p) for c, p in stored.items()}
+        session.credential_providers.add(self)
         session.register(stop=self.end_all, clear=self._clear)
+
+    def _invalidate_connection(self, connection):
+        # Each thread owns a cancellable connection. Policy changes and
+        # credential revocation, unlike normal Stop, apply to the whole unlock.
+        failed = False
+        for provider in tuple(self.session.credential_providers):
+            try:
+                provider.end(connection)
+            except Exception:
+                failed = True
+        if failed:
+            raise RuntimeError("Connection credentials could not be fully released.")
 
     def configure(self, connection, policy=CredentialPolicy.ASK):
         connection = _connection(connection)
@@ -44,9 +57,11 @@ class CredentialProvider:
         with self.session.operation(), self._lock:
             proposed = {**self._policies, connection: policy}
             self._policy_store.save(proposed)
-            if self._policies.get(connection) != policy:
-                self.end(connection)
-            self._policies = proposed
+            changed = self._policies.get(connection) != policy
+            for provider in tuple(self.session.credential_providers):
+                provider._policies = dict(proposed)
+            if changed:
+                self._invalidate_connection(connection)
 
     def policy(self, connection):
         with self.session.operation(), self._lock:
@@ -106,11 +121,10 @@ class CredentialProvider:
         raw = self._secret(secret)
         with self.session.operation() as vault, self._lock:
             vault.put(connection + "/" + kind, raw, domain=Domain.CREDENTIAL)
-            if (kind == "api_key" and connection in self._active
-                    and self._policies.get(connection) == CredentialPolicy.SAVED):
+            if kind == "api_key" and self._policies.get(connection) == CredentialPolicy.SAVED:
                 # A cancelled prompt may have cached None; an active connection
                 # may also hold the previous saved key. Reload on the next begin.
-                self.end(connection)
+                self._invalidate_connection(connection)
 
     def saved_token(self, connection, *, kind):
         connection = _connection(connection)
@@ -126,7 +140,7 @@ class CredentialProvider:
         if kind not in {"api_key", "access_token", "refresh_token", "login_token"}:
             raise ValueError("Invalid connection token kind.")
         with self.session.operation() as vault, self._lock:
-            self.end(connection)
+            self._invalidate_connection(connection)
             key = connection + "/" + kind
             if key in vault.list_paths(domain=Domain.CREDENTIAL):
                 vault.delete((key,), domain=Domain.CREDENTIAL)

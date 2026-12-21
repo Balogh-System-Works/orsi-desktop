@@ -318,6 +318,16 @@ class HybridInferenceEngine(InferenceEngine):
         if callable(setter):
             setter(token)
 
+    def restore_thread_mode(self, mode: str) -> None:
+        """Select history's adapter during composition, before any requests."""
+        if mode not in self.available_modes:
+            raise InferenceUnavailable("The saved inference mode is unavailable.")
+        with self._lock:
+            self._mode = mode
+            active = self._engine_for(mode)
+            self.context_length = int(getattr(active, "context_length", 8192))
+            self.max_response_tokens = int(getattr(active, "max_response_tokens", 512))
+
     def set_mode(self, mode: str) -> None:
         normalized = str(mode).strip().casefold()
         if normalized not in self.available_modes:

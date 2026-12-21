@@ -54,6 +54,7 @@ class ProfileApplication(QObject):
         self.initial_geometry = initial_geometry
         self.initial_cover = initial_cover
         self.runtime = None
+        self.threads = None
         self.tray = None
         self._persistent = persistent
         self._detached = False
@@ -125,7 +126,10 @@ class ProfileApplication(QObject):
 
     @Slot()
     def _shutdown_completed(self):
-        if self.sender() is self.window and self._quit_requested:
+        if self.threads and self._quit_requested:
+            if all(view._close_complete for view in self.threads.views):
+                self.application.quit()
+        elif self.sender() is self.window and self._quit_requested:
             self.application.quit()
 
     def _flush_preferences(self):
@@ -141,6 +145,8 @@ class ProfileApplication(QObject):
         # Before any new selection, stop legacy work too; it cannot complete into
         # a newly selected profile. Keep undrained Qt workers alive for a retry.
         self._legacy_pending = window
+        if self.threads:
+            self.threads.release_siblings(window)
         window._stop_profile_view()
         shutdown = getattr(window.service, "shutdown", None)
         if callable(shutdown):
@@ -323,6 +329,8 @@ class ProfileApplication(QObject):
         if window is None or self._transitioning or self._shutting_down or getattr(window, "_closing", False):
             return
         self._detached = False
+        if self.threads:
+            self.threads.read_current()
         if window.isMinimized():
             window.showNormal()
         window.show()
@@ -373,8 +381,63 @@ class ProfileApplication(QObject):
                 # Retired views must survive the fade's local event loop.
                 self._collect_retired()
 
+    def make_view(self, runtime_owner, host, error, preferences, *, old=None, legacy=False,
+                  locked=False, setup_required=False, message="", section=None):
+        window = self.window_factory(runtime_owner.service, host["hostname"], error,
+                                     runtime_owner.inference, preferences, runtime=runtime_owner)
+        if self.tray is not None:
+            window.notifications.shared_backend = self.tray
+        window.shutdown_completed.connect(self._shutdown_completed)
+        if old is not None:
+            window.setGeometry(old.geometry())
+        elif self.initial_geometry is not None:
+            window.setGeometry(self.initial_geometry)
+        window._owns_legacy = legacy
+        if self.manager.active:
+            window.bind_profile(self.manager.session)
+        window._profile_manager = self.manager
+        window.theme_controller.changed.connect(
+            lambda window=window: self._remember_login_appearance(window))
+        window.motion_controller.changed.connect(
+            lambda window=window: self._remember_login_appearance(window))
+        window.gui_language_changed.connect(
+            lambda code, window=window: self._remember_login_language(window, code))
+        if locked and self.manager.locator is not None:
+            self.login_appearance.apply(window.theme_controller, self.manager.locator.profile_id)
+            runtime = language_runtime()
+            try:
+                runtime.apply(runtime.prepare(self.login_language.code_for(self.manager.locator.profile_id)))
+            except ValueError:
+                runtime.apply(runtime.prepare("en"))
+        location_error = self.manager.selection_error() if locked else None
+        page = PersonalProfilePage(self.manager, window, message=message, login=locked,
+                                   setup_required=setup_required, location_error=location_error)
+        window.personal_profile_page = page
+        page.transition_requested.connect(lambda action, window=window: self._transition_from(window, action))
+        page.rotation_requested.connect(lambda action, window=window: self._transition_from(
+            window, action, success=ui_text('Vault keys rotated. Sign in with your new password.')))
+        page.unlock_requested.connect(lambda action, masks, window=window: self._unlock_from(window, action, masks))
+        page.reload_requested.connect(lambda action, window=window: self._transition_from(window, action, renew=True))
+        if locked:
+            window.login_panel = ProfileLoginPanel(page, window)
+        else:
+            window.settings_panel.add_personal_page(page)
+            if page.tabbed and section in page.sections:
+                page.show_section(section)
+        window.skill_settings_page.set_vault_guidance(self.manager.active and self.manager.encrypted,
+            self.manager.guidance() if self.manager.active else False)
+        if hasattr(page, "guidance"):
+            page.guidance.toggled.connect(lambda enabled, window=window:
+                window.skill_settings_page.set_vault_guidance(True, enabled) if window is self.window else None)
+        return window
+
     def _render(self, message="", *, show_profile=False, cover=None):
         old = self.window
+        if self.threads:
+            self.threads.stop()
+            self._retired.extend(view for view in self.threads.views if view is not old)
+            self.threads.deleteLater()
+            self.threads = None
         section = None
         if old is not None and self.manager.active:
             old_page = getattr(old, "personal_profile_page", None)
@@ -418,57 +481,17 @@ class ProfileApplication(QObject):
                 self.legacy_logging()
             service, host, error, inference = self.builder(session_credentials=True)
             preferences = JsonStore(self.manager.application_root / "state/ui_preferences_v1.json")
-        self.runtime = WorkstationRuntime(service, inference)
-        self.window = self.window_factory(service, host["hostname"], error, inference, preferences,
-                                          runtime=self.runtime)
-        if self.tray is not None:
-            self.window.notifications.shared_backend = self.tray
-            self.window.shutdown_completed.connect(self._shutdown_completed)
-        if old is not None:
-            self.window.setGeometry(old.geometry())
-        elif self.initial_geometry is not None:
-            self.window.setGeometry(self.initial_geometry)
-        self.window._owns_legacy = not (selected or setup_required)
-        if self.manager.active:
-            self.window.bind_profile(self.manager.session)
-        self.window._profile_manager = self.manager
         locked = bool((selected or setup_required) and not self.manager.active)
-        self.window.theme_controller.changed.connect(
-            lambda window=self.window: self._remember_login_appearance(window))
-        self.window.motion_controller.changed.connect(
-            lambda window=self.window: self._remember_login_appearance(window))
-        self.window.gui_language_changed.connect(
-            lambda code, window=self.window: self._remember_login_language(window, code))
+        # The entry point must be able to shut down even a failed window build.
+        self.runtime = WorkstationRuntime(service, inference)
+        self.window = self.make_view(self.runtime, host, error, preferences, old=old,
+            legacy=not (selected or setup_required), locked=locked, setup_required=setup_required,
+            message=message, section=section)
         if self.manager.active:
             self._remember_login_appearance(self.window)
             self._remember_login_language(self.window, self.window.gui_language_settings.code)
-        elif locked and self.manager.locator is not None:
-            self.login_appearance.apply(self.window.theme_controller, self.manager.locator.profile_id)
-            runtime = language_runtime()
-            try:
-                runtime.apply(runtime.prepare(self.login_language.code_for(self.manager.locator.profile_id)))
-            except ValueError:
-                runtime.apply(runtime.prepare("en"))
+        page = self.window.personal_profile_page
         location_error = self.manager.selection_error() if locked else None
-        page = PersonalProfilePage(self.manager, self.window, message=message, login=locked,
-                                   setup_required=setup_required, location_error=location_error)
-        self.window.personal_profile_page = page
-        page.transition_requested.connect(lambda action, window=self.window: self._transition_from(window, action))
-        page.rotation_requested.connect(lambda action, window=self.window: self._transition_from(
-            window, action, success=ui_text('Vault keys rotated. Sign in with your new password.')))
-        page.unlock_requested.connect(lambda action, masks, window=self.window: self._unlock_from(window, action, masks))
-        page.reload_requested.connect(lambda action, window=self.window: self._transition_from(window, action, renew=True))
-        if locked:
-            self.window.login_panel = ProfileLoginPanel(page, self.window)
-        else:
-            self.window.settings_panel.add_personal_page(page)
-            if page.tabbed and section in page.sections:
-                page.show_section(section)
-        self.window.skill_settings_page.set_vault_guidance(self.manager.active and self.manager.encrypted,
-            self.manager.guidance() if self.manager.active else False)
-        if hasattr(page, "guidance"):
-            page.guidance.toggled.connect(lambda enabled, window=self.window:
-                window.skill_settings_page.set_vault_guidance(True, enabled) if window is self.window else None)
         if locked:
             self.window._profile_locked = True
             if setup_required:
@@ -494,7 +517,10 @@ class ProfileApplication(QObject):
         # Restore must remain available when password/recovery unlock fails.
         if not self.manager.active and not self.manager.deletion_pending and not setup_required:
             page._buttons(((ui_text('Restore encrypted backup…'), lambda: restore_dialog(page, self.manager, page.transition_requested.emit)),))
-        if not locked:
+        if not locked and callable(getattr(service, "open_thread", None)):
+            from app.ui.threads import ThreadCoordinator
+            self.threads = ThreadCoordinator(self, preferences)
+        elif not locked:
             self.window.prepare_conversation_history()
         # Prepare history before disabling the parent of the history button.
         # Keep navigation out of the first frame and out of keyboard traversal.
@@ -564,6 +590,13 @@ class ProfileApplication(QObject):
                 # Cancel an unfinished unlock before returning to a hidden login.
                 if self._unlock_cover is not None:
                     self._unlock_cover.hide()
+        if (self.threads and watched is self.window and event.type() == QEvent.Type.Close
+                and not self.window._closing):
+            self._quit_requested = True
+            if self.tray is None:
+                self._quit_on_close = self.application.quitOnLastWindowClosed()
+                self.application.setQuitOnLastWindowClosed(False)
+            self.threads.close_all()
         if self._unlock_worker is not None and (
                 watched is self.window and event.type() == QEvent.Type.Close
                 or watched is self.application and event.type() == QEvent.Type.Quit):
@@ -597,6 +630,7 @@ class ProfileApplication(QObject):
             self.tray.shutdown()
             self.tray.deleteLater()
             self.tray = None
+        if hasattr(self, "_quit_on_close"):
             self.application.setQuitOnLastWindowClosed(self._quit_on_close)
         if self._unlock_worker is not None:
             self._unlock_worker.cancellation.cancel()
@@ -615,13 +649,16 @@ class ProfileApplication(QObject):
             try:
                 self._flush_preferences()
             finally:
+                if self.threads:
+                    self.threads.stop()
+                    self.threads.release_siblings(window)
                 if window is not None and window._close_worker is not None:
                     # Normal window close has already joined this worker. A
                     # programmatic Qt quit can bypass the close event.
                     window._close_worker.join(timeout=30)
                     if window._close_worker.is_alive():
                         raise TimeoutError("Desktop backend is still shutting down.")
-                    self.shutdown_failed = window._shutdown_failed
+                    self.shutdown_failed |= window._shutdown_failed
                 else:
                     legacy = window is not None and self.manager.session is None
                     if legacy:

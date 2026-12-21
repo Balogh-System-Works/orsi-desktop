@@ -503,7 +503,8 @@ class ProfileManager:
                             or path != prefix + sha256(identity.encode()).hexdigest() + ".json"
                             or not isinstance(turns, list)):
                         raise ValueError
-                    if identity == current_identity:
+                    if identity == current_identity or any(
+                            store.session_id == identity for store in self.session.open_conversations):
                         raise VaultError("Open another conversation before deleting this one.")
                     for turn in turns:
                         turn_id = turn["turn_id"]

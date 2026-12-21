@@ -171,7 +171,8 @@ class PortableDeploymentDialog(QDialog):
             self.status.setText(ui_text('Choose a destination for the new node.'))
             return
         threads = (self.window.thread, self.window.attachment_tray.thread, self.window.skill_settings_page.thread)
-        if any(thread is not None and thread.isRunning() for thread in threads):
+        if (any(thread is not None and thread.isRunning() for thread in threads)
+                or getattr(self.window, "threads", None) and self.window.threads.siblings_busy(self.window)):
             self.status.setText(ui_text('Wait for the current chat, file or skill operation to finish, then deploy.'))
             return
         if self.current.isChecked() and not self.manager.active:

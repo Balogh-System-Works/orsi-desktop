@@ -39,6 +39,7 @@ def build_agent_runtime(
     web_settings: WebSearchSettings | None = None,
     workspace=None,
     deployment=None,
+    workstation_agent=None,
 ) -> AgentRuntime | None:
     """Compose the enabled tool catalog, deterministic policy, and agent loop."""
     if not isinstance(config, AgentFeatureConfig):
@@ -91,13 +92,16 @@ def build_agent_runtime(
     )
     permission_gate = build_default_permission_gate(config, policy, permission_roots,
                                                     **({"deployment_enabled": True} if deployment is not None else {}))
-    journal = CapabilityCrashJournal(
-        journal_path if journal_path is not None else state_directory / "capability_journal_v1.json"
-    )
-    # Restore outcome evidence before applying any explicit retention/reset policy.
-    # Uncertain outcomes pause further changes until explicit review; chat and
-    # permitted reads remain available to help inspect the interrupted operation.
-    executor = JournaledCapabilityExecutor(CapabilityExecutor(permission_gate=permission_gate), journal)
+    journal_location = journal_path if journal_path is not None else state_directory / "capability_journal_v1.json"
+    if workstation_agent is None:
+        journal = CapabilityCrashJournal(journal_location)
+        executor = JournaledCapabilityExecutor(CapabilityExecutor(permission_gate=permission_gate), journal)
+    else:
+        # Reopening the journal would recover another live thread's RUNNING
+        # records as interrupted. Share atomic claims, poison and review state.
+        executor = workstation_agent.executor
+        if executor.journal.path != journal_location:
+            raise AgentBootstrapError("Thread execution requires the same profile journal.")
     run_directory = (journal_path.parent if journal_path is not None else state_directory) / "runs_v2"
     environment = {"desktop": str(Path.home() / "Desktop"), "application_root": str(root),
                    **(task_environment or {})}
@@ -126,6 +130,9 @@ def build_agent_runtime(
         conversation_context_enabled=config.conversation_context_enabled,
         auto_compaction=config.auto_compaction,
     )
+    if workstation_agent is not None:
+        runtime._approval_review = workstation_agent._approval_review
+        runtime.owns_executor = False
     if hasattr(run_directory, "session"):
         run_directory.session.register(stop=runtime.shutdown, clear=runtime.clear_task_cache)
     return runtime

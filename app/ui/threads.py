@@ -1,0 +1,488 @@
+"""Profile-scoped thread admission, navigation and telemetry routing."""
+import logging
+
+from PySide6.QtCore import QObject, QEvent, QTimer, QSignalBlocker, QRunnable, QThreadPool, Signal, Qt
+from PySide6.QtWidgets import QInputDialog, QToolTip
+
+from app.state.storage import JsonStore
+from app.conversation.titles import navigation_title
+from app.ui.observability import HostSampler, UNKNOWN, git_summary, health, usage
+from app.ui.thread_panels import Inspector, Navigation, button, inspector_icon
+from app.ui.workstation import WorkstationRuntime
+
+log = logging.getLogger(__name__)
+MAX_TURNS = 2
+
+
+class GitRead(QRunnable):
+    def __init__(self, generation, directory, protected, deliver):
+        super().__init__()
+        self.args = generation, directory, protected, deliver
+
+    def run(self):
+        generation, directory, protected, deliver = self.args
+        result = git_summary(directory, protected)
+        try:
+            deliver(generation, result)
+        except RuntimeError:
+            pass  # The unlock ended.
+
+
+def status(view, saved):
+    if view:
+        runtime = view.runtime
+        if runtime.cancelling:
+            return "Stopping"
+        if runtime.pending_approval:
+            return "Awaiting approval"
+        if runtime.turn or view._visualization_band is not None:
+            return "Running"
+        if view.service.store.history_only:
+            return "View only"
+        if runtime.failed and saved != "cancelled":
+            return "Failed"
+    return {"idle": "Idle", "completed": "Completed", "cancelled": "Cancelled",
+            "incomplete": "Incomplete", "interrupted": "Interrupted"}.get(saved, "Failed")
+
+
+class ThreadCoordinator(QObject):
+    """All membership and selection changes occur on the Qt event thread."""
+    git_ready = Signal(int, object)
+
+    def __init__(self, owner, preferences):
+        super().__init__(owner)
+        self.owner = owner
+        self.preferences = preferences
+        self.views = []
+        self.root = owner.window.service
+        self.closed = self.switching = False
+        self.generation = 0
+        self.directory = None
+        self.pool = QThreadPool(self)
+        self.pool.setMaxThreadCount(1)
+        self.git_ready.connect(self._receive_git, Qt.ConnectionType.QueuedConnection)
+        self.state = JsonStore(preferences.path.parent / "thread_view_v1.json")
+        self.records = {}
+        try:
+            self.records = {item["session_id"]: item for item in self.root.store.thread_catalog()}
+        except Exception:
+            owner.window._attachment_notice("Some saved threads could not be listed.")
+        try:
+            settings = self.state.load({})
+            if not isinstance(settings, dict) or not isinstance(settings.get("unread", []), list):
+                raise ValueError
+        except Exception:
+            self.state = None
+            settings = {}
+        self.unread = {key for key in settings.get("unread", []) if isinstance(key, str) and key in self.records}
+        self.visible = [settings.get(key, True) is True for key in ("threads", "inspector")]
+        self.preferred = 0
+        self.left = Navigation(owner.window, lambda: self.toggle(0, False),
+                               self.new_thread, self.rename)
+        self.left.picked.connect(self.select)
+        self.left.release.clicked.connect(self.release_current)
+        self.resume = button("Resume checkpoint", "Continue this verified checkpoint")
+        self.resume.clicked.connect(lambda: owner.window._resume_checkpoint_task())
+        self.left.layout_box.insertWidget(2, self.resume)
+        self.right = Inspector(owner.window, lambda: self.toggle(1, False), self.inspect)
+        self.sampler = HostSampler(owner.manager.application_root)
+        self.clock = QTimer(self)
+        self.clock.timeout.connect(self.sample)
+        self.clock.start(4000)
+        self.sample()
+        QTimer.singleShot(1000, self, self.sample)
+        self._attach(owner.window)
+        self._mount()
+        if owner.manager.active:
+            owner.manager.session.register(stop=self.stop)
+
+    def _attach(self, view):
+        self.views.append(view)
+        view.threads = self
+        view.runtime.admit = lambda: self.can_start(view, resume=True)
+        view.runtime.changed.connect(lambda: self._changed(view))
+        view.runtime.progress_changed.connect(lambda *_: self.progress(view))
+        view.new_session_button.clicked.disconnect(view.create_new_session)
+        view.new_session_button.clicked.connect(self.new_thread)
+        view.history_button.toggled.disconnect(view._toggle_history)
+        view.history_button.setToolTip("Show or hide threads")
+        view.history_button.toggled.connect(lambda checked: self.toggle(0, checked))
+        view.inspect_button = button("", "Show or hide inspector")
+        inspector_icon(view)
+        view.theme_controller.changed.connect(lambda: inspector_icon(view))
+        view.attachment_tray.changed.connect(lambda: self._sources_changed(view))
+        view.notification_toggle.toggled.connect(self.sync_notifications)
+        view.gui_language_changed.connect(self.sync_language)
+        view.inspect_button.setObjectName("topBarButton")
+        view.inspect_button.setFixedSize(view.history_button.size())
+        view.inspect_button.setCheckable(True)
+        view.inspect_button.toggled.connect(lambda checked: self.toggle(1, checked))
+        view.app_controls.layout().addWidget(view.inspect_button)
+        view.app_controls.setFixedWidth(view.app_controls.width() + 38)
+        view.installEventFilter(self)
+
+    def _sources_changed(self, view):
+        if not self.closed and self.owner.window is view and not view._closing:
+            self.metrics()
+
+    def _mount(self):
+        QToolTip.hideText()
+        view = self.owner.window
+        view.workspace_layout.insertWidget(0, self.left)
+        view.workspace_layout.addWidget(self.right)
+        self.fit()
+        self.read_current()
+        self.inspect()
+
+    def eventFilter(self, watched, event):
+        if not self.closed and event.type() == QEvent.Type.Resize and watched is self.owner.window:
+            self.fit()
+        return False
+
+    def toggle(self, index, enabled):
+        if self.closed:
+            return
+        self.visible[index] = enabled
+        self.preferred = index
+        self.fit()
+        self.save()
+        if index and enabled:
+            self.inspect()
+
+    def fit(self):
+        view = self.owner.window
+        shown = self.visible.copy()
+        if all(shown) and view.width() < 1150:
+            shown[1 - self.preferred] = False
+        for rail, control, enabled in zip((self.left, self.right),
+                (view.history_button, view.inspect_button), shown):
+            with QSignalBlocker(control):
+                control.setChecked(enabled)
+            rail.setVisible(enabled)
+
+    def save(self):
+        if self.state and not self.closed:
+            try:
+                self.state.save(dict(threads=self.visible[0], inspector=self.visible[1], unread=sorted(self.unread)))
+            except Exception:
+                self.owner.window._attachment_notice("Thread view preferences could not be saved.")
+
+    def _live(self):
+        return {view.service.store.session_id: view for view in self.views}
+
+    @property
+    def active(self):
+        return sum(view.runtime.turn is not None or view._visualization_band is not None for view in self.views)
+
+    def siblings_busy(self, view):
+        return any(other is not view and (other.thread is not None or other._settings_busy
+                   or other.attachment_tray.thread is not None or other.skill_settings_page.thread is not None)
+                   for other in self.views)
+
+    def can_start(self, view, resume=False):
+        if self.closed or view is not self.owner.window or self.switching or view._closing:
+            return False
+        if self.active >= MAX_TURNS:
+            view._attachment_notice("Two threads are active. Finish or stop one before sending.")
+        elif view.service.store.history_only:
+            view._attachment_notice("Saved voice tasks are view only. Start a new thread.")
+        elif not resume and view.service.pending_task is not None:
+            view._attachment_notice("Resume this checkpoint from Threads or start a new thread.")
+        else:
+            return True
+        return False
+
+    def sync_review(self, required):
+        self.right.show_values({"Review": "Manual" if required else "Automatic"})
+        for view in self.views:
+            view._tool_approval_required = required
+            with QSignalBlocker(view.tool_approval_toggle):
+                view.tool_approval_toggle.setChecked(required)
+            if view.thread is None:
+                view.activity.set_activity(view._ready_status())
+
+    def sync_notifications(self, enabled):
+        for view in self.views:
+            view.notifications.enabled = enabled
+            with QSignalBlocker(view.notification_toggle):
+                view.notification_toggle.setChecked(enabled)
+
+    def sync_language(self, code):
+        for view in self.views:
+            view.gui_language_settings.code = code
+            view._sync_gui_language_selector()
+
+    def sync_web_search(self, enabled):
+        for view in self.views:
+            with QSignalBlocker(view.web_search_toggle):
+                view.web_search_toggle.setChecked(enabled)
+            view._update_context_window()
+
+    def rename(self):
+        view = self.owner.window
+        store = view.service.store
+        identity = store.session_id
+        text, ok = QInputDialog.getText(view, "Rename thread", "Title (up to 28 characters)",
+                                       text=navigation_title(self.records[identity]))
+        if ok and not self.closed and view is self.owner.window and store.session_id == identity:
+            try:
+                if not store.rename_session(identity, text.strip()):
+                    raise ValueError
+                self.refresh()
+            except (ValueError, RuntimeError, OSError):
+                view._attachment_notice("Use a short title and try again after the turn finishes.")
+
+    def new_thread(self):
+        self.left.search.clear()
+        self.select(None)
+
+    def release_current(self):
+        """Release an idle secondary view. Its canonical history remains selectable."""
+        view = self.owner.window
+        if self.closed or view is self.views[0] or view.thread or view._closing:
+            return
+        if (view.attachment_tray.count or view.input.toPlainText().strip() or view._voice_view_active
+                or view._dictation or view._settings_busy or view.skill_settings_page.thread
+                or view.attachment_tray.thread):
+            view._attachment_notice("Finish work and clear the draft before closing this thread.")
+            return
+        self.select(self.root.store.session_id)
+        if view is self.owner.window or self.closed:
+            return
+        view.shutdown_completed.connect(lambda: self._released(view))
+        view.close()
+
+    def _released(self, view):
+        if self.closed:
+            return
+        if view._shutdown_failed:
+            self.owner.shutdown_failed = True
+            self.owner.window._attachment_notice("Thread shutdown failed. Restart before reopening it.")
+            return
+        store = view.service.store
+        if self.owner.manager.active:
+            self.owner.manager.session.open_conversations.discard(store)
+            view.unregister_profile()
+        view.service.clear_for_profile()
+        store.forget_protected_state()
+        self.views.remove(view)
+        view.deleteLater()
+        self.reload_catalog()
+        self.refresh()
+
+    def select(self, identity):
+        old = self.owner.window
+        if self.closed or self.switching or self.owner._transitioning or old._closing:
+            return
+        if old._settings_busy or old.settings_panel.isVisible():
+            old._attachment_notice("Finish settings before changing threads.")
+            return
+        if identity == old.service.store.session_id:
+            return
+        self.switching = True
+        try:
+            view = self._live().get(identity)
+            if view and view._closing:
+                raise RuntimeError("Thread is still closing.")
+            if view is None:
+                service, host, error, inference = self.root.open_thread(identity)
+                if service is None:
+                    if inference:
+                        inference.close()
+                    raise RuntimeError
+                if identity is None and old.service.selected_directory:
+                    try:
+                        service.select_directory(old.service.selected_directory, keep_pending_chat=True)
+                    except (OSError, ValueError, RuntimeError):
+                        old._attachment_notice("The previous folder is unavailable.")
+                runtime = WorkstationRuntime(service, inference)
+                try:
+                    view = self.owner.make_view(runtime, host, error, self.preferences,
+                                                old=old, legacy=old._owns_legacy)
+                except Exception:
+                    runtime.revoke()
+                    runtime.shutdown()
+                    if self.owner.manager.active:
+                        self.owner.manager.session.open_conversations.discard(service.store)
+                    raise
+                self._attach(view)
+            self.owner._flush_preferences()
+            theme = old.theme_controller
+            target = view.theme_controller
+            if target.current.identity != theme.current.identity:
+                target.select(theme.current.identity, persist=False)
+            if target.font_identity != theme.font_identity:
+                target.select_font(theme.font_identity, persist=False)
+            if view.motion_controller.snapshot() != old.motion_controller.snapshot():
+                view.motion_controller.use_policy(old.motion_controller.snapshot())
+            geometry = old.normalGeometry() if old.isMaximized() else old.geometry()
+            state = old.windowState()
+            old.detach()
+            view.setGeometry(geometry)
+            view.setWindowState(state)
+            self.owner.window, self.owner.runtime = view, view.runtime
+            self._mount()
+            self.owner.activate()
+            if view.runtime.pending_approval is None:
+                view.input.setFocus()
+        except Exception as error:
+            log.warning("Thread selection failed (%s).", type(error).__name__)
+            self.left.signature = None
+            self.refresh()
+            self.owner.activate()
+            self.owner.window._attachment_notice("Could not open that thread. Saved history was preserved.")
+        finally:
+            self.switching = False
+
+    def read_current(self):
+        if self.closed:
+            return
+        current = self.owner.window.service.store.session_id
+        if current in self.unread:
+            self.unread.remove(current)
+            self.save()
+        self.refresh()
+
+    def _changed(self, view):
+        if self.closed:
+            return
+        if view is not self.owner.window or self.owner._detached:
+            if view.runtime.pending_approval or view.runtime.turn is None:
+                self.unread.add(view.service.store.session_id)
+                self.save()
+        self.refresh()
+        if not self.active:
+            self.inspect()
+
+    def refresh(self):
+        if self.closed:
+            return
+        current = self.owner.window
+        selected = current.service.store.session_id
+        live = self._live()
+        if any(getattr(view, "_listed_thread", None) not in (None, view.service.store.session_id)
+               for view in self.views):
+            self.reload_catalog()
+        for view in self.views:
+            item = view.service.store.thread_summary()
+            previous = getattr(view, "_listed_thread", None)
+            if previous and previous != item["session_id"]:
+                view.runtime.failed = False
+            view._listed_thread = item["session_id"]
+            self.records[item["session_id"]] = item
+        groups = {}
+        for record in sorted(self.records.values(), key=lambda row: row["updated_at"], reverse=True):
+            key = record["session_id"]
+            directory = record["directory"] or "No workspace"
+            rows = groups.setdefault(directory, [])
+            rows.append((key, navigation_title(record), status(live.get(key), record["status"]), key in self.unread))
+        self.left.populate(list(groups.items()), selected)
+        self.resume.setVisible(current.service.pending_task is not None)
+        self.left.rename.setEnabled(current.thread is None)
+        self.left.release.setVisible(current is not self.views[0])
+        self.left.release.setEnabled(current.thread is None)
+        self.right.show_values({"Active": f"{self.active} / {MAX_TURNS}", "Runtime": health(self.views)})
+        self.progress(current)
+        if current.service.selected_directory != self.directory:
+            self.inspect()
+        else:
+            self.metrics()
+
+    def reload_catalog(self):
+        if not self.closed:
+            self.records = {row["session_id"]: row for row in self.root.store.thread_catalog()}
+            self.unread.intersection_update(self.records.keys() | self._live().keys())
+            self.save()
+
+    def sample(self):
+        if not self.closed:
+            cpu, ram, disk = self.sampler.sample()
+            self.right.show_values({"CPU": cpu, "RAM": ram, "Storage": disk})
+            if self.views:
+                self.progress(self.owner.window)
+
+    def progress(self, view):
+        if self.closed or view is not self.owner.window:
+            return
+        runtime = view.runtime
+        gauge = view.context_window
+        phase = runtime.progress
+        current = status(view, self.records[view.service.store.session_id]["status"])
+        progress = ("Review requested" if runtime.pending_approval else
+                    phase.phase.value.capitalize() if phase and not phase.closed else
+                    "Checkpoint" if self.resume.isVisible() else "No active task")
+        mode = getattr(view.inference, "mode", None)
+        model = view.composer_model_selector.currentText()
+        has_estimate = gauge.context_limit and (not runtime.turn or gauge.used_tokens)
+        self.right.show_values({"Status": current, "Progress": progress,
+            "Review": "Manual" if view._tool_approval_required else "Automatic",
+            "Model": model if mode and model and model.casefold() != mode else UNKNOWN,
+            "Mode": mode.capitalize() if mode else UNKNOWN,
+            "Context est.": f"{gauge.used_tokens:,} / {gauge.context_limit:,}" if has_estimate else UNKNOWN})
+
+    def metrics(self):
+        view = self.owner.window
+        store = view.service.store
+        tokens, cache = usage(store)
+        sources = ["Draft · " + ref.name for ref in view.attachment_tray.references]
+        sources.extend(store.thread_sources())
+        self.right.show_values({"Tokens": tokens, "Cache hits": cache,
+            "Sources": "\n".join(sources[:6]) or "None recorded"})
+
+    def inspect(self):
+        if self.closed:
+            return
+        self.metrics()
+        self.generation += 1
+        self.pool.clear()
+        view = self.owner.window
+        self.directory = view.service.selected_directory
+        self.right.show_values({"Directory": str(self.directory or "None selected"),
+                                "Branch": UNKNOWN, "Changes": UNKNOWN})
+        if self.directory and self.visible[1]:
+            protected = getattr(self.owner.manager.session, "protected_roots", ())
+            self.pool.start(GitRead(self.generation, self.directory, protected, self.git_ready.emit))
+
+    def _receive_git(self, generation, result):
+        if not self.closed and generation == self.generation:
+            self.right.show_values(dict(zip(("Branch", "Changes"), result)))
+
+    def stop(self):
+        if self.closed:
+            return
+        self.closed = True
+        QToolTip.hideText()
+        self.clock.stop()
+        self.pool.clear()
+        self.pool.waitForDone()
+        self.left.items.clear()
+        self.left.search.clear()
+        self.left.signature = None
+        self.right.show_values(dict.fromkeys(self.right.fields, ""))
+        self.records.clear()
+        self.unread.clear()
+        self.directory = None
+
+    def close_all(self):
+        self.stop()
+        for view in self.views:
+            if view is not self.owner.window:
+                view.close()
+
+    def release_siblings(self, current):
+        self.stop()
+        for view in self.views:
+            if view is current:
+                continue
+            if view._close_worker is not None:
+                view._close_worker.join(timeout=30)
+                self.owner.shutdown_failed |= view._shutdown_failed or view._close_worker.is_alive()
+            elif view._owns_legacy:
+                view._stop_profile_view()
+                view.runtime.shutdown()
+                view._drain_profile_view()
+                credentials = getattr(view.inference, "credential_provider", None)
+                if credentials and getattr(credentials.session, "ephemeral", False):
+                    credentials.session.lock()
+                view._clear_profile_view()
+                view._owns_legacy = False

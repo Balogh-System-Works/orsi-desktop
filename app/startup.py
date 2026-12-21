@@ -45,6 +45,8 @@ def build_application(
     skill_registry_override: SkillRegistry | None = None,
     profile_session=None,
     session_credentials=False,
+    thread_of=None,
+    thread_id=None,
 ):
     """Build inference, private conversation state, skills and the optional agent.
 
@@ -68,7 +70,9 @@ def build_application(
             raise TypeError("Select an unlocked personal profile session.")
         profile_session.require_active()
         state = profile_session.storage_path("state")
-        if profile_session.encrypted:
+        if thread_of is not None and thread_of.profile_session is not profile_session:
+            raise ValueError("Threads require the original unlocked profile.")
+        if profile_session.encrypted and thread_of is None:
             from app.orchestration.store import reclaim_finished_run_slots
             from app.vault.types import VaultError
             try:
@@ -78,7 +82,8 @@ def build_application(
                 code = history_startup_code(exc, stage="reconcile")
                 return None, {"hostname": socket.gethostname() or "Windows PC"}, \
                     history_startup_message(code, error=exc), None
-        configure_profile_logging(profile_session)
+        if thread_of is None:
+            configure_profile_logging(profile_session)
         credentials = (CredentialProvider(profile_session) if profile_session.encrypted
                        else SessionCredentialProvider(profile_session))
         protected_roots = (*profile_session.protected_roots, PATHS.state)
@@ -233,13 +238,16 @@ def build_application(
     service = None
     if inference is not None:
         try:
-            if profile_session is not None and profile_session.encrypted:
+            if thread_of is not None:
+                store = thread_of.store.open_thread(thread_id)
+            elif profile_session is not None and profile_session.encrypted:
                 from app.vault.attachments import VaultAttachmentStore
                 attachments = VaultAttachmentStore(state / "conversation_v1" / "attachments")
             else:
                 attachments = None
-            store = ConversationStore(state / "conversation_v1" / "conversation.json", attachment_store=attachments,
-                preserve_pending=agent_config is not None)
+            if thread_of is None:
+                store = ConversationStore(state / "conversation_v1" / "conversation.json", attachment_store=attachments,
+                    preserve_pending=agent_config is not None)
         except (TurnHistoryError, OSError) as exc:
             code = history_startup_code(exc, stage="load")
             log.error("Durable conversation history could not be opened safely (%s).", code)
@@ -250,6 +258,8 @@ def build_application(
         agent_error = agent_config_error
         try:
             if agent_config is not None and agent_config.filesystem_stat_enabled:
+                if thread_of is not None and thread_of.agent_runtime is None:
+                    raise ValueError("The workstation agent is unavailable.")
                 host_access_policy = (
                     HostAccessPolicy.full_local(
                         application_root=PATHS.root,
@@ -263,8 +273,11 @@ def build_application(
                     from dataclasses import replace
                     host_access_policy = replace(host_access_policy, protected_roots=protected_roots)
                 from app.settings.web import WebSearchSettings
-                web_settings = (WebSearchSettings(JsonStore(state / "web_search_v1.json"))
-                    if agent_config.web_search_enabled else None)
+                web_settings = None
+                if thread_of is not None:
+                    web_settings = thread_of.web_settings
+                elif agent_config.web_search_enabled:
+                    web_settings = WebSearchSettings(JsonStore(state / "web_search_v1.json"))
                 from app.portable.workspace import Workspace
                 workspace = Workspace(PATHS.root, profile_session)
                 deployment = None
@@ -281,6 +294,7 @@ def build_application(
                     state_directory=PATHS.state,
                     host_access_policy=host_access_policy,
                     workspace=workspace,
+                    **({"workstation_agent": thread_of.agent_runtime} if thread_of is not None else {}),
                     **({"deployment": deployment} if deployment is not None else {}),
                     **({"journal_path": state / "capability_journal_v1.json"} if profile_session is not None else {}),
                 )
@@ -298,7 +312,14 @@ def build_application(
                 skill_registry = SkillRegistry(global_root=profile_session._vault.root / "skills")
             else:
                 skill_registry = SkillRegistry()
-            skill_registry.discover()
+            if thread_of is None:
+                skill_registry.discover()
+            if thread_id is not None and store.has_processing_history:
+                mode = "cloud" if (store.processing_scope or "").startswith("cloud:") else "local"
+                if mode != inference.mode and mode in inference.available_modes:
+                    # Selecting history must never start a connection or prompt
+                    # for credentials. Submission still validates the recipient.
+                    inference.restore_thread_mode(mode)
             from app.settings.interactive import InteractiveSettings
             from app.settings.workspace_switch import WorkspaceSwitchSettings
             service = ConversationService(
@@ -330,7 +351,7 @@ def build_application(
                     JsonStore(state / "response_language_v1.json"), session=profile_session),
             )
             service.settle_unrecoverable_task()
-            if service.pending_task is None:
+            if thread_of is None and service.pending_task is None:
                 # Ordinary launches retain the existing fresh-chat behavior.
                 service.new_session(preserve_history=True)
         except (TurnHistoryError, OSError) as exc:
@@ -340,7 +361,7 @@ def build_application(
                 agent_runtime.shutdown()
             return None, {"hostname": socket.gethostname() or "Windows PC"}, \
                 history_startup_message(code, error=exc), inference
-        if callable(getattr(inference, "record_baseline", None)):
+        if thread_of is None and callable(getattr(inference, "record_baseline", None)):
             effective_flags = agent_config if agent_runtime is not None else AgentFeatureConfig()
             inference.baseline_observer = BaselineRecorder(
                 PATHS.root, state / "diagnostics" / "effective_baseline_v1.json",
@@ -348,6 +369,7 @@ def build_application(
             inference.record_baseline()
         if profile_session is not None:
             service.profile_session = profile_session
+            profile_session.open_conversations.add(store)
             profile_session.register(stop=service.stop_for_profile,
                 drain=service.drain_for_profile, clear=service.clear_for_profile)
             if not profile_session.encrypted:
@@ -355,6 +377,20 @@ def build_application(
                 profile_session.register(clear=store.forget_protected_state)
                 profile_session.register(clear=lambda: setattr(skill_registry, "_report", SkillDiscoveryReport()))
 
+        if thread_of is None and service is not None:
+            def open_thread(identity=None):
+                if profile_session is not None:
+                    profile_session.require_active()
+                    if identity and any(item.session_id == identity for item in profile_session.open_conversations):
+                        raise TurnHistoryError("Select the existing thread view.")
+                return build_application(agent_config_override=agent_config,
+                    full_local_read_acknowledged=full_local_read_acknowledged,
+                    skill_registry_override=service.skill_registry, profile_session=profile_session,
+                    session_credentials=session_credentials, thread_of=service, thread_id=identity)
+            service.open_thread = open_thread
+        if service is not None:
+            service.workstation_thread = True
+            service.workstation_child = thread_of is not None
     host = {"hostname": socket.gethostname() or "Windows PC"}
     return service, host, startup_error, inference
 

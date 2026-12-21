@@ -31,6 +31,8 @@ class _Check(QRunnable):
 
 
 def _idle(window):
+    if getattr(window, "threads", None) and window.threads.siblings_busy(window):
+        return False
     return not (window._closing or window.thread is not None or window._settings_busy
                 or window._history_list_thread is not None or window.attachment_tray.thread is not None
                 or window.skill_settings_page.thread is not None or window._voice_view_active

@@ -339,6 +339,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         self._last_input_usage = None
         self.last_request_metrics = None
         self._configured_rate_limits = dict(config.rate_limits)
+        self._profile_pacers = getattr(profile_session, "rate_pacers", None)
         if rate_limits_path is not None:
             account_limits = OpenAIAccountRateLimits.model_validate(JsonStore(rate_limits_path).load(default={}))
             for model, limits in account_limits.models.items():
@@ -431,6 +432,11 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             self._attachment_counts.clear()
             self.last_attachment_capacity = None
             self._rate_pacer = OpenAIRatePacer(self._configured_rate_limits)
+            if record_version is not None and self._profile_pacers is not None:
+                # Only the numeric quota is shared. Each connection keeps its
+                # own runner, credential binding, request and cache namespace.
+                self._rate_pacer = self._profile_pacers.setdefault(
+                    credential_scope(self.config, record_version), self._rate_pacer)
         try:
             self._close_runner(runner)
         finally:

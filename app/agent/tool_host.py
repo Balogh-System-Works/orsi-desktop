@@ -113,6 +113,7 @@ class ToolHost:
         self.permission_gate = permission_gate
         self.approval_manager = approval_manager
         self.executor = executor
+        self.owns_executor = True
         self.limits = limits or AgentRuntimeLimits()
         self._clock = clock
         self._call_id_factory = call_id_factory
@@ -178,7 +179,8 @@ class ToolHost:
         """Resolve pending approval waits and stop capability execution."""
         self.approval_manager.shutdown()
         try:
-            self.executor.executor.shutdown()
+            if self.owns_executor:
+                self.executor.executor.shutdown()
         finally:
             for name in self.registry.enabled_names:
                 close = getattr(self.registry.resolve(name), "shutdown", None)

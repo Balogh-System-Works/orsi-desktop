@@ -1,0 +1,509 @@
+"""Synthetic multi-thread Desktop integration. Never contacts a provider."""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+from time import monotonic
+
+import pytest
+
+from tests.test_workstation import (QApplication, QTest, Qt, Stream, StreamingLocal, Tray, until)
+from tests.test_agent_runtime import ScriptedModel
+from tests.test_auto_compaction import setup as checkpoint_setup
+from app.agent.bootstrap import build_agent_runtime
+from app.conversation.orchestrator import ConversationService
+from app.conversation.store import ConversationStore, TurnHistoryError
+from app.inference.attachments import AttachmentError
+from app.inference.protocol import ModelCapabilityCall, ModelResponse
+from app.settings.agent import AgentFeatureConfig
+from app.ui.profile_application import ProfileApplication
+from app.vault.profiles import ProfileManager
+from app.vault.types import VaultLocked
+
+
+class Independent(Stream):
+    def __init__(self, number):
+        super().__init__()
+        self.number = number
+        self.inputs = []
+
+    def respond(self, messages):
+        self.inputs.append(str(messages))
+        self.observer(f"Reviewing the project notes for draft {self.number}…")
+        assert self.release.wait(60)
+        return f"Draft {self.number} is ready."
+
+
+def agent_for(root, number, shared):
+    model = ScriptedModel([ModelResponse.calls((ModelCapabilityCall(provider_call_id="fixture-call",
+        capability="filesystem.write_text", arguments={"path": str(root.parent / f"notes-{number}.txt"),
+        "text": f"Draft {number}\n"}),)), ModelResponse.text(f"Saved draft {number}")])
+    return build_agent_runtime(model, config=AgentFeatureConfig(filesystem_stat_enabled=True,
+        filesystem_write_text_enabled=True), portable_root=root, state_directory=root / "state",
+        workstation_agent=shared)
+
+
+@contextmanager
+def desktop(tmp_path, *, tools=False, encrypted=False):
+    app = QApplication.instance() or QApplication([])
+    root = tmp_path / "installation"
+    root.mkdir(exist_ok=True)
+    manager = ProfileManager(root)
+    manager.create(tmp_path / "first", encrypted=encrypted, password=b"synthetic test password 2027!")
+
+    def builder(profile_session):
+        services = []
+
+        def compose(identity=None):
+            number = len(services) + 1
+            agent = agent_for(root, number, services[0].agent_runtime if services else None) if tools else None
+            engine = None if agent else StreamingLocal(local=Independent(number), cloud=None)
+            store = services[0].store.open_thread(identity) if services else ConversationStore(
+                profile_session.storage_path("state/conversation_v1/conversation.json"))
+            service = ConversationService(agent.model if agent else engine, store, agent_runtime=agent,
+                                          portable_root=root if agent else None)
+            service.profile_session = profile_session
+            service.workstation_thread = True
+            profile_session.register(stop=service.stop_for_profile, drain=service.drain_for_profile,
+                                     clear=service.clear_for_profile)
+            if not services:
+                service.open_thread = compose
+            services.append(service)
+            return service, {"hostname": "Workstation"}, None, engine
+        return compose()
+
+    native = app.platformName() == "windows"
+    owner = ProfileApplication(app, root, builder, manager=manager, persistent=native)
+    if not native:
+        owner.enable_tray(Tray())
+    try:
+        owner.start()
+        assert owner.tray is not None
+        owner.window.resize(1440, 900)
+        QTest.qWait(120)
+        yield owner
+    finally:
+        views = owner.threads.views if owner.threads else [owner.window]
+        if owner.window:
+            owner.request_quit()
+            until(lambda: all(view._close_complete for view in views))
+        owner.shutdown()
+        app.removeEventFilter(owner)
+        app.aboutToQuit.disconnect(owner.shutdown)
+        for view in views:
+            view.deleteLater()
+        owner.deleteLater()
+        app.processEvents()
+
+
+def shot(owner, name):
+    if target := os.getenv("ORSI_THREAD_SHOTS"):
+        assert owner.application.platformName() == "windows"
+        QTest.qWait(360)
+        assert owner.window.grab().save(str(Path(target) / (name + ".png")))
+
+
+def send(owner, prompt):
+    view = owner.window
+    view.notifications.enabled = False
+    view.follow_up_toggle.setChecked(False)
+    view.input.setPlainText(prompt)
+    view.submit()
+    until(lambda: view.runtime.partial_text or view.runtime.pending_approval or view.thread is None, 6)
+    assert view.thread is not None, view.service.store.messages()
+    return view
+
+
+def test_switch_stream_bound_detach_and_cancel(tmp_path):
+    with desktop(tmp_path) as owner:
+        host = owner.threads
+        project = tmp_path / "Field notes"
+        project.mkdir()
+        owner.window._select_directory(project)
+        first = send(owner, "Review the release notes")
+        key = first.service.store.session_id
+        host.left.create.click()
+        assert owner.window is not first
+        second = send(owner, "Check the installation guide")
+        other = second.service.store.session_id
+        assert first.runtime.partial_text != second.runtime.partial_text
+        assert "release notes" not in second.inference.local.inputs[0]
+        assert host.active == 2 and other != key and first.worker.run_id != second.worker.run_id
+        assert host.right.fields["Active"].text() == "2 / 2"
+        shot(owner, "concurrent")
+        second.history_button.click()
+        assert not host.left.isVisible() and host.right.isVisible()
+        shot(owner, "inspector")
+        second.inspect_button.click()
+        assert not host.right.isVisible()
+        shot(owner, "chat")
+        second.history_button.click()
+        assert host.left.isVisible()
+        shot(owner, "threads")
+        second.inspect_button.click()
+        second.new_session_button.click()
+        third = owner.window
+        third.input.setPlainText("Keep this draft")
+        third.submit()
+        assert third.thread is None and third.input.toPlainText() == "Keep this draft"
+        assert not third.inference.local.inputs
+        sampler = host.sampler
+        before = monotonic()
+        items = host.left.items
+        first_item = next(items.item(index) for index in range(items.count())
+                          if items.item(index).data(Qt.ItemDataRole.UserRole) == key)
+        QTest.mouseClick(items.viewport(), Qt.MouseButton.LeftButton, pos=items.visualItemRect(first_item).center())
+        assert monotonic() - before < 2 and owner.window is first and host.sampler is sampler
+        assert first.chat.stream_preview.text() == first.runtime.partial_text
+        workers = first.worker, second.worker
+        first.close()
+        assert not first.isVisible() and first.thread.isRunning() and second.thread.isRunning()
+        owner.activate()
+        assert owner.window is first and workers == (first.worker, second.worker)
+        first.cancel_current_task()
+        until(lambda: first.thread is None)
+        assert first.inference.local.stopped.is_set() and not second.inference.local.stopped.is_set()
+        second.inference.local.release.set()
+        until(lambda: second.thread is None)
+        assert other in host.unread
+        shot(owner, "unread")
+        host.select(other)
+        assert owner.window is second and other not in host.unread
+        assert "Draft 2" in second.service.store.messages()[-1]["content"]
+        assert "Draft 2" not in str(first.service.store.messages())
+        host.select(third.service.store.session_id)
+        assert third.input.toPlainText() == "Keep this draft"
+
+
+@pytest.mark.parametrize("switch", [True, False])
+def test_revoke_entire_unlock(tmp_path, switch):
+    with desktop(tmp_path, encrypted=True) as owner:
+        session, host = owner.manager.session, owner.threads
+        first = send(owner, "First protected question")
+        host.new_thread()
+        second = send(owner, "Second protected question")
+        engines = [view.inference.local for view in (first, second)]
+        second.close()
+        owner.transition((lambda: owner.manager.create(tmp_path / "other", encrypted=False))
+                         if switch else owner.manager.lock)
+        assert host.closed and not host.records and not host.unread
+        assert all(engine.stopped.is_set() and engine.closes == 1 for engine in engines)
+        assert all(view.runtime.revoked and not view.runtime.partial_text for view in (first, second))
+        with pytest.raises(VaultLocked):
+            session.require_active()
+        owner.activate()
+        assert owner.manager.active is switch
+        if switch:
+            assert len(owner.threads.records) == 1 and not owner.runtime.service.store.messages()
+
+
+def test_competing_approvals(tmp_path):
+    with desktop(tmp_path, tools=True) as owner:
+        host = owner.threads
+        root = owner.manager.application_root.parent
+        owner.window.service.store.rename_session(owner.window.service.store.session_id, "Release notes")
+        a, b = root / "notes-1.txt", root / "notes-2.txt"
+        first = send(owner, f'Write text to "{a}":\nDraft 1')
+        host.new_thread()
+        owner.window.service.store.rename_session(owner.window.service.store.session_id, "Installation guide")
+        second = send(owner, f'Write text to "{b}":\nDraft 2')
+        one, two = first.service.agent_runtime, second.service.agent_runtime
+        assert one.executor is two.executor and one.approval_manager is not two.approval_manager
+        x, y = first.runtime.pending_approval.approval_id, second.runtime.pending_approval.approval_id
+        assert x != y and not a.exists() and not b.exists()
+        with pytest.raises((LookupError, ValueError)):
+            one.resolve_approval(y, True)
+        assert two.approval_status(y) == "pending"
+        shot(owner, "approval")
+        second.close()
+        owner.activate()
+        assert second._approval_panel._record.approval_id == y
+        QTest.keyClick(second._approval_panel, Qt.Key.Key_Return)
+        until(lambda: second.thread is None)
+        assert b.read_bytes() == b"Draft 2\n" and not a.exists()
+        assert one.approval_status(x) == "pending" and two.approval_status(y) == "consumed"
+        host.select(first.service.store.session_id)
+        first._approval_panel.reject()
+        until(lambda: first.thread is None)
+        assert not a.exists() and "Saved draft 2" not in str(first.service.store.messages())
+        assert "Saved draft 2" in str(second.service.store.messages())
+        first._set_tool_approval_required(False)
+        assert not two.tool_approval_required and not second._tool_approval_required
+
+
+def record(store, prompt, answer, count, attachments=()):
+    from tests.test_native_status import completion
+    from app.agent.contracts import AgentRunResult, AgentRunStatus
+    turn = store.begin_turn(prompt, processing_scope="local", attachments=attachments)
+    result = AgentRunResult(status=AgentRunStatus.COMPLETED, assistant_text=answer,
+        steps=1, capability_calls=0, protocol_failures=0, model_requests=1,
+        completion_history=(completion(input=count, cached=40),))
+    store.finish_turn(turn, result, answer)
+
+
+def test_archive_restart_without_replay_and_directory_isolation(tmp_path):
+    from app.ui.observability import usage
+    path = tmp_path / "conversation.json"
+    first = ConversationStore(path)
+    a, b = tmp_path / "notes", tmp_path / "guide"
+    a.mkdir()
+    b.mkdir()
+    other = first.open_thread()
+    other.set_working_directory(a)
+    record(other, "Project timeline", "Monday", 100)
+    previous = other.session_id
+    assert other.rename_session(previous, "Project dates")
+    other.new_session(preserve_history=True, directory=b)
+    second = other.session_id
+    other.begin_turn("Interrupted", processing_scope="local")
+    restarted = ConversationStore(path)
+    assert {row["session_id"] for row in restarted.thread_catalog()} == {previous, second}
+    restored = restarted.open_thread(previous)
+    assert restored.working_directory == str(a)
+    assert restored.thread_summary()["title"] == "Project dates"
+    assert usage(restored) == ("120 · 1/1 requests", "40.0% · 40 tokens")
+    unknown = restarted.open_thread(second)
+    assert not unknown.pending_turn() and unknown.working_directory == str(b)
+    assert unknown.thread_summary()["status"] == "internal_failure"
+    assert "Monday" not in str(unknown.messages())
+    assert "Interrupted" not in str(restored.messages())
+    assert "Unavailable" in usage(unknown)
+    with pytest.raises(TurnHistoryError):
+        restored.restore_session(second)
+    assert first.messages() == []
+
+
+def test_git_workspace_and_selected_usage(tmp_path):
+    import subprocess
+    from app.runtime.git_runtime import bundled_git_executable
+    from app.ui.observability import git_summary, UNKNOWN
+    project = tmp_path / "Field notes"
+    project.mkdir()
+    git = bundled_git_executable()
+    if not git:
+        pytest.skip("Bundled Windows Git required")
+    subprocess.run([git, "init", "-q", "-b", "draft", project], check=True)
+    (project / "guide.txt").write_text("Open the guide.")
+    assert git_summary(project, [project]) == (UNKNOWN, UNKNOWN)
+    assert git_summary(project) == ("draft", "1 change\n?? guide.txt")
+    with desktop(tmp_path) as owner:
+        host = owner.threads
+        first = owner.window
+        first._select_directory(project)
+        first_id = first.service.store.session_id
+        host.new_thread()
+        second = owner.window
+        assert second.service.selected_directory == project
+        store = second.service.store
+        reference = store.attachment_store.import_file(project / "guide.txt", conversation_id=store.session_id)
+        with pytest.raises(AttachmentError):
+            first.service.store.check_new_attachments((reference,))
+        record(store, "Installation steps", "Open the guide.", 200, (reference,))
+        host.refresh()
+        second_id = second.service.store.session_id
+        host.release_current()
+        until(lambda: len(host.views) == 1)
+        host.select(second_id)
+        second = owner.window
+        fields = host.right.fields
+        until(lambda: fields["Branch"].text() == "draft", 5)
+        assert fields["Tokens"].text().startswith("220") and fields["Cache hits"].text().startswith("20.0%")
+        assert "guide.txt" in fields["Changes"].text()
+        assert fields["Sources"].text() == "guide.txt"
+        assert fields["Directory"].accessibleName() == str(project)
+        assert fields["Directory"].fontMetrics().horizontalAdvance(fields["Directory"].text()) <= 196
+        shot(owner, "workspace")
+        old = host.generation
+        host.select(first_id)
+        assert owner.window is first and fields["Tokens"].text() == UNKNOWN
+        assert "guide.txt" not in fields["Sources"].text()
+        host._receive_git(old, ("Other branch", "Other changes"))
+        assert "Other" not in fields["Branch"].text()
+        host.select(second_id)
+        assert fields["Tokens"].text().startswith("220")
+        owner.window.resize(860, 670)
+        QTest.qWait(120)
+        assert host.left.isVisible() and not host.right.isVisible()
+        second.inspect_button.click()
+        assert host.right.isVisible() and not host.left.isVisible()
+        assert second.composer.width() <= second.workspace_layout.parentWidget().width() - host.right.width()
+        until(lambda: fields["Branch"].text() == "draft", 5)
+        shot(owner, "compact")
+
+
+def test_real_composition_credential_policy_and_reopen(tmp_path, monkeypatch):
+    from app import startup
+    from app.settings.paths import RuntimePaths
+    from app.vault.credentials import CredentialPolicy
+    from tests.test_openai_phase1 import config
+    import app.vault.logging
+    root = tmp_path / "installation"
+    paths = RuntimePaths(root, root / "config", root / "models", root / "state")
+    paths.ensure_directories()
+    manager = ProfileManager(root)
+    password = b"synthetic test password 2027!"
+    manager.create(tmp_path / "vault", encrypted=True, password=password)
+    monkeypatch.setattr(startup, "PATHS", paths)
+    monkeypatch.setattr(startup, "load_cloud_config", config)
+    monkeypatch.setattr(startup, "load_model_config", lambda: None)
+    monkeypatch.setattr(app.vault.logging, "configure_profile_logging", lambda session: None)
+    flags = AgentFeatureConfig(filesystem_stat_enabled=True)
+    try:
+        main, _, error, engine = startup.build_application(profile_session=manager.session, agent_config_override=flags)
+        assert main and main.agent_runtime and not error
+        child, _, error, second = main.open_thread()
+        assert child and not error and child.inference is not main.inference
+        assert main.agent_runtime.executor is child.agent_runtime.executor
+        assert child.skill_registry is main.skill_registry
+        assert child.agent_runtime.approval_manager is not main.agent_runtime.approval_manager
+        connection = engine.connection_id
+        provider = engine.credential_provider
+        provider.configure(connection, CredentialPolicy.SAVED)
+        provider.save(connection, "synthetic-only", consent=True)
+        for instance in (engine, second):
+            assert instance.credential_provider.begin(connection) and instance.cloud_has_api_key
+        assert engine.cloud._rate_pacer is second.cloud._rate_pacer
+        assert engine.cloud._prompt_cache_namespace != second.cloud._prompt_cache_namespace
+        provider.delete_saved(connection)
+        assert not engine.cloud_has_api_key and not second.cloud_has_api_key
+        identity = child.store.session_id
+        with pytest.raises(TurnHistoryError):
+            main.open_thread(identity)
+        assert child.store.rename_session(identity, "Durable draft")
+        manager.lock()
+        manager.unlock(password)
+        reopened, _, _, _ = startup.build_application(profile_session=manager.session, agent_config_override=flags)
+        assert any(row["title"] == "Durable draft" for row in reopened.store.thread_catalog())
+        restored, _, _, _ = reopened.open_thread(identity)
+        assert restored.store.session_id == identity and not restored.pending_task
+    finally:
+        manager.lock()
+
+
+def test_shared_executor_excludes_conflicting_calls(tmp_path):
+    from threading import Thread
+    from tests.test_capability_executor import BlockingCapability, RecordingCapability, prepare, ask
+    from app.capabilities.contracts import CapabilityErrorCode, PermissionClass
+    first = agent_for(tmp_path, 1, None)
+    second = agent_for(tmp_path, 2, first)
+    blocking, waiting = BlockingCapability(), RecordingCapability()
+    blocking.permission = waiting.permission = PermissionClass.WRITE
+    a = prepare(blocking, tmp_path, call_id="first")
+    b = prepare(waiting, tmp_path, call_id="second")
+    result = []
+    worker = Thread(target=lambda: result.append(first.executor.executor.execute(a, ask(a))))
+    try:
+        worker.start()
+        assert blocking.started.wait(2), result
+        assert second.executor.executor.execute(b, ask(b)).error.code == CapabilityErrorCode.EXECUTOR_BUSY
+        assert not waiting.execution_count
+    finally:
+        blocking.release.set()
+        worker.join(3)
+        second.shutdown()
+        assert not first.executor.executor.snapshot.shutdown
+        first.shutdown()
+    assert result[0].success
+
+
+def test_search_release_and_continue_encrypted_thread(tmp_path):
+    with desktop(tmp_path, encrypted=True) as owner:
+        host = owner.threads
+        host.new_thread()
+        original = send(owner, "Review field manual")
+        key = original.service.store.session_id
+        original.inference.local.release.set()
+        until(lambda: original.thread is None)
+        assert original.service.store.rename_session(key, "Field manual")
+        host.refresh()
+        host.left.search.setText("manual")
+        assert sum(not host.left.items.item(i).isHidden() for i in range(host.left.items.count())) == 2
+        host.left.release.click()
+        until(lambda: len(host.views) == 1)
+        assert key in host.records
+        host.select(key)
+        restored = owner.window
+        assert restored is not original and restored.service.store.session_id == key
+        assert not restored.inference.local.inputs
+        assert restored.service.store.thread_summary()["title"] == "Field manual"
+        send(owner, "Continue this review")
+        assert "Review field manual" in restored.inference.local.inputs[0]
+        assert "Draft 2 is ready" in restored.inference.local.inputs[0]
+        restored.inference.local.release.set()
+        until(lambda: restored.thread is None)
+
+
+def test_portable_pin_excludes_thread_views():
+    from app.portable import frozen_source
+    assert frozen_source.REVISION == "afff027dff93a0eaec1c0efbe8beaaf65dcca838"
+    assert frozen_source.SOURCE_SHA256 == "e81e16bc8eb91168a87f7c79c3661cd0a99c6401d59e34f788fbfb4827cc775a"
+
+
+def test_workstation_demands_explicit_checkpoint_resume(checkpoint_setup, monkeypatch):
+    from app.state.storage import JsonStore
+    from app.ui.main_window import MainWindow
+    from app.ui.threads import ThreadCoordinator
+    from tests.test_auto_compaction import Crash, OBJECTIVE, RunStore, Script, operations
+
+    app = QApplication.instance() or QApplication([])
+    make, root, project, policy = checkpoint_setup
+    replies = operations(project, 12)
+    path = root / "state" / "conversation.json"
+
+    def compose(outputs):
+        adapter = Script(outputs)
+        adapter.context_length = 10000
+        agent, _, _ = make(model=adapter)
+        service = ConversationService(adapter, ConversationStore(path, preserve_pending=True), agent_runtime=agent,
+            portable_root=root, allowed_read_roots=(project,), host_access_policy=policy)
+        service.workstation_thread = True
+        return service
+
+    interrupted = compose(replies)
+    save = RunStore.save_continuation
+    committed = []
+
+    def crash(store, value, **options):
+        save(store, value, **options)
+        if len(value.checkpoints) == 2:
+            committed.append(len(store.record.nodes))
+            raise Crash()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RunStore, "save_continuation", crash)
+        with pytest.raises(Crash):
+            interrupted.run(OBJECTIVE)
+    interrupted.shutdown()
+    restarted = compose(replies[committed[0]:])
+    monkeypatch.setattr(MainWindow, "_load_tool_approval_required", lambda _: False)
+    prefs = JsonStore(root / "state" / "preferences.json")
+    window = MainWindow(restarted, "Synthetic", preferences_store=prefs, semantic_progress_enabled=False)
+    owner = ProfileApplication(app, root, None)
+    owner.window = window
+    owner.runtime = window.runtime
+    owner.enable_tray(Tray())
+    window.shutdown_completed.connect(owner._shutdown_completed)
+    owner.threads = ThreadCoordinator(owner, prefs)
+    try:
+        window.resize(1360, 800)
+        window.show()
+        QTest.qWait(150)
+        assert restarted.pending_task and not restarted.inference.requests and not window.thread
+        assert owner.threads.resume.isVisible()
+        window.input.setPlainText("New operation")
+        window.submit()
+        assert not window.thread and not restarted.inference.requests
+        window.input.clear()
+        owner.threads.resume.click()
+        until(lambda: window.thread is None)
+        assert len(restarted.store.turns()) == 1
+        assert restarted._turn_result.capability_calls == 24
+        assert restarted.store.visible_messages()[-1].content == "Finished every ordered step and preserved all sources."
+    finally:
+        owner.request_quit()
+        until(lambda: window._close_complete)
+        owner.shutdown()
+        app.removeEventFilter(owner)
+        app.aboutToQuit.disconnect(owner.shutdown)
+        window.deleteLater()
+        owner.deleteLater()
+        app.processEvents()

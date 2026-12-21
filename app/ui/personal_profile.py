@@ -1460,7 +1460,8 @@ class PersonalProfilePage(QWidget):
         if not paths or not confirm(self, ui_text('Delete saved personal data'), ui_text(
                 'Delete the selected records, linked conversation runs and unshared assets? Open another chat before deleting the current one. Older managed backups may still contain these records. Shared assets, outside originals, exports, independent backups and copies sent to providers are outside this deletion. Physical erasure is not guaranteed.')):
             return
-        if getattr(self.window, "thread", None) is not None:
+        host = getattr(self.window, "threads", None)
+        if getattr(self.window, "thread", None) is not None or host and host.siblings_busy(self.window):
             self.status.setText(ui_text("Wait for the current task to finish before deleting saved records."))
             return
         vault = self.manager.vault()
@@ -1478,6 +1479,8 @@ class PersonalProfilePage(QWidget):
             if not completed[0]:
                 self.status.setText(ui_text("Selected records are no longer available. Some encrypted files still need cleanup."))
             self._refresh_records()
+            if host:
+                host.reload_catalog()
             refresh_history = getattr(self.window, "_refresh_history", None)
             if callable(refresh_history):
                 refresh_history()

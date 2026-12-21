@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import logging
 import math
 import re
+from threading import RLock
 from time import monotonic
 
 from app.inference.cloud_errors import CloudErrorCode, CloudInferenceError
@@ -51,12 +52,17 @@ class _Budget:
 
 class OpenAIRatePacer:
     def __init__(self, configured=None, *, clock=monotonic, sleep=asyncio.sleep):
+        self._lock = RLock()
         self.clock, self.sleep = clock, sleep
         self.budgets = {model: _Budget(limits.requests_per_minute, limits.tokens_per_minute)
             for model, limits in (configured or {}).items()}
 
     def request_token_ceiling(self, model):
         """Known model/project ceilings, never the temporary remaining balance."""
+        with self._lock:
+            return self._ceiling(model)
+
+    def _ceiling(self, model):
         budget = self.budgets.get(model)
         if budget is None:
             return None
@@ -66,6 +72,10 @@ class OpenAIRatePacer:
         return min(limits) if limits else None
 
     def output_allowance(self, model, input_tokens, requested):
+        with self._lock:
+            return self._allowance(model, input_tokens, requested)
+
+    def _allowance(self, model, input_tokens, requested):
         """Fit this request, retaining the profile maximum and a useful reply floor.
 
         A low balance still waits instead of forcing a tiny reasoning/reply budget.
@@ -89,6 +99,10 @@ class OpenAIRatePacer:
         return maximum
 
     def observe(self, model, headers):
+        with self._lock:
+            self._observe(model, headers)
+
+    def _observe(self, model, headers):
         budget = self.budgets.setdefault(model, _Budget())
         now = self.clock()
         for resource in _RESOURCES:
@@ -136,15 +150,20 @@ class OpenAIRatePacer:
         return max(waits, default=0)
 
     async def acquire(self, model, cost, *, activity=None):
-        budget = self.budgets.setdefault(model, _Budget())
         while True:
-            delay = self._delay(budget, cost, self.clock())
+            # A saved recipient can have multiple independent request loops.
+            # Never keep the reservation lock across callbacks or awaits.
+            with self._lock:
+                budget = self.budgets.setdefault(model, _Budget())
+                delay = self._delay(budget, cost, self.clock())
+                if not delay:
+                    reservation = Reservation(self.clock(), cost)
+                    budget.ledger.append(reservation)
+                    for resource, (limit, remaining, reset_at) in list(budget.headers.items()):
+                        remaining = max(0, remaining - (1 if resource == "requests" else cost))
+                        budget.headers[resource] = (limit, remaining, reset_at)
             if not delay:
                 report_activity(activity, "Thinking…")
-                reservation = Reservation(self.clock(), cost)
-                budget.ledger.append(reservation)
-                for resource, (limit, remaining, reset_at) in list(budget.headers.items()):
-                    budget.headers[resource] = (limit, max(0, remaining - (1 if resource == "requests" else cost)), reset_at)
                 return reservation
             log.info("OpenAI rate wait: seconds=%.3f estimated_tokens=%s", delay, cost)
             report_activity(activity, "Waiting for API capacity…")
@@ -153,7 +172,9 @@ class OpenAIRatePacer:
     def settle(self, reservation, usage=None):
         # A completed usage record includes cached input and private reasoning.
         # Unknown usage keeps the reservation; interruptions never refund it.
-        if reservation is not None:
+        if reservation is None:
+            return
+        with self._lock:
             reservation.started = self.clock()
             if usage is not None and usage.total_tokens is not None:
                 reservation.tokens = usage.total_tokens

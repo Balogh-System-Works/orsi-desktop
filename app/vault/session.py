@@ -24,6 +24,9 @@ class ProfileSession:
         self._closing = False
         self._resources = []
         self._streams = WeakSet()
+        self.open_conversations = WeakSet()
+        self.credential_providers = WeakSet()
+        self.rate_pacers = {}
         self.identity = uuid4().hex
         self._protected_roots = tuple(dict.fromkeys((vault.root, *protected_roots)))
 
@@ -97,6 +100,7 @@ class ProfileSession:
                     self._vault.lock()
                 if not failed:
                     self._resources.clear()
+                    self.rate_pacers.clear()
         finally:
             self._closing = False
         if failed:

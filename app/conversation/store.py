@@ -284,9 +284,16 @@ class ConversationStore:
     """
 
     def __init__(self, path: Path, *, start_fresh: bool = False, attachment_store: AttachmentStore | None = None,
-                 preserve_pending: bool = False):
+                 preserve_pending: bool = False, thread_id=None, create_thread=False):
         from app.vault.session import preserve_storage_path, PersonalPath
         self.path = preserve_storage_path(path)
+        self._thread_record = thread_id is not None
+        if self._thread_record:
+            if self.path.parent.name != "archives" or self.path.name != hashlib.sha256(thread_id.encode()).hexdigest() + ".json":
+                raise TurnHistoryError("Invalid thread location.")
+            if isinstance(self.path, Path):
+                from app.vault.files import ordinary
+                ordinary(self.path)
         storage_parent = self.path.parent.parent if self.path.parent.name == "archives" else self.path.parent
         if attachment_store is None and isinstance(self.path, PersonalPath):
             from app.vault.attachments import VaultAttachmentStore
@@ -313,6 +320,8 @@ class ConversationStore:
             self.path.session.register(clear=self.forget_protected_state)
         with self._lock:
             exists = self.path.is_file() if isinstance(self.path, PersonalPath) else self.path.exists()
+            if self._thread_record and (exists == create_thread or start_fresh):
+                raise TurnHistoryError("Thread changed before it could be opened.")
             if exists and self.path.stat().st_size > 64 * 1024 * 1024:
                 raise TurnHistoryError("Conversation outcomes exceed the safe storage limit. History was preserved.")
             if start_fresh:
@@ -325,9 +334,12 @@ class ConversationStore:
                             raise ValueError("Existing history must retain its session identity.")
                         self._conversation = Conversation.model_validate_json(json.dumps(value))
                     else:
-                        self._conversation = Conversation()
+                        self._conversation = Conversation(conversation_id=thread_id) if self._thread_record else Conversation()
                 except (TypeError, ValueError) as exc:
                     raise TurnHistoryError("Conversation outcomes could not be loaded safely. History was preserved.") from exc
+            if self._thread_record and self._conversation.conversation_id != thread_id:
+                raise TurnHistoryError("Thread identity mismatch.")
+            self.history_only = self._thread_record and any(t.voice_task for t in self._conversation.turns)
             self._index_settled(self._conversation)
             self._recover_evidence(start_fresh=start_fresh)
             # A prior process never resumes or replays an unfinished turn.
@@ -1184,7 +1196,7 @@ class ConversationStore:
         if path == self.path:
             self._saved_signature = signature
         if path.parent.name == "archives":
-            self._archive_cache[key] = (signature, self._session_summary(document))
+            self._archive_cache[key] = (signature, self._thread_summary(document))
 
     def _save_document(self, path, document, *, delete_records=()):
         # A bounded status prefix lets archiving reuse the committed bytes. The
@@ -1249,7 +1261,27 @@ class ConversationStore:
                     or self._archive_path(proposed.conversation_id).exists()):
                 raise TurnHistoryError("The new conversation identity is already in use.")
             delete_records = ()
-            if preserve_history and (self._conversation.messages or self._conversation.turns):
+            if self._thread_record:
+                # This record already lives at its canonical archive path. A
+                # recipient or workspace change must never overwrite that ID.
+                if not preserve_history or self.pending_turn() is not None:
+                    raise TurnHistoryError("Finish the current thread before changing scope.")
+                target = self._archive_path(proposed.conversation_id)
+                self._save_document(target, proposed)
+                self.path = target
+                self.history_only = False
+                self._store = JsonStore(target)
+                self._saved_signature = self._archive_signature(target)
+                if self._evidence_path is not None:
+                    self._evidence_path = target / "pending_evidence_v1"
+                self._conversation = proposed
+                self.attachment_store.conversation_id = proposed.conversation_id
+                self._index_settled(proposed)
+                self._discard_staged_evidence()
+                self._recall_snapshots.clear()
+                self._status_cache = None
+                return
+            if preserve_history and (self._conversation.messages or self._conversation.turns or self._conversation.title):
                 self._archive_current()
             elif not preserve_history:
                 delete_records = self._unarchived_run_paths()
@@ -1281,7 +1313,16 @@ class ConversationStore:
                      for turn in self._conversation.turns if turn.turn_id not in archived)
 
     def _archive_path(self, session_id):
-        return self.path.parent / "archives" / (hashlib.sha256(session_id.encode()).hexdigest() + ".json")
+        folder = self.path.parent if self._thread_record else self.path.parent / "archives"
+        return folder / (hashlib.sha256(session_id.encode()).hexdigest() + ".json")
+
+    def open_thread(self, session_id=None):
+        create = session_id is None
+        identity = str(uuid.uuid4()) if create else session_id
+        if identity == self.session_id:
+            raise TurnHistoryError("Thread is already open.")
+        return ConversationStore(self._archive_path(identity), thread_id=identity,
+                                 create_thread=create, preserve_pending=True)
 
     @staticmethod
     def _archive_key(path):
@@ -1540,6 +1581,44 @@ class ConversationStore:
                 for message in document.messages if message.role == "user"), "New conversation"),
             "updated_at": document.updated_at}
 
+    @classmethod
+    def _thread_summary(cls, document):
+        last = document.turns[-1] if document.turns else None
+        return {**cls._session_summary(document), "named": bool(document.title), "directory": document.working_directory,
+                "status": str(last.outcome.status) if last and last.outcome else ("interrupted" if last else "idle")}
+
+    def thread_summary(self):
+        with self._lock:
+            return self._thread_summary(self._conversation)
+
+    def thread_sources(self):
+        """Only names and capability labels from the current workspace."""
+        with self._lock:
+            start = self._conversation.workspace_context_start or 0
+            names = {}
+            for index in range(len(self._conversation.messages) - 1, start - 1, -1):
+                message = self._conversation.messages[index]
+                for item in message.attachments:
+                    names[item.name] = None
+                if message.skill_name:
+                    names["Skill · " + message.skill_name] = None
+                if len(names) >= 6:
+                    break
+            for turn in reversed(self._conversation.turns):
+                if turn.user_index < start or len(names) >= 6:
+                    break
+                if turn.outcome:
+                    for reference in turn.outcome.delivered_references:
+                        names["Reference · " + reference[:80]] = None
+                for item in reversed(turn.settled_calls):
+                    if item.result.success:
+                        names[item.call.capability] = None
+            return tuple(names)[:6]
+
+    def thread_catalog(self):
+        return [summary for identity, (path, summary) in self._archived_conversations().items()
+                if identity != self.session_id and path == self._archive_path(identity)]
+
     @staticmethod
     def _read_archive(path):
         if path.stat().st_size > 64 * 1024 * 1024:
@@ -1556,6 +1635,14 @@ class ConversationStore:
         header = Conversation(conversation_id=value["conversation_id"], updated_at=value["updated_at"],
                               title=value.get("title"))
         summary = cls._session_summary(header)
+        summary["named"] = bool(header.title)
+        directory = value.get("working_directory")
+        summary["directory"] = directory if isinstance(directory, str) else None
+        turns = value.get("turns")
+        last = turns[-1] if isinstance(turns, list) and turns else None
+        outcome = last.get("outcome") if isinstance(last, dict) else None
+        status = outcome.get("status") if isinstance(outcome, dict) else ("interrupted" if last else "idle")
+        summary["status"] = status if isinstance(status, str) else "unavailable"
         if header.title:
             return summary
         for message in value["messages"]:
@@ -1571,7 +1658,7 @@ class ConversationStore:
     def _archived_conversations(self, cancelled=None):
         """Cache only titles/IDs/paths, never transcript bodies or tool results."""
         from app.vault.session import PersonalPath
-        directory = self.path.parent / "archives"
+        directory = self.path.parent if self._thread_record else self.path.parent / "archives"
         if isinstance(directory, PersonalPath):
             with directory.session.operation() as vault:
                 prefix = directory.key + "/"
@@ -1612,7 +1699,8 @@ class ConversationStore:
         documents = {key: summary for key, (_, summary) in self._archived_conversations(cancelled).items()}
         with self._lock:
             documents[self.session_id] = self._session_summary(self._conversation)
-            return [dict(summary, current=summary["session_id"] == self.session_id)
+            return [dict(session_id=summary["session_id"], title=summary["title"], updated_at=summary["updated_at"],
+                         current=summary["session_id"] == self.session_id)
                 for summary in sorted(documents.values(), key=lambda item: item["updated_at"], reverse=True)]
 
     @property
@@ -1666,6 +1754,8 @@ class ConversationStore:
             if session_id == self.session_id:
                 self._require_text_resumable(self._conversation)
                 return
+            if self._thread_record:
+                raise TurnHistoryError("Use thread navigation to change conversations.")
             selected = self._archived_conversations().get(session_id)
             if selected is None:
                 raise TurnHistoryError("This conversation is unavailable. Your current conversation was preserved.")

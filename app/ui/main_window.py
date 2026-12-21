@@ -373,6 +373,8 @@ class MainWindow(QMainWindow):
         self.theme_controller = ThemeController(self, preferences_store)
         self._greeting_message = self._load_greeting_message()
         self._tool_approval_required = self._load_tool_approval_required()
+        if getattr(service, "workstation_child", False) and service.agent_runtime:
+            self._tool_approval_required = service.agent_runtime.tool_approval_required
         configure_approval = getattr(service, "set_tool_approval_required", None)
         if callable(configure_approval):
             configure_approval(self._tool_approval_required)
@@ -517,6 +519,8 @@ class MainWindow(QMainWindow):
         workspace = ChatSurface()
         workspace.setObjectName("conversationWorkspace")
         workspace_layout = QHBoxLayout(workspace)
+        self.workspace_layout = workspace_layout
+        self.threads = None
         workspace_layout.setContentsMargins(0, 0, 0, 0)
         workspace_layout.setSpacing(0)
         self.history_dock = ConversationHistoryDock(workspace, background_surface=workspace)
@@ -877,10 +881,12 @@ class MainWindow(QMainWindow):
         for surface in (workspace, content):
             surface.refresh_background_opacity()
 
-        if getattr(service, "pending_task", None) is not None:
+        if not getattr(service, "workstation_thread", False) and getattr(service, "pending_task", None) is not None:
             QTimer.singleShot(0, self, self._resume_checkpoint_task)
 
     def _resume_checkpoint_task(self):
+        if self.threads and not self.threads.can_start(self, resume=True):
+            return
         if (self.thread is not None or self._settings_busy or getattr(self, "_closing", False)
                 or self.input.toPlainText().strip() or getattr(self.service, "pending_task", None) is None):
             return
@@ -1539,6 +1545,7 @@ class MainWindow(QMainWindow):
         self._profile_session = session
         unregister = session.register(stop=self._stop_profile_view, drain=self._drain_profile_view,
                                       clear=self._clear_profile_view)
+        self.unregister_profile = unregister
         self.destroyed.connect(unregister)
 
     def detach(self):
@@ -1558,6 +1565,8 @@ class MainWindow(QMainWindow):
         if QThread.currentThread() != QWidget.thread(self):
             raise RuntimeError("Close the personal profile on the interface thread.")
         self._closing = True
+        if self.threads:
+            self.threads.stop()
         self.runtime.revoke()
         self._restore_dictation()
         self._profile_view_stopped = True
@@ -1845,6 +1854,8 @@ class MainWindow(QMainWindow):
         if callable(configure):
             configure(required)
         self._tool_approval_required = required
+        if self.threads:
+            self.threads.sync_review(required)
         if self.thread is None:
             self.activity.set_activity(self._ready_status())
         if self._preferences_store is not None:
@@ -2109,7 +2120,7 @@ class MainWindow(QMainWindow):
             self._question_panel.setEnabled(available)
             self._question_panel.refresh()
         self.questions_back.setEnabled(available)
-        self.new_session_button.setEnabled(available and self.service is not None)
+        self.new_session_button.setEnabled(bool(self.threads) or available and self.service is not None)
         self.history_sidebar.list.setEnabled(available)
         self._set_directory_editable(available)
         self._refresh_operation_review(busy=busy)
@@ -2178,6 +2189,8 @@ class MainWindow(QMainWindow):
             return
         self._refresh_directory_composer()
         self._update_context_window()
+        if self.threads:
+            self.threads.refresh()
         self.input.setFocus()
 
     def _refresh_after_workspace_switch(self, *, deferred=False):
@@ -2398,6 +2411,10 @@ class MainWindow(QMainWindow):
         self._update_context_window()
 
     def submit(self, *, question_answer=None, first_send=False, transcript=None, live_task_id=None):
+        if self.threads and not self.threads.can_start(self):
+            if live_task_id is not None:
+                self._live_voice.settle(live_task_id, None, error=True)
+            return
         if self._dictation is not None:
             self._finish_dictation(send=True)
             return
@@ -2505,7 +2522,7 @@ class MainWindow(QMainWindow):
         if form_answer:
             self._collapse_questions()
         worker = ConversationWorker(self.service, message, skill_name=skill_name, attachments=attachments,
-                                         report_admission=first_send or self._question_panel is not None or self._browsing_history,
+                                         report_admission=bool(self.threads) or first_send or self._question_panel is not None or self._browsing_history,
                                          narrative_enabled=self._semantic_progress_enabled or live_task_id is not None,
                                          resume_session_id=self._view_session_id if self._view_paged or self._browsing_history else None,
                                          working_directory=self._view_directory,
@@ -2633,6 +2650,8 @@ class MainWindow(QMainWindow):
     def _attachment_admitted(self):
         if self._stale_worker_callback():
             return
+        if self.threads:
+            self.threads.refresh()
         if self._question_submission and self._question_exit:
             # Keep the widget until the fade ends, but retire its submission key.
             self._question_key = None
@@ -2919,7 +2938,11 @@ class MainWindow(QMainWindow):
             return
         if not callable(getattr(self.service, "visualize_answer", None)):
             return
+        if self.threads and not self.threads.can_start(self):
+            return
         self._visualization_band = band
+        if self.threads:
+            self.threads.refresh()
         band.set_visualization_status("Visualizing this answer…")
         self._set_busy(True)
         self.chat.set_thinking(False)
@@ -3199,7 +3222,7 @@ class MainWindow(QMainWindow):
             and self.inference.mode == "local"
             and bool(getattr(getattr(self.inference, "model_catalog", None), "models", ()))
         )
-        self.new_session_button.setEnabled(not busy and not self._settings_busy and self.service is not None)
+        self.new_session_button.setEnabled(bool(self.threads) or not busy and not self._settings_busy and self.service is not None)
         self.cloud_model_selector.setEnabled(
             not busy and not self._settings_busy and self.service is not None and self.inference is not None
             and self.inference.mode == "cloud"
@@ -3335,6 +3358,8 @@ class MainWindow(QMainWindow):
         self.create_new_session(preserve_ptt=preserve_ptt)
         self._pending_new_chat = False
         self._view_session_id = self.service.store.session_id
+        if self.threads:
+            self.threads.refresh()
         if preserve_ptt and recording:
             self._dictation.conversation = self._dictation_conversation()
         self._refresh_directory_composer()
@@ -3444,6 +3469,9 @@ class MainWindow(QMainWindow):
         self._refresh_history()
 
     def _refresh_history(self):
+        if self.threads and not self._closing:
+            self.threads.refresh()
+            return
         if getattr(self, "_closing", False) or not self.history_button.isEnabled():
             return
         if self._history_list_thread is not None:
@@ -4182,6 +4210,8 @@ class MainWindow(QMainWindow):
             return
         self.context_window.set_estimate(budget.total_estimated_request_tokens, budget.model_context_limit,
             reserves=budget.requested_output_reserve + budget.safety_buffer, active=True)
+        if self.threads:
+            self.threads.progress(self)
 
     def _update_context_window(self) -> None:
         self._context_draft_timer.stop()
