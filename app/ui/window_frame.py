@@ -56,7 +56,7 @@ class WindowButton(QPushButton):
         elif self.action == "close":
             painter.drawLine(QLineF(1.5, 1.5, 10.5, 10.5))
             painter.drawLine(QLineF(10.5, 1.5, 1.5, 10.5))
-        elif self.window.isMaximized():
+        elif self.window.window().isMaximized():
             painter.drawLine(QLineF(4, 1, 11, 1))
             painter.drawLine(QLineF(11, 1, 11, 8))
             painter.drawLine(QLineF(11, 8, 9, 8))
@@ -83,22 +83,23 @@ class WindowControls(QWidget):
             QPushButton#windowControl:hover { background: rgba(255,255,255,18); }
             QPushButton#windowControl:pressed { background: rgba(255,255,255,30); }
         """)
-        self.minimize.clicked.connect(window.showMinimized)
+        self.minimize.clicked.connect(lambda: window.window().showMinimized())
         self.maximize.clicked.connect(self.toggle_maximized)
         self.close_button.clicked.connect(window.close)
 
     def toggle_maximized(self):
-        frame = self.window._window_frame
+        window = self.window.window()
+        frame = window._window_frame
         if frame.enabled:
             frame.api.ShowWindow(frame.hwnd, 9 if frame.api.IsZoomed(frame.hwnd) else 3)
             return
-        if self.window.isMaximized():
-            self.window.showNormal()
+        if window.isMaximized():
+            window.showNormal()
         else:
-            self.window.showMaximized()
+            window.showMaximized()
 
     def refresh(self):
-        name = "Restore" if self.window.isMaximized() else "Maximize"
+        name = "Restore" if self.window.window().isMaximized() else "Maximize"
         self.maximize.setAccessibleName(ui_text(name))
         self.maximize.setToolTip(ui_text(name))
         self.maximize.update()

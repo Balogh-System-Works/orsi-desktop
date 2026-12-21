@@ -113,6 +113,66 @@ def send(owner, prompt):
     return view
 
 
+def test_thread_navigation_keeps_native_window(tmp_path):
+    from PySide6.QtCore import QEvent, QObject
+
+    class FrameEvents(QObject):
+        def __init__(self):
+            super().__init__()
+            self.changes = []
+
+        def eventFilter(self, watched, event):
+            if event.type() in (QEvent.Type.Hide, QEvent.Type.Show, QEvent.Type.WinIdChange,
+                                QEvent.Type.WindowStateChange):
+                self.changes.append(event.type())
+            return False
+
+    with desktop(tmp_path) as owner:
+        host = owner.threads
+        first = frame = owner.window
+        first.input.setPlainText("Keep this draft")
+        first_id = first.service.store.session_id
+        handle, geometry = int(frame.winId()), frame.geometry()
+        events = FrameEvents()
+        frame.installEventFilter(events)
+
+        def stable():
+            QTest.qWait(60)
+            assert not events.changes
+            assert frame.isVisible() and frame is owner.window.window()
+            assert frame.geometry() == geometry and int(frame.winId()) == handle
+            assert owner.window.input.isVisible()
+            assert [v for v in host.views if v._root.isVisible()] == [owner.window]
+
+        QTest.mouseClick(host.left.create, Qt.MouseButton.LeftButton)
+        second = owner.window
+        assert second is not first
+        stable()
+        second_id = second.service.store.session_id
+        second.input.setPlainText("Second draft")
+        host.select(first_id)
+        stable()
+        assert first.input.toPlainText() == "Keep this draft"
+        host.select(second_id)
+        stable()
+        assert second.input.toPlainText() == "Second draft"
+        frame.removeEventFilter(events)
+        second.window_controls.maximize.click()
+        until(frame.isMaximized, 4)
+        host.select(first_id)
+        assert frame.isMaximized() and owner.window is first
+        host.select(second_id)
+        assert frame.isMaximized() and owner.window is second
+        second.window_controls.maximize.click()
+        until(lambda: not frame.isMaximized(), 4)
+        frame.close()
+        assert owner._detached and not frame.isVisible() and not second._closing
+        owner.activate()
+        until(second.input.isVisible, 4)
+        assert int(frame.winId()) == handle and owner.window is second
+        assert second.input.toPlainText() == "Second draft"
+
+
 def test_switch_stream_bound_detach_and_cancel(tmp_path):
     with desktop(tmp_path) as owner:
         host = owner.threads
@@ -320,7 +380,7 @@ def test_git_workspace_and_selected_usage(tmp_path):
         assert "Other" not in fields["Branch"].text()
         host.select(second_id)
         assert fields["Tokens"].text().startswith("220")
-        owner.window.resize(860, 670)
+        owner.window.window().resize(860, 670)
         QTest.qWait(120)
         assert host.left.isVisible() and not host.right.isVisible()
         second.inspect_button.click()

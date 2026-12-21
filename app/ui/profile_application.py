@@ -331,17 +331,18 @@ class ProfileApplication(QObject):
         self._detached = False
         if self.threads:
             self.threads.read_current()
-        if window.isMinimized():
-            window.showNormal()
-        window.show()
-        window.raise_()
-        window.activateWindow()
+        frame = self.threads.frame if self.threads else window
+        if frame.isMinimized():
+            frame.showNormal()
+        frame.show()
+        frame.raise_()
+        frame.activateWindow()
         # A platform may retain the same focused native handle across hide/show
         # and omit the activation change. Restore widget shortcuts only when
         # the platform already gave this window focus.
-        if (window.windowHandle() is not None and self.application.focusWindow() is window.windowHandle()
+        if (frame.windowHandle() is not None and self.application.focusWindow() is frame.windowHandle()
                 and self.application.activeWindow() is None):
-            self.application.setActiveWindow(window)
+            self.application.setActiveWindow(frame)
         page = window.personal_profile_page
         login = getattr(window, "login_panel", None)
         if login is not None:
@@ -361,7 +362,7 @@ class ProfileApplication(QObject):
                     and ((getattr(self.window, "_profile_locked", False) and self.manager.active)
                          or (without_profile and (getattr(self.window, "_profile_locked", False)
                                                   or getattr(self.window, "_profile_session", None) is not None)))):
-                loading = ProfileLoadingCover(self.window)
+                loading = ProfileLoadingCover(self.threads.frame if self.threads else self.window)
                 loading.present()
             cover = loading or self.initial_cover
             self.initial_cover = None
@@ -433,8 +434,15 @@ class ProfileApplication(QObject):
 
     def _render(self, message="", *, show_profile=False, cover=None):
         old = self.window
+        old_frame = self.threads.frame if self.threads else old
         if self.threads:
             self.threads.stop()
+            old_frame.hide()
+            # Retired views may finish draining at different times. Do not
+            # let deletion of the frame take a still-running page with it.
+            for view in self.threads.views:
+                if view is not old_frame:
+                    view.setParent(None)
             self._retired.extend(view for view in self.threads.views if view is not old)
             self.threads.deleteLater()
             self.threads = None
@@ -484,7 +492,7 @@ class ProfileApplication(QObject):
         locked = bool((selected or setup_required) and not self.manager.active)
         # The entry point must be able to shut down even a failed window build.
         self.runtime = WorkstationRuntime(service, inference)
-        self.window = self.make_view(self.runtime, host, error, preferences, old=old,
+        self.window = self.make_view(self.runtime, host, error, preferences, old=old_frame,
             legacy=not (selected or setup_required), locked=locked, setup_required=setup_required,
             message=message, section=section)
         if self.manager.active:
@@ -530,7 +538,7 @@ class ProfileApplication(QObject):
         if hasattr(cover, "prepare_reveal"):
             cover.prepare_reveal(self.window)
         elif old is not None:
-            self.window.setWindowState(old.windowState())
+            self.window.setWindowState(old_frame.windowState())
         if getattr(cover, "close_requested", False) is True:
             return
         if not self._detached:
@@ -575,9 +583,10 @@ class ProfileApplication(QObject):
         self._retired = keep
 
     def eventFilter(self, watched, event):  # noqa: N802
-        if (self.tray is not None and not self._quit_requested and not self._shutting_down
-                and watched is self.window and event.type() == QEvent.Type.Close
-                and not self.window._closing):
+        closing_desktop = (event.type() == QEvent.Type.Close
+                           and (watched is self.window or self.threads and watched is self.threads.frame)
+                           and not watched._closing and not (self.threads and self.threads.closed))
+        if closing_desktop and self.tray is not None and not self._quit_requested and not self._shutting_down:
             if getattr(self.window, "pending_update", None) or not self.tray.install():
                 self._quit_requested = True
                 self.idle_timer.stop()
@@ -590,13 +599,12 @@ class ProfileApplication(QObject):
                 # Cancel an unfinished unlock before returning to a hidden login.
                 if self._unlock_cover is not None:
                     self._unlock_cover.hide()
-        if (self.threads and watched is self.window and event.type() == QEvent.Type.Close
-                and not self.window._closing):
+        if self.threads and closing_desktop:
             self._quit_requested = True
             if self.tray is None:
                 self._quit_on_close = self.application.quitOnLastWindowClosed()
                 self.application.setQuitOnLastWindowClosed(False)
-            self.threads.close_all()
+            self.threads.close_all(watched)
         if self._unlock_worker is not None and (
                 watched is self.window and event.type() == QEvent.Type.Close
                 or watched is self.application and event.type() == QEvent.Type.Quit):

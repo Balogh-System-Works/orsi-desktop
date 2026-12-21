@@ -2,7 +2,7 @@
 import logging
 
 from PySide6.QtCore import QObject, QEvent, QTimer, QSignalBlocker, QRunnable, QThreadPool, Signal, Qt
-from PySide6.QtWidgets import QInputDialog, QToolTip
+from PySide6.QtWidgets import QInputDialog, QStackedWidget, QToolTip
 
 from app.state.storage import JsonStore
 from app.conversation.titles import navigation_title
@@ -54,7 +54,13 @@ class ThreadCoordinator(QObject):
         self.owner = owner
         self.preferences = preferences
         self.views = []
-        self.root = owner.window.service
+        # Keep the first MainWindow as the only native frame for this unlock.
+        # Its chat root and the other thread views are ordinary stacked pages.
+        self.frame = owner.window
+        self.root = self.frame.service
+        self.stack = QStackedWidget(self.frame)
+        self.stack.addWidget(self.frame.takeCentralWidget())
+        self.frame.setCentralWidget(self.stack)
         self.closed = self.switching = False
         self.generation = 0
         self.directory = None
@@ -97,6 +103,9 @@ class ThreadCoordinator(QObject):
             owner.manager.session.register(stop=self.stop)
 
     def _attach(self, view):
+        if view is not self.frame:
+            view.setParent(self.stack, Qt.WindowType.Widget)
+            self.stack.addWidget(view)
         self.views.append(view)
         view.threads = self
         view.runtime.admit = lambda: self.can_start(view, resume=True)
@@ -315,21 +324,16 @@ class ThreadCoordinator(QObject):
                 target.select_font(theme.font_identity, persist=False)
             if view.motion_controller.snapshot() != old.motion_controller.snapshot():
                 view.motion_controller.use_policy(old.motion_controller.snapshot())
-            geometry = old.normalGeometry() if old.isMaximized() else old.geometry()
-            state = old.windowState()
-            old.detach()
-            view.setGeometry(geometry)
-            view.setWindowState(state)
+            old.suspend_input()
             self.owner.window, self.owner.runtime = view, view.runtime
+            self.stack.setCurrentWidget(self.frame._root if view is self.frame else view)
+            view.window_controls.refresh()
             self._mount()
-            self.owner.activate()
-            if view.runtime.pending_approval is None:
-                view.input.setFocus()
+            (view._approval_panel if view._approval_panel is not None else view.input).setFocus()
         except Exception as error:
             log.warning("Thread selection failed (%s).", type(error).__name__)
             self.left.signature = None
             self.refresh()
-            self.owner.activate()
             self.owner.window._attachment_notice("Could not open that thread. Saved history was preserved.")
         finally:
             self.switching = False
@@ -463,10 +467,10 @@ class ThreadCoordinator(QObject):
         self.unread.clear()
         self.directory = None
 
-    def close_all(self):
+    def close_all(self, closing):
         self.stop()
         for view in self.views:
-            if view is not self.owner.window:
+            if view is not closing:
                 view.close()
 
     def release_siblings(self, current):

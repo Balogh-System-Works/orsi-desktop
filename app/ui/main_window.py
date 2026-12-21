@@ -182,7 +182,7 @@ class BottomGlassPane(QWidget):
             return
         painter = QPainter(self)
         painter.drawPixmap(self.rect(), backdrop)
-        composer = getattr(self.window(), "composer", None)
+        composer = getattr(self.parentWidget(), "composer", None)
         if composer is not None and composer.isVisible() and composer._panel_visible:
             effect = composer.graphicsEffect()
             if isinstance(effect, QGraphicsOpacityEffect):
@@ -659,6 +659,7 @@ class MainWindow(QMainWindow):
         self.composer = ComposerFrame(content)
         self.composer.setObjectName("composer")
         self.composer.setFixedHeight(_COMPOSER_HEIGHT)
+        content.composer = self.composer
         self.composer.installEventFilter(self)
         self._voice_exit_fade = QVariantAnimation(self)
         self._voice_exit_fade.setDuration(_VOICE_EXIT_FADE_MS)
@@ -1418,17 +1419,17 @@ class MainWindow(QMainWindow):
         if not self._voice_view_active:
             return False
         kind = event.type()
-        if watched is self and kind in (QEvent.Type.WindowDeactivate, QEvent.Type.Hide):
+        if watched in (self, self.window()) and kind in (QEvent.Type.WindowDeactivate, QEvent.Type.Hide):
             self._cancel_voice_capture()
         panel = self._voice_model_panel
         if kind == QEvent.Type.MouseButtonPress:
-            if (panel.isVisible() and isinstance(watched, QtWidget) and QtWidget.window(watched) is self
+            if (panel.isVisible() and isinstance(watched, QtWidget) and QtWidget.window(watched) is self.window()
                     and watched not in (panel, self._voice_model_button) and not panel.isAncestorOf(watched)):
                 panel.hide()
             return False
         if kind not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease, QEvent.Type.ShortcutOverride):
             return False
-        if (not isinstance(watched, QtWidget) or QtWidget.window(watched) is not self
+        if (not isinstance(watched, QtWidget) or QtWidget.window(watched) is not self.window()
                 or self.settings_panel.isVisible() or QApplication.activeModalWidget() is not None
                 or QApplication.activePopupWidget() is not None or self._composer_stack.currentWidget() is not self._message_composer):
             return False
@@ -1548,7 +1549,7 @@ class MainWindow(QMainWindow):
         self.unregister_profile = unregister
         self.destroyed.connect(unregister)
 
-    def detach(self):
+    def suspend_input(self):
         # Never leave a microphone or Live transport listening invisibly.
         self.input.dismiss_suggestion()
         self._restore_dictation()
@@ -1559,7 +1560,10 @@ class MainWindow(QMainWindow):
                 field = getattr(page, name, None)
                 if field is not None:
                     field.clear()
-        self.hide()
+
+    def detach(self):
+        self.suspend_input()
+        self.window().hide()
 
     def _stop_profile_view(self):
         if QThread.currentThread() != QWidget.thread(self):
@@ -1685,7 +1689,8 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        self._window_frame.configure()
+        if self.isWindow():
+            self._window_frame.configure()
 
     def nativeEvent(self, event_type, message):  # noqa: N802
         frame = getattr(self, "_window_frame", None)
@@ -1698,10 +1703,11 @@ class MainWindow(QMainWindow):
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "window_controls"):
-            self.window_controls.refresh()
+            view = self.threads.owner.window if getattr(self, "threads", None) else self
+            view.window_controls.refresh()
             if self.isMinimized():
-                self._cancel_voice_capture()
-                self._restore_dictation()
+                view._cancel_voice_capture()
+                view._restore_dictation()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt API name
         if self._voice_key_event(watched, event):
@@ -3085,7 +3091,8 @@ class MainWindow(QMainWindow):
                     and hint.origin == (self._attachment_conversation_id(), message_key[1])
                     and self.input.begin_follow_up(hint)):
                 QTimer.singleShot(200, self, lambda: self._start_follow_up(hint))
-            if self.isActiveWindow() and self.focusWidget() is None and not self.settings_panel.isVisible():
+            if (self._root.isVisible() and self.isActiveWindow() and self.focusWidget() is None
+                    and not self.settings_panel.isVisible()):
                 self.input.setFocus()
 
     def _start_follow_up(self, job):

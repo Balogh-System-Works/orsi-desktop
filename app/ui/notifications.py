@@ -119,7 +119,7 @@ class NotificationManager(QObject):
         else:
             title, message = (str(ui_text(text)) for text in EVENTS[event])
         self.play_sound(preview=False)
-        QApplication.alert(self.window)
+        QApplication.alert(self.window.window())
         try:
             if self.shared_backend is None:
                 self._ensure_backend()
@@ -134,7 +134,11 @@ class NotificationManager(QObject):
             log.warning("Desktop notifications are unavailable.")
 
     def _needs_attention(self):
-        return self.window.isMinimized() or not self.window.isActiveWindow()
+        threads = getattr(self.window, "threads", None)
+        if threads and threads.owner.window is not self.window:
+            return True
+        frame = self.window.window()
+        return frame.isMinimized() or not frame.isActiveWindow()
 
     def eventFilter(self, watched, event):  # noqa: N802
         if (watched is self.window and event.type() == QEvent.Type.WindowActivate
@@ -144,6 +148,12 @@ class NotificationManager(QObject):
 
     def open_window(self):
         if self.closed or getattr(self.window, "_closing", False):
+            return
+        threads = getattr(self.window, "threads", None)
+        if threads:
+            threads.owner.activate()
+            if not threads.closed:
+                threads.select(self.window.service.store.session_id)
             return
         if self.window.isMinimized():
             self.window.showNormal()

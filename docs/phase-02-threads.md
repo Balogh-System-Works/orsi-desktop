@@ -80,7 +80,7 @@ is 84 including the baseline, failed attempts and reruns.
 
 | Owner | Implementation and timing |
 | --- | --- |
-| Desktop | `app/ui/profile_application.py` retains one application, installation owner, tray, profile lifecycle and selected runtime. It composes the original MainWindow per open conversation. Only the selected window is shown. Quit waits for all views. |
+| Desktop | `app/ui/profile_application.py` retains one application, installation owner, tray, profile lifecycle and selected runtime. Each unlocked session keeps one native window. `ThreadCoordinator` switches between conversation pages inside it. Quit waits for all views. |
 | Unlocked profile | `app/startup.py` composes a new service and adapters using the same profile, agent features and skill registry. `app/vault/session.py`, `credentials.py` and `profiles.py` track live stores, protect open history, and propagate saved credential policy, replacement and deletion across connection bindings. User-entered keys remain connection-local. |
 | Capability execution | `app/agent/bootstrap.py` and `tool_host.py` give each thread a private approval manager, registry bound to its own model, task state and cancellation lifetime. The profile shares review policy, journal, executor, atomic read/write claims, replay protection, poison and recovery review. Only the primary owns executor shutdown. |
 | Provider | `app/inference/hybrid.py` selects the archived mode without connecting. Existing recipient checks continue to gate requests. `openai_backend.py` and `openai_rate_limits.py` share a locked numeric quota ledger for the same saved recipient version while separating stream observers, runners, recipient revisions, request state and prompt cache namespaces. Rate waits release the lock. |
@@ -145,6 +145,17 @@ still fail at `tests/test_privacy_security.py:596` because the expected run node
 is unavailable. Assertions were preserved. The Phase 01 exception was
 accepted for that phase only. This remains an open issue for Phase 02 review.
 Qt also warns about the retained setActiveWindow focus fallback.
+
+### Follow-up on window flicker
+
+The original switch hid the current window and activated a different one.
+A native Windows regression test captured a Hide event on the first new
+thread click. With the stacked pages, creation and repeated switches kept
+the same visible window, native handle, position and size. The test also
+checks separate drafts, maximized navigation, restore and tray reattachment.
+
+After the fix, three focused native cases, 28 offscreen cases and all 12
+thread cases on Windows passed. These runs overlap and used synthetic data.
 
 ### Visual review
 
