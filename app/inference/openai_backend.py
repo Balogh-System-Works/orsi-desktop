@@ -754,15 +754,19 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         effort = profile.reasoning_effort
         if projection:
             observer = activity = None
-            body["max_output_tokens"] = min(128 if title else 512, profile.max_output_tokens)
             effort = contract.efforts[0]
+            # Some models require reasoning even on short metadata requests.
+            # The output allowance includes those tokens as well as the JSON.
+            limit = 128 if title and effort == "none" else 512
+            body["max_output_tokens"] = min(limit, profile.max_output_tokens)
             field = "title" if title else "suggestion"
-            body["text"] = {"format": {
-                "type": "json_schema", "name": "conversation_title" if title else "follow_up", "strict": True,
-                "schema": {"type": "object", "additionalProperties": False,
-                           "properties": {field: {"type": ["string", "null"]}},
-                           "required": [field]},
-            }}
+            if not title or contract.structured_output:
+                body["text"] = {"format": {
+                    "type": "json_schema", "name": "conversation_title" if title else "follow_up", "strict": True,
+                    "schema": {"type": "object", "additionalProperties": False,
+                               "properties": {field: {"type": ["string", "null"]}},
+                               "required": [field]},
+                }}
         if contract.efforts != ("none",):
             body["reasoning"] = {"effort": effort}
             body["include"] = ["reasoning.encrypted_content"]

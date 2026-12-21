@@ -106,6 +106,18 @@ class OpenAICompatibleInferenceEngine(InferenceEngine):
         with self._model_lock:
             return self.config.model_pool[self._active_model_index]
 
+    def project_title(self, messages, *, cancellation):
+        """One short metadata request to the active model, without tools or failover."""
+        cancellation.raise_if_cancelled()
+        message, completion = self._request_message({
+            "model": self.active_model,
+            "messages": messages,
+            "max_tokens": min(128, self.config.max_tokens),
+            "temperature": 0.1,
+        }, timeout_seconds=min(12, self.config.timeout_seconds))
+        cancellation.raise_if_cancelled()
+        return CompletionText(_response_text(message) or "", CompletionMetadata.from_payload(completion))
+
     def respond(self, messages: list[dict[str, str]]) -> str:
         if not messages:
             raise CloudInferenceError("Cloud inference received an empty conversation.")

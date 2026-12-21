@@ -79,6 +79,29 @@ class NewSessionWorker(QObject):
             QThread.currentThread().quit()
 
 
+class TitleWorker(QObject):
+    """Suggest a title without sending a chat turn or changing the saved name."""
+    finished = Signal(str)
+
+    def __init__(self, service):
+        super().__init__()
+        self.service = service
+        self.identity = service.store.session_id
+        self.recipient = capture_recipient(service.inference)
+
+    @Slot()
+    def run(self):
+        title = ""
+        try:
+            with bind_recipient(self.recipient):
+                title = self.service.suggest_thread_title()
+        except Exception:
+            log.info("Thread title suggestion unavailable.")
+        finally:
+            self.finished.emit(title)
+            QThread.currentThread().quit()
+
+
 class StatusWorker(QObject):
     """Read-only native dashboard; no turn admission or inference callbacks."""
     finished = Signal(object)

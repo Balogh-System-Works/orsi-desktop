@@ -540,6 +540,49 @@ def test_reopen_long_thread_pages_display_and_keeps_full_context(tmp_path):
         assert not view.earlier_messages.isVisible()
 
 
+def test_contextual_local_name_and_explicit_preview_preserve_history(tmp_path, monkeypatch):
+    from app.inference.summary_request import summary_token_limit
+    from app.ui.threads import QInputDialog
+
+    calls = []
+    reply = Independent.respond
+    def respond(self, messages):
+        if summary_token_limit() is None:
+            return reply(self, messages)
+        calls.append((summary_token_limit(), messages))
+        return '{"title":"Missing calendar entries"}' if len(calls) == 1 else '{"title":"Calendar sync repair"}'
+
+    monkeypatch.setattr(Independent, "supports_local_titles", True, raising=False)
+    monkeypatch.setattr(Independent, "respond", respond)
+    with desktop(tmp_path, encrypted=True) as owner:
+        host = owner.threads
+        host.new_thread()
+        prompt = "I have a question for you. Why are my calendar events disappearing after sync?"
+        view = send(owner, prompt)
+        key = view.service.store.session_id
+        assert not calls and not host.left.suggest.isEnabled()
+        view.inference.local.release.set()
+        until(lambda: view.thread is None and host.records[key]["named"])
+        assert host.records[key]["title"] == "Missing calendar entries"
+        assert calls[0][0] == 64 and [m["content"] for m in calls[0][1][1:]] == [prompt]
+        assert len(calls) == 1 and len(view.inference.local.inputs) == 1
+        messages = view.service.store.messages()
+        assert view.service.store.rename_session(key, "My custom name")
+        host.refresh()
+        previews = []
+        def preview(*args, text):
+            previews.append(text)
+            return text, len(previews) == 2
+        monkeypatch.setattr(QInputDialog, "getText", preview)
+        for expected in ("My custom name", "Calendar sync repair"):
+            host.left.suggest.click()
+            until(lambda: view.thread is None)
+            assert host.records[key]["title"] == expected
+        assert previews == ["Calendar sync repair"] * 2
+        assert view.service.store.messages() == messages
+        assert len(view.inference.local.inputs) == 1
+
+
 def test_archived_title_arrives_after_workspace_change_without_reordering(tmp_path, monkeypatch):
     from threading import Event
     from app.conversation.titles import ConversationTitles

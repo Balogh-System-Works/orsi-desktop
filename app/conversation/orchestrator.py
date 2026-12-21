@@ -1364,6 +1364,19 @@ class ConversationService:
         return scope_accepts(self.store.processing_scope, inference_scope(self.inference),
                              has_history=self.store.has_processing_history)
 
+    def suggest_thread_title(self):
+        """Use only the selected thread's existing recipient for a title preview."""
+        if self.titles is None or not self._run_lock.acquire(blocking=False):
+            return ""
+        try:
+            with bind_recipient(capture_recipient(self.inference)):
+                validate_bound_recipient(self.inference)
+                if self._closed or self.store.pending_turn() is not None or not self._scope_accepts_inference():
+                    return ""
+                return self.titles.suggest(self.store.title_request())
+        finally:
+            self._run_lock.release()
+
     def list_sessions(self, *, cancelled=None):
         return self.store.list_sessions(cancelled=cancelled)
 

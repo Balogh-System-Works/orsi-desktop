@@ -54,6 +54,8 @@ _MAX_HEALTH_RESPONSE_BYTES = 16 * 1024
 class LlamaServerInferenceEngine(LocalDocumentInputs, InferenceEngine):
     """Local inference through llama.cpp's native OpenAI tool-call parser."""
 
+    supports_local_titles = True
+
     def __init__(
         self,
         config: ModelConfig,

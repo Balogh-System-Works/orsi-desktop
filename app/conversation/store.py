@@ -1528,6 +1528,14 @@ class ConversationStore:
                 "next_cursor": f"{generation}/{start}" if start else None,
             }
 
+    def title_request(self):
+        """Return just the first user text in the current workspace."""
+        with self._lock:
+            chat = self._conversation
+            start = chat.workspace_context_start or 0
+            return next((chat.messages[i].content for i in range(start, len(chat.messages))
+                         if chat.messages[i].role == "user"), "")
+
     def title_origin(self, turn_id):
         """Only a newly admitted first user turn can request a title."""
         with self._lock:

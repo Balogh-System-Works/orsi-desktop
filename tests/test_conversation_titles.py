@@ -220,6 +220,105 @@ def test_failed_projection_keeps_a_readable_local_title(tmp_path, invalid):
         service.shutdown()
 
 
+def test_context_at_end_survives_long_preamble_and_echo_is_rejected(tmp_path):
+    from app.conversation.titles import navigation_title
+    text = "Could you please help me? " + "Some background. " * 120 + "I need help with payroll reconciliation."
+    model = Titles('{"title":"Could you please help me"}')
+    model.release.set()
+    service = desktop(model, tmp_path / "chat.json")
+    try:
+        service.run(text)
+        service.titles.drain()
+        sent = model.requests[0][-1]["content"]
+        assert len(sent) <= 1200 and sent.endswith("payroll reconciliation.")
+        assert service.store.thread_summary()["title"] == "Payroll reconciliation"
+        assert not navigation_title({"title": text[:90]}).startswith("Could you")
+    finally:
+        service.shutdown()
+
+
+def test_reasoning_model_has_room_for_contextual_name(tmp_path, make_engine):
+    requests = []
+    def handle(wire):
+        body = json.loads(wire.content)
+        requests.append(body)
+        generated = "text" in body and body["max_output_tokens"] >= 512
+        payload = response('{"title":"Invoice reconciliation"}' if generated else "Synthetic reply",
+                           model="gpt-6.1-sol", id=f"resp_{len(requests)}")
+        return httpx.Response(200, content=encode(events(payload)), headers={"content-type": "text/event-stream"})
+
+    service = desktop(make_engine(handle, default_model="gpt-6.1-sol"), tmp_path / "chat.json")
+    try:
+        service.run("I have a problem. The invoices do not match the ledger.")
+        service.titles.drain()
+        assert service.store.thread_summary()["title"] == "Invoice reconciliation"
+        assert len(requests) == 2 and "tools" not in requests[-1]
+    finally:
+        service.shutdown()
+
+
+def test_compatible_cloud_projects_once_and_respects_recipient(tmp_path, monkeypatch):
+    from app.inference.cloud_backend import OpenAICompatibleInferenceEngine
+    from app.inference.hybrid import HybridInferenceEngine
+    from tests.test_cloud_inference import cloud_config
+
+    cloud = OpenAICompatibleInferenceEngine(cloud_config(), api_key="synthetic-key")
+    bodies = []
+    def request(body, **options):
+        bodies.append(body)
+        text = "A reply" if len(bodies) == 1 else '{"title":"Delivery route planning"}'
+        return {"content": text}, {"choices": [{"finish_reason": "stop"}]}
+    monkeypatch.setattr(cloud, "_request_message", request)
+    service = desktop(HybridInferenceEngine(local=None, cloud=cloud), tmp_path / "chat.json")
+    try:
+        service.run("It is time to figure out how to plan the delivery routes.")
+        service.titles.drain()
+        assert len(bodies) == 2 and bodies[-1]["max_tokens"] <= 128 and "tools" not in bodies[-1]
+        assert service.store.thread_summary()["title"] == "Delivery route planning"
+        cloud.set_api_key("another-synthetic-key")
+        assert not service.suggest_thread_title() and len(bodies) == 2
+    finally:
+        service.shutdown()
+
+
+def test_lazy_local_projection_after_reply_has_no_tools_or_history(tmp_path):
+    from app.inference.engine import InferenceEngine
+    from app.inference.hybrid import HybridInferenceEngine, LazyInferenceEngine
+    from app.inference.summary_request import summary_token_limit
+
+    calls = []
+    class Local(InferenceEngine):
+        def respond(self, messages):
+            calls.append((summary_token_limit(), messages))
+            return "A private answer" if len(calls) == 1 else '{"title":"Thread title generation"}'
+
+    engine = HybridInferenceEngine(local=LazyInferenceEngine(Local, context_length=8192), cloud=None)
+    service = desktop(engine, tmp_path / "chat.json")
+    prompt = "I have a problem. The app copies my first words instead of naming a conversation."
+    try:
+        assert service.run(prompt) == "A private answer"
+        assert service.store.thread_summary()["title"] == "Thread title generation"
+        assert [limit for limit, _ in calls] == [None, 64] and summary_token_limit() is None
+        assert [m["role"] for m in calls[-1][1]] == ["system", "user"]
+        assert calls[-1][1][-1]["content"] == prompt
+        assert "A private answer" not in str(calls[-1])
+        assert len(service.store.turns()) == 1
+    finally:
+        service.shutdown()
+
+
+def test_suggestion_checks_credentials_before_shortening_the_request(tmp_path):
+    model = Titles('{"title":"Unexpected"}')
+    service = desktop(model, tmp_path / "chat.json")
+    try:
+        text = "A" * 800 + " password=synthetic-fixture " + "B" * 800
+        assert not service.titles.suggest(text)
+        assert not model.requests
+    finally:
+        model.release.set()
+        service.shutdown()
+
+
 def test_markdown_subjects_keep_words_without_links_or_code_blocks():
     from app.conversation.titles import navigation_title
     assert _fallback("Explain `merge` conflicts") == "Merge conflicts"

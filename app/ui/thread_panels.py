@@ -99,6 +99,8 @@ class Navigation(Rail):
         self.items.itemClicked.connect(self._pick)
         self.items.itemActivated.connect(self._pick)
         self.layout_box.addWidget(self.items, 1)
+        self.suggest = button("Suggest title", "Use the selected model to suggest a name from the first message")
+        self.layout_box.addWidget(self.suggest)
         actions = QHBoxLayout()
         self.rename = button("Rename", "Rename selected thread")
         self.rename.clicked.connect(rename)

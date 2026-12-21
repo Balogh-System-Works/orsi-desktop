@@ -68,6 +68,8 @@ def _probe_native_context(llama_cpp, model_path: Path) -> int | None:
 
 
 class LlamaCppInferenceEngine(LocalDocumentInputs, InferenceEngine):
+    supports_local_titles = True
+
     def __init__(self, config: ModelConfig):
         path = config.resolved_model_path
         if not path.is_file(): raise InferenceUnavailable(f"No local GGUF model found at {path}. Update config/model.json.")

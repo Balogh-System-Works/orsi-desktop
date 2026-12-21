@@ -189,11 +189,20 @@ and closing leave that order intact. Message times also recover the order
 of archives whose previous open time replaced their update time. Workspace
 names appear beside status and search still matches workspace paths.
 
-Automatic first-message names follow the original conversation ID even
-when a workspace change archives the conversation before the title arrives.
-The local fallback can use surrounding prose when a prompt includes links
-or inline code. Manual names take precedence. Opening a saved thread does
-not send history to a model for renaming.
+Automatic names follow the original conversation ID even when a workspace
+change archives the conversation before the title arrives. After the first
+reply, Desktop asks the selected model for a subject and intent in the
+user's language. The separate request has no tools and uses up to 1,200
+characters of the first message, keeping both ends of a long prompt.
+The local model runs under the turn lock with a 64-token limit. Cloud
+requests stay with the original recipient and may use billable tokens.
+If generation fails or copies the opening, Desktop tries a local subject
+phrase. A title can remain unavailable if no suitable phrase is found.
+
+Existing names are preserved. **Suggest title** requests an editable preview
+for an idle thread using the first user message in the current workspace.
+Confirm to save it or cancel to keep the previous name. Opening a saved
+thread never requests a new title.
 
 All 14 native Windows thread tests passed, including three simultaneous
 scripted streams. All 27 title cases and three overlapping thread cases

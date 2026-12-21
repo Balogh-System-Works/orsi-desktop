@@ -3492,6 +3492,36 @@ class MainWindow(QMainWindow):
                 self._refresh_history()
             self.history_sidebar.search.setFocus()
 
+    def suggest_thread_title(self):
+        from app.ui.worker import TitleWorker
+        if (self._closing or self._settings_busy or self.thread is not None or not self.threads
+                or not self.threads.can_start(self)):
+            return
+        if self.inference is not None and self.inference.mode == "cloud" and not self._ensure_cloud_ready():
+            return
+        self._view_thread = QThread()
+        self._view_worker = TitleWorker(self.service)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.finished.connect(self._title_suggested)
+        self.thread.finished.connect(self._thread_finished)
+        self._set_busy(True, thinking=False)
+        self.activity.set_activity("Suggesting a thread title…")
+        self.stop.setEnabled(False)
+        self.threads.refresh()
+        self.thread.start()
+
+    @Slot(str)
+    def _title_suggested(self, title):
+        if (self._closing or self.sender() is not self.worker or not self.threads or self.threads.closed
+                or self.threads.owner.window is not self or self.threads.owner._detached
+                or self.service.store.session_id != self.worker.identity):
+            return
+        if title:
+            self.threads.rename(suggestion=title)
+        else:
+            self._attachment_notice("Could not suggest a title for this thread. You can rename it manually.")
+
     @Slot()
     def _refresh_titles(self):
         # A page may be opening while the title arrives. Its completion must

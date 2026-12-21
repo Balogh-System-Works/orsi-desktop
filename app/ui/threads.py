@@ -91,6 +91,7 @@ class ThreadCoordinator(QObject):
         self.left = Navigation(owner.window, lambda: self.toggle(0, False),
                                self.new_thread, self.rename)
         self.left.picked.connect(self.select)
+        self.left.suggest.clicked.connect(lambda: owner.window.suggest_thread_title())
         self.left.release.clicked.connect(self.release_current)
         self.resume = button("Resume checkpoint", "Continue this verified checkpoint")
         self.resume.clicked.connect(lambda: owner.window._resume_checkpoint_task())
@@ -244,12 +245,12 @@ class ThreadCoordinator(QObject):
                 view.web_search_toggle.setChecked(enabled)
             view._update_context_window()
 
-    def rename(self):
+    def rename(self, *, suggestion=None):
         view = self.owner.window
         store = view.service.store
         identity = store.session_id
         text, ok = QInputDialog.getText(view, "Rename thread", "Title (up to 28 characters)",
-                                       text=navigation_title(self.records[identity]))
+                                       text=suggestion or navigation_title(self.records[identity]))
         if ok and not self.closed and view is self.owner.window and store.session_id == identity:
             try:
                 if not store.rename_session(identity, text.strip()):
@@ -401,6 +402,9 @@ class ThreadCoordinator(QObject):
         self.left.populate(list(groups.items()), selected)
         self.resume.setVisible(current.service.pending_task is not None)
         self.left.rename.setEnabled(current.thread is None)
+        self.left.suggest.setEnabled(current.thread is None and not current._settings_busy
+                                     and current.service.pending_task is None and bool(current.chat._messages)
+                                     and not current.service.store.history_only)
         self.left.release.setVisible(current is not self.views[0])
         self.left.release.setEnabled(current.thread is None)
         self.right.show_values({"Active": str(len(groups["Active"])), "Runtime": health(self.views)})

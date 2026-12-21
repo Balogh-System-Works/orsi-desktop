@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 class LazyInferenceEngine(InferenceEngine):
     """Loads a heavyweight backend only when that mode is actually used."""
 
+    supports_local_titles = True
+
     def __init__(self, factory: Callable[[], InferenceEngine], *, context_length: int,
                  max_response_tokens: int = 512, supports_local_document_inputs: bool | None = None,
                  supports_local_image_inputs: bool = False):
