@@ -232,6 +232,20 @@ def test_repeated_provider_failure_without_progress_keeps_two_repair_limit(harne
     assert len(model.requests) == 3 and not result.settled_calls
 
 
+def test_prior_success_and_denied_replacement_do_not_earn_an_extra_attempt(harness):
+    make, app, project, _, policy = harness
+    target = project / "answer.txt"
+    read = call("filesystem.read_text", {"path": str(target)}, "read")
+    write = call("filesystem.write_text", {"path": str(target), "text": "refused"}, "write")
+    service, runtime, model = make([read, provider_cut(), write, provider_cut(), provider_cut(),
+                                    ModelResponse.text("unused")])
+    runtime.set_approval_requester(lambda record: runtime.resolve_approval(record.approval_id, False))
+    result = execute(runtime, app, project, policy)
+    assert result.status == AgentRunStatus.INCOMPLETE and result.output_repairs == 2
+    assert [item.result.success for item in result.settled_calls] == [True, False]
+    assert len(model.requests) == 5 and target.read_text() == "before"
+
+
 def test_uncertain_prior_write_prevents_recovery(harness):
     from tests.test_operation_review import uncertain
     make, app, project, state, policy = harness

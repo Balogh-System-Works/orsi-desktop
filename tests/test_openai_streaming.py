@@ -362,6 +362,78 @@ def test_provider_error_during_tool_arguments_recovers_from_settled_calls(make_e
         runtime.shutdown()
 
 
+def test_three_interrupted_streams_with_oversized_replacements_keep_all_receipts(make_engine, tmp_path):
+    """Simulate interruptions at requests 7, 11 and 13 with no progress between the last two."""
+    from app.agent.bootstrap import build_agent_runtime
+    from app.conversation.orchestrator import ConversationService
+    from app.conversation.store import ConversationStore
+    from app.inference.request_report import request_report
+    from app.settings.agent import AgentFeatureConfig
+
+    requests, replies, approvals = [], [], []
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        return streaming_response(Stream(replies.pop(0)))
+
+    engine = make_engine(handle)
+    app = tmp_path / "app"
+    app.mkdir()
+    runtime = build_agent_runtime(engine, config=AgentFeatureConfig(
+        filesystem_stat_enabled=True, filesystem_write_text_enabled=True, shell_run_enabled=True),
+        portable_root=app, state_directory=app / "state")
+    definitions = {d.name: d for d in runtime.registry.model_definitions()}
+    service = ConversationService(engine, ConversationStore(app / "history.json"),
+                                  agent_runtime=runtime, portable_root=app)
+
+    def approve(record):
+        assert record.capability == "filesystem.write_text"
+        approvals.append(record.capability)
+        service.resolve_approval(record.approval_id, True)
+
+    service.set_approval_requester(approve)
+    expected = {}
+    for index in range(1, 15):
+        interrupted = index in {7, 11, 13}
+        if index in {8, 12}:
+            definition = definitions["shell.run"]
+            values = dict.fromkeys(definition.input_schema["properties"])
+            values.update(command="Write-Output 'DISCARDED" + "X" * 1100 + "'", workdir=str(tmp_path))
+        else:
+            definition = definitions["filesystem.write_text"]
+            target = tmp_path / f"step-{index}.txt"
+            values = dict.fromkeys(definition.input_schema["properties"])
+            values.update(path=str(target), text="DISCARDED" if interrupted else f"saved {index}")
+            if not interrupted:
+                expected[target.name] = values["text"]
+        payload = response(id=f"resp_{index}", output=[function(definition, values, call_id=f"step_{index}")])
+        if interrupted:
+            replies.append(events(payload, terminal=False)[:-1] + [early_provider_error()[-1]])
+        else:
+            replies.append(events(payload))
+    replies.append(events(response("All steps complete.", id="resp_finished")))
+    try:
+        assert service.run("Create the requested project files.") == "All steps complete."
+        result = service._turn_result
+        assert result.status == AgentRunStatus.COMPLETED and result.output_repairs == 3
+        assert result.protocol_failures == 2 and len(result.settled_calls) == 9
+        assert len(requests) == 15 and not replies
+        assert approvals == ["filesystem.write_text"] * 9
+        assert {file.name: file.read_text() for file in tmp_path.glob("step-*.txt")} == expected
+        assert "DISCARDED" not in json.dumps(requests)
+        assert [i for i, body in enumerate(requests, 1) if not body["parallel_tool_calls"]] == [8, 9, 12, 13, 14]
+        assert len([item for item in requests[13]["input"] if item.get("type") == "function_call_output"]) == 8
+        saved = ConversationStore(service.store.path).turns()[0].outcome
+        report = request_report(saved.completion, saved.completion_history)
+        assert "DISCARDED" not in report and "step-" not in report
+        history = json.loads(report)["requests"]
+        assert [i for i, row in enumerate(history, 1) if row["failure_reason"] == "provider_unavailable"] == [7, 11, 13]
+        assert [(i, row["recovery_level"], row["recovery_rejection"]) for i, row in enumerate(history, 1)
+                if "recovery_rejection" in row] == [(8, 1, "oversized"), (12, 2, "oversized")]
+    finally:
+        service.shutdown()
+
+
 def test_failed_http_continuation_retains_the_attempt_and_settled_tool(make_engine, tmp_path, caplog):
     calls = []
 

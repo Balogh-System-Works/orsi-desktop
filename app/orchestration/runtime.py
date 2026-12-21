@@ -27,7 +27,7 @@ from app.inference.attachments import AttachmentError, has_attachments
 from app.inference.cloud_errors import CLOUD_ACCESS_DENIED, CLOUD_INPUT_BLOCKED, CloudErrorCode
 from app.inference.local_images import has_image_inputs
 from app.inference.completion import CompletionMetadata, ToolStop
-from app.inference.protocol import (ModelCapabilityCall, ModelProtocolFailure, ModelProtocolFailureCode, ModelResponse,
+from app.inference.protocol import (ModelCapabilityCall, ModelProtocolFailureCode, ModelResponse,
     ModelResponseKind, model_capability_calls_message, model_capability_result_message)
 from app.inference.tool_repair import StructuredCallDecodeError, decode_constrained_decision
 from app.runtime.activity import report_activity
@@ -40,7 +40,7 @@ from app.orchestration.inspection import INSPECTION_REPAIR_GUIDANCE, needs_inspe
 from app.orchestration.task_outcome import unresolved_denied_reversal
 from app.inference.openai_replay import REPLAY_KEY
 from app.inference.openai_context import InputUsageBoundary, reported_input_tokens
-from app.inference.tool_generation import bounded_calls_fit, recovery_feedback
+from app.inference.tool_generation import recovery_violation, recovery_feedback
 from app.conversation.retired_office import retired_office_tool
 from app.conversation.context import capability_schema_reserve, calculate_context_budget, transcript_bytes
 from app.conversation.compaction import (TaskCompactor, RunContinuation, CompactionFailure,
@@ -238,7 +238,8 @@ class AgentRuntime(ToolHost):
         token = (LinkedCancellationToken(user, deadline, self._lifetime_cancellation.token)
                  if self.auto_compaction.enabled else LinkedCancellationToken(user, deadline))
         requests = protocols = calls_count = output_repairs = 0
-        # None rules out a progress-based extension for the rest of the turn.
+        # Index of the first interrupted stream's receipt boundary. A genuine
+        # output cutoff (None) retains the separate two-repair ceiling.
         stream_repair_boundary = 0
         bounded_level = 0
         settled, completions = [], []
@@ -318,7 +319,8 @@ class AgentRuntime(ToolHost):
             nonlocal bounded_level
             guidance = (recovery_feedback(1), recovery_feedback(2))
             restored = {"role": "system", "content":
-                "The temporary smaller-operation recovery has ended. Use the normal tool schemas for remaining work."}
+                "The temporary smaller-operation recovery has ended. Normal tool schemas are available. "
+                "Keep large changes in small stages and avoid embedding entire files in shell commands."}
             transcript[:] = [message for message in transcript if message not in (*guidance, restored)]
             transcript.append(guidance[level - 1] if level else restored)
             bounded_level = level
@@ -725,6 +727,8 @@ class AgentRuntime(ToolHost):
                 except ProviderTurnFailure as error:
                     if error.completion is not None:
                         completion = error.completion
+                        if bounded_level:
+                            completion = completion.model_copy(update={"recovery_level": bounded_level})
                         completions.append(completion)
                     reply_loss = error.provider_code
                     if error.completion is not None and error.completion.request_phase == "reply":
@@ -744,7 +748,9 @@ class AgentRuntime(ToolHost):
                     return result(status, message, partial_text=error.partial_text)
                 if self._decision.poisoned:
                     return result(AgentRunStatus.INCOMPLETE, "The model worker did not release normally; no further operation ran.")
-                completion=response.completion
+                completion = response.completion
+                if bounded_level:
+                    completion = completion.model_copy(update={"recovery_level": bounded_level})
                 if (compactor is not None and not text_fallback and not completion.incomplete
                         and getattr(self.model, "mode", None) == "cloud"
                         and schema_key == window_identity(self.model)
@@ -805,15 +811,15 @@ class AgentRuntime(ToolHost):
                             return result(AgentRunStatus.INCOMPLETE, blocked,
                                 partial_text=recorded_tool_results(settled) if settled else None,
                                 tool_stop=ToolStop(reason="review_required"))
-                        # Isolated server interruptions can recur on long tasks.
-                        # Never extend a cutoff loop or replay an unfinished call.
-                        if (not provider_interrupted or stream_repair_boundary is None
-                                or (output_repairs and not any(
-                                    item.result.success for item in settled[stream_repair_boundary:]))):
+                        # A rejected proposal after the second interruption must
+                        # not erase progress already made after the first one.
+                        if not provider_interrupted:
                             stream_repair_boundary = None
-                        else:
+                        elif not output_repairs:
                             stream_repair_boundary = len(settled)
-                        limit = MAX_PROVIDER_REPAIRS if stream_repair_boundary is not None else MAX_OUTPUT_REPAIRS
+                        made_progress = (stream_repair_boundary is not None
+                                         and any(item.result.success for item in settled[stream_repair_boundary:]))
+                        limit = MAX_PROVIDER_REPAIRS if made_progress else MAX_OUTPUT_REPAIRS
                         if output_repairs >= limit:
                             if provider_interrupted:
                                 return result(AgentRunStatus.INCOMPLETE,
@@ -854,21 +860,26 @@ class AgentRuntime(ToolHost):
                         failure = response.rejected_calls[0]
                 operations = ()
                 if failure is None and response.capability_calls:
-                    operations = tuple(execution_call(call) for call in response.capability_calls)
-                    if bounded_level and not bounded_calls_fit(response.capability_calls, bounded_level):
-                        failure = ModelProtocolFailure(code=ModelProtocolFailureCode.RECOVERY_BOUNDS_EXCEEDED,
-                            message="The proposed operations exceeded the temporary recovery bounds.")
+                    if bounded_level:
+                        failure = recovery_violation(response.capability_calls, bounded_level)
+                    if failure is None:
+                        operations = tuple(execution_call(call) for call in response.capability_calls)
                 if failure is not None:
                     protocols += 1
                     code = failure.code
                     affected = (failure.capability,) if failure.capability in advertised else ()
                     if code == ModelProtocolFailureCode.RECOVERY_BOUNDS_EXCEEDED and bounded_level:
-                        # The provider completed a structurally valid proposal. Discard
-                        # it and request the next proposal with the normal schemas.
-                        consecutive_format_failures = 0
-                        transcript.append(protocol_feedback(code))
-                        set_generation_bounds(0)
-                        continue
+                        # A batch of individually small calls can be proposed
+                        # again under the normal schemas. Oversized content
+                        # needs a smaller step, even if it arrived in a batch.
+                        rejection = "oversized" if failure.capability else "batch"
+                        completion = completion.model_copy(update={"recovery_rejection": rejection})
+                        completions[-1] = completion
+                        if rejection == "batch":
+                            consecutive_format_failures = 0
+                            transcript.append(protocol_feedback(code))
+                            set_generation_bounds(0)
+                            continue
                     if code == ModelProtocolFailureCode.UNKNOWN_CAPABILITY:
                         consecutive_format_failures = 0
                         catalog_corrections += 1
@@ -879,6 +890,10 @@ class AgentRuntime(ToolHost):
                     else:
                         consecutive_format_failures += 1
                         if consecutive_format_failures >= self.limits.max_protocol_failures:
+                            if code == ModelProtocolFailureCode.RECOVERY_BOUNDS_EXCEEDED:
+                                return result(AgentRunStatus.PROTOCOL_FAILURE_LIMIT,
+                                    "The replacement operation was still too large. No oversized call ran. "
+                                    "Continue by splitting the remaining work into smaller steps.")
                             reason = code.value.replace("_", " ")
                             scope = f" for {affected[0]}" if affected else ""
                             return result(AgentRunStatus.PROTOCOL_FAILURE_LIMIT,

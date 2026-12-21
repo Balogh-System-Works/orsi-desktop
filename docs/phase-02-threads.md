@@ -287,14 +287,23 @@ restarts the command. Persistent failures still require review.
 
 An interrupted cloud proposal is discarded before dispatch. Desktop can
 request two smaller proposals per turn. It can request a third only for
-provider interruptions with a successful tool result after each previous
+provider interruptions with a successful tool result since the first
 interruption. An output cutoff, a lack of progress or pending review prevents
 the extension. Each new proposal still needs its own authorization.
+
+During recovery, the model gets a smaller schema for file contents, edit
+fragments and shell commands. An oversized replacement is discarded and
+the next proposal stays within the same limits. Consecutive oversized
+proposals count toward the existing protocol failure limit. A batch of
+individually small operations can be proposed again under normal schemas.
+Normal parallel calls resume after a valid replacement.
 
 For new failures, **Copy technical details** can include `turn.tool_stop`.
 It distinguishes an uncertain tool result, blocked recovery and exhausted
 recovery. When available, it includes the operation type, elapsed milliseconds
-and failure stage. It excludes commands, paths, output and exception text.
+and failure stage. Individual requests can also include `recovery_level`
+and `recovery_rejection` (`oversized` or `batch`). The report excludes
+commands, paths, output and exception text.
 
 ### Parallel public web requests
 

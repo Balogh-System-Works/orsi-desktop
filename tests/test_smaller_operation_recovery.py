@@ -60,6 +60,27 @@ def test_utf8_argument_budget_is_independent_of_character_count(level):
     assert not bounded_calls_fit(accepted+accepted, level)
 
 
+@pytest.mark.parametrize("level", [1, 2])
+def test_nullable_shell_command_limits_match_wire_and_executor(level):
+    from app.capabilities.shell_run import ShellRunArguments
+    from app.inference.openai_tools import responses_function_tools
+    from app.inference.protocol import ModelCapabilityDefinition
+
+    definition = ModelCapabilityDefinition(name="shell.run", description="Shell",
+        input_schema=ShellRunArguments.model_json_schema())
+    def command_limits(schema):
+        if "anyOf" in schema:
+            return [value for part in schema["anyOf"] for value in command_limits(part)]
+        return [schema["maxLength"]] if schema.get("type") == "string" else []
+
+    recovery = responses_function_tools(bounded_definitions((definition,), level))[0]
+    assert command_limits(recovery["parameters"]["properties"]["command"]) == [text_limit(level)]
+    assert command_limits(definition.input_schema["properties"]["command"]) == [8000]
+    assert bounded_calls_fit(call("shell.run", {"command": None, "action": "list"}).capability_calls, level)
+    large = call("shell.run", {"command": "x" * (text_limit(level) + 1)}).capability_calls
+    assert not bounded_calls_fit(large, level) and bounded_calls_fit(large, 0)
+
+
 @pytest.mark.parametrize("violation", ["oversized_field", "oversized_json", "batch"])
 def test_custom_adapter_cannot_bypass_recovery_bounds_before_approval(harness, violation):
     make, app, project, state, policy = harness
@@ -149,7 +170,14 @@ def test_sdk_keeps_large_settled_write_and_uses_small_generation_schema(tmp_path
         assert (project/"large.txt").read_text() == "A"*3000 and (project/"small.txt").read_text() == "small"
         assert not (project/"never.txt").exists() and len(result.settled_calls) == 2
         assert [b["parallel_tool_calls"] for b in bodies[:2]] == [True, True]
-        assert all(b["parallel_tool_calls"] is False for b in bodies[2:])
+        # A small batch can be proposed again under normal schemas. Oversized
+        # arguments stay bounded through correction. Success restores batching.
+        bounded_requests = 2 if invalid_kind in {"field", "bytes"} else 1
+        assert [b["parallel_tool_calls"] for b in bodies[2:]] == (
+            [False] * bounded_requests + [True] * (len(bodies) - 2 - bounded_requests))
+        if invalid_kind is not None:
+            assert result.completion_history[2].recovery_rejection == (
+                "batch" if invalid_kind == "batch" else "oversized")
         assert result.protocol_failures == int(invalid_kind is not None)
         assert not (project/"discarded.txt").exists() and not (project/"also-discarded.txt").exists()
         if invalid_kind is not None:

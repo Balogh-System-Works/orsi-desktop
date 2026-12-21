@@ -27,6 +27,11 @@ def request_evidence(completion: CompletionMetadata):
                 failure_reason=_label(completion.failure_reason, _FAILURES),
                 local_stop_reason=_label(completion.local_stop_reason, _STOPS),
                 observed_function_call=completion.observed_function_call if type(completion.observed_function_call) is bool else None)
+    if type(completion.recovery_level) is int and completion.recovery_level in (1, 2):
+        safe["recovery_level"] = completion.recovery_level
+        rejection = _label(completion.recovery_rejection, {"oversized", "batch"})
+        if rejection:
+            safe["recovery_rejection"] = rejection
     if metrics is None:
         safe["request_phase"] = _label(completion.request_phase, {"reply", "completion_review", "image_generation", "context_compaction"}) or "unknown"
     used, allowance = safe["output_tokens"], safe["effective_output_tokens"]

@@ -54,7 +54,7 @@ def test_report_drops_forged_content_and_provider_identifiers():
     usage = original.usage.model_copy(update={"input_tokens": secret})
     forged = original.model_copy(update={"request_metrics": metrics, "usage": usage,
         "finish_reason": "sk-proj-SECRET", "provider_response_id": secret, "failure_reason": secret,
-        "local_stop_reason": secret})
+        "local_stop_reason": secret, "recovery_level": 1, "recovery_rejection": secret})
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         text = request_report(forged, (forged,))
@@ -92,8 +92,15 @@ def test_restored_failure_explains_which_recovery_stopped(monkeypatch, reason, e
                                tool_stop=ToolStop(reason=reason)))
     chat = ChatView()
     try:
-        chat.add_message("Agent", CompletionText("Saved results", CompletionMetadata.model_validate_json(item.model_dump_json())))
+        restored = CompletionMetadata.model_validate_json(item.model_dump_json())
+        chat.add_message("Agent", CompletionText("Saved results", restored))
         assert expected in chat._messages[-1].completion_label.text()
+        if reason == "recovery_exhausted":
+            saved_label = chat._messages[-1].completion_label.text()
+            chat.add_message("Agent", CompletionText("Saved results", item,
+                status_message="The cloud provider kept interrupting tool generation."))
+            assert chat._messages[-1].completion_label.text() == saved_label
+            assert "smaller steps" in saved_label
     finally:
         chat.close()
 

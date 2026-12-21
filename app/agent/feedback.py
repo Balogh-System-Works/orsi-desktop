@@ -101,7 +101,8 @@ def protocol_feedback(code: str, *, capabilities=(), processed_reads=False) -> d
     elif code == ModelProtocolFailureCode.MALFORMED_ARGUMENTS.value:
         instruction = "Return arguments as one JSON object matching the advertised capability schema."
     elif code == ModelProtocolFailureCode.RECOVERY_BOUNDS_EXCEEDED.value:
-        instruction = "Submit a fresh proposal for the remaining work using the normal tool schemas."
+        instruction = ("Split the oversized operation into smaller complete steps. Submit only the next step."
+                       if capabilities else "Submit a fresh proposal for the remaining work using the normal tool schemas.")
     elif code == ModelProtocolFailureCode.OUTPUT_TRUNCATED.value:
         instruction = (
             "The structured response exceeded the model output budget. Return one complete, "

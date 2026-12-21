@@ -123,6 +123,8 @@ class CompletionMetadata(BaseModel):
         "approval_required", "transcript_limit", "context_limit", "model_unavailable", "internal_failure",
     ] | None = None
     tool_stop: ToolStop | None = Field(default=None, exclude_if=lambda value: value is None)
+    recovery_level: Literal[1, 2] | None = Field(default=None, exclude_if=lambda value: value is None)
+    recovery_rejection: Literal["oversized", "batch"] | None = Field(default=None, exclude_if=lambda value: value is None)
     # Missing in older histories: absence is not proof a function call existed.
     request_phase: Literal['reply', 'completion_review', 'image_generation', 'context_compaction'] | None = None
     observed_function_call: bool | None = None

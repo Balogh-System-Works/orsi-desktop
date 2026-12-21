@@ -1308,7 +1308,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         from app.security.tool_result_paths import ToolResultPaths
         messages = ToolResultPaths().messages(messages)
         definitions = model_capability_definitions(capabilities, require_nonempty=True)
-        from app.inference.tool_generation import recovery_level, bounded_definitions, bounded_calls_fit, keeps_argument_rejections
+        from app.inference.tool_generation import recovery_level, bounded_definitions, recovery_violation, keeps_argument_rejections
         level = recovery_level()
         tools = responses_function_tools(bounded_definitions(definitions, level))
         # Settled history is validated with the original schema, never narrowed
@@ -1327,11 +1327,11 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                     update={"completion": exc.completion, "partial_text": exc.partial_text})
         result = normalize_tool_response(payload, definitions, previous_ids=previous_ids,
                                          keep_argument_rejections=keeps_argument_rejections() and not level)
-        if (level and not result.completion.incomplete and result.capability_calls
-                and not bounded_calls_fit(result.capability_calls, level)):
-            return ModelResponse.failure(ModelProtocolFailureCode.RECOVERY_BOUNDS_EXCEEDED,
-                "The complete proposal exceeded the recovery operation bounds; no call was dispatched.").model_copy(
-                    update={"completion": result.completion})
+        if level and not result.completion.incomplete and result.capability_calls:
+            violation = recovery_violation(result.capability_calls, level)
+            if violation is not None:
+                return ModelResponse(kind=ModelResponseKind.PROTOCOL_FAILURE, protocol_failure=violation,
+                                     completion=result.completion)
         if result.protocol_failure is None and not result.rejected_calls and not result.completion.incomplete:
             result = result.model_copy(update={"openai_response": self._replay(payload)})
         return result
