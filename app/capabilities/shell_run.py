@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.capabilities.contracts import (Capability, CapabilityErrorCode as Code,
     CapabilityExecutionError as Error, ExecutionIsolation, PermissionClass)
 from app.capabilities.project_verification import _bundled_python, _file_identity, run_worker, worker_environment
+from app.runtime.process_environment import WORKER_HOME_NOTICE, is_worker_home
 from app.runtime.shell_sessions import ShellSessionManager
 from app.security.path_policy import resolve_read_path
 
@@ -97,6 +98,7 @@ class ShellRunCapability(Capability):
     requires_exact_approval = True
     name = "shell.run"
     description = ("Run an exact approved Windows PowerShell (default) or cmd command in an absolute working directory. "
+        "HOME is temporary. "
         "Supports scripts, pipes, redirects and installed project tools. Closed stdin, no interactive terminal. "
         "Foreground default: 60s, maximum 300s, output capped at 64 KiB; timeout/output limit/cancel/exit releases owned descendants. "
         "To keep a requested server running, run with background=true: returns an owned session ID after a bounded initial wait. "
@@ -123,7 +125,9 @@ class ShellRunCapability(Capability):
                 "docx (.docx), pptx (.pptx), reportlab (create PDFs, embed fonts covering the text) "
                 "or pypdf (extract text, edit pages/forms). Stay in scope. Save a new file unless "
                 "overwrite is explicit. Claim success only if reopening and content checks pass. "
-                "Report visual checks only if performed."
+                "For layout use project.inspect kind=document if available. A null Word open fails. Never substitute "
+                "the active file. Distinguish XLSX structure, formula checks, engine recalculation and formatting. "
+                "openpyxl does not recalculate."
             )
 
     def shutdown(self):
@@ -142,6 +146,8 @@ class ShellRunCapability(Capability):
         else:
             path = resolve_read_path(arguments.workdir, portable_root=context.portable_root,
                 allowed_roots=context.allowed_read_roots).resolved
+        if is_worker_home(path):
+            raise Error(Code.PERMISSION_DENIED, WORKER_HOME_NOTICE)
         if path == path.parent:
             raise Error(Code.INVALID_ARGUMENTS, "Shell workdir is a drive root. Use the exact existing project directory below it.")
         if not path.is_dir():
@@ -201,7 +207,7 @@ class ShellRunCapability(Capability):
                 **({"storage_check": workspace.monitor()} if local else {}))
         result = run_worker(command, cwd=directory, timeout=arguments.timeout_seconds,
             cancellation=context.cancellation, limit=64 * 1024, windows_command_line=raw,
-            environment=environment)
+            environment=environment, report_worker_home=True)
         output = {"workdir": str(directory), "shell": arguments.shell,
             "shell_executable": str(executable), "elapsed_ms": int((monotonic() - started) * 1000),
             "command_completed": result["stop_reason"] is None,

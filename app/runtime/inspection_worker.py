@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import ExitStack
+from hashlib import sha256
 from io import BytesIO
 import json
 import os
@@ -43,6 +44,10 @@ def _checkpoint_assertion(current, reference, expectation):
         return current["scroll"]["y"] < reference["scroll"]["y"]
     if expectation == "scroll_down":
         return current["scroll"]["y"] > reference["scroll"]["y"]
+    if expectation in {"pixels_changed", "pixels_same"}:
+        return (current["target"] == reference["target"] and current.get("pixel_region") is not None
+                and current["pixel_region"] == reference.get("pixel_region")
+                and (current["pixel_sha256"] == reference["pixel_sha256"]) == (expectation == "pixels_same"))
     return (current["target"] == reference["target"]
         and current["rendered"] == reference["rendered"] and current["in_viewport"] == reference["in_viewport"]
         and current["properties"].keys() == reference["properties"].keys()
@@ -111,19 +116,41 @@ def browser_inspection(spec):
         except (OSError, BrowserError):
             return _browser_unavailable("browser_launch_failed", f"The portable Chromium shell could not start. {repair}")
         try:
+            port = origin.port or 80
             if spec["server_executable"]:
-                server = subprocess.Popen([spec["server_executable"], *spec["server_arguments"]],
-                    cwd=spec["project_path"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                from app.runtime.preview_listener import _listeners, await_listener, owned_listener
+                try:
+                    if _listeners(port):
+                        return _browser_unavailable("preview_port_in_use", "Choose a free port in both URL and server arguments.")
+                    server = subprocess.Popen([spec["server_executable"], *spec["server_arguments"]],
+                        cwd=spec["project_path"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    if not await_listener(port, server, spec["timeout_seconds"]):
+                        return _browser_unavailable("preview_startup_failed", "Server exited or did not bind the requested port.")
+                except OSError:
+                    return _browser_unavailable("preview_ownership_unavailable", "Could not start or confirm the approved listener.")
+            def listener_current():
+                try:
+                    return server is None or owned_listener(port, server)
+                except OSError:
+                    return False
             # Routed HTTP responses otherwise appear outside the local address
             # space to Chromium, blocking Vite's same-origin development socket.
             # This disposable origin grant leaves the HTTP/WebSocket routes below
             # responsible for enforcing the exact approved host and port.
             context.grant_permissions(["local-network-access"], origin=f"{origin.scheme}://{origin.netloc}")
+            pdf_response = False
             def route(request):
+                nonlocal pdf_response
                 try:
-                    if urlsplit(request.request.url).scheme == "http" and same_origin(request.request.url):
+                    if urlsplit(request.request.url).scheme == "http" and same_origin(request.request.url) and listener_current():
                         response = request.fetch(max_redirects=0, timeout=10000)
+                        if (response.ok and request.request.is_navigation_request()
+                                and request.request.frame == page.main_frame
+                                and response.headers.get("content-type", "").split(";")[0].strip().lower() == "application/pdf"):
+                            pdf_response = True
+                            request.abort()
+                            return
                         redirect = response.headers.get("location")
                         if response.status in {301, 302, 303, 307, 308} and redirect and (
                                 urlsplit(urljoin(request.request.url, redirect)).scheme != "http"
@@ -146,7 +173,7 @@ def browser_inspection(spec):
             context.route("**/*", route)
             blocked_sockets = []
             def websocket(route):
-                if same_origin(route.url) and urlsplit(route.url).scheme == "ws":
+                if same_origin(route.url) and urlsplit(route.url).scheme == "ws" and listener_current():
                     route.connect_to_server()
                 else:
                     problem("blocked_reference", route.url)
@@ -167,9 +194,12 @@ def browser_inspection(spec):
             deadline = monotonic() + min(10, spec["timeout_seconds"])
             while True:
                 try:
-                    page.goto(spec["url"], wait_until="load", timeout=10000)
+                    response = page.goto(spec["url"], wait_until="load", timeout=10000)
                     break
                 except BrowserError as error:
+                    if pdf_response:
+                        return {**_browser_unavailable("pdf_viewer_unavailable", "Use kind=document on the PDF file."),
+                                "preview_server_started": server is not None}
                     if server is None:
                         return {"passed": False, "inspection_complete": False,
                             "verification_status": "unavailable",
@@ -183,14 +213,29 @@ def browser_inspection(spec):
                                     "This keeps the server alive throughout inspection and stops it afterward. "
                                     "shell.run stops its child processes when it returns, so starting a server there "
                                     "cannot keep it alive for a later inspection. The corrected call still requires approval."}}
-                    if server.poll() is not None or monotonic() >= deadline:
-                        raise
+                    if not listener_current() or monotonic() >= deadline:
+                        return {**_browser_unavailable("preview_navigation_failed",
+                            "Check server readiness, host and URL. For PDFs use kind=document."), "preview_server_started": True}
                     problems.clear()
                     sleep(0.1)
+            if not response or not response.ok:
+                status = response.status if response else None
+                return {"passed": False, "inspection_complete": False, "verification_status": "failed",
+                        "failure_kind": "preview_http_error", "http_status": status, "problems": problems,
+                        "preview_server_started": server is not None,
+                        "error": "Check the document root, file lifetime and URL-encoded relative path. For PDFs use kind=document."}
+            body = response.body()
+            if (server and "http.server" in spec["server_arguments"]
+                    and b"<title>Directory listing for " in body[:512]):
+                return {**_browser_unavailable("preview_directory_listing",
+                        "A directory listing loaded. Check project_path and the exact encoded HTML pathname."),
+                        "preview_server_started": True}
+            entry_sha256 = sha256(body).hexdigest()
+            del body
             for socket in blocked_sockets:
                 socket.close(code=1000, reason="Outside the approved preview origin")
             blocked_sockets.clear()
-            def observe_viewport(path):
+            def observe_viewport(path, target=None):
                 nonlocal image_bytes
                 evidence = {}
                 if spec.get("capture_screenshots", True):
@@ -200,6 +245,16 @@ def browser_inspection(spec):
                         raise ValueError("Combined inspection screenshots exceed 8 MiB.")
                     images[path] = base64.b64encode(pixels).decode('ascii')
                     evidence["screenshot_path"] = path
+                    if target and target["rendered"] and target["in_viewport"]:
+                        from PIL import Image
+                        bounds = target["bounds"]
+                        x, y = bounds["x"], bounds["y"]
+                        with Image.open(BytesIO(pixels)) as image:
+                            box = [max(0, round(x)), max(0, round(y)), min(image.width, round(x + bounds["width"])),
+                                   min(image.height, round(y + bounds["height"]))]
+                            if box[2] > box[0] and box[3] > box[1]:
+                                evidence["pixel_region"] = box
+                                evidence["pixel_sha256"] = sha256(image.crop(box).convert("RGB").tobytes()).hexdigest()
                 # Optional evidence never changes interaction results. Keep page
                 # content in the untrusted receipt and out of failure messages.
                 if __package__ or sys.flags.isolated:
@@ -245,7 +300,7 @@ def browser_inspection(spec):
                         path = f"checkpoint-{len(checkpoints)}.png"
                         # Do not log intermediate navigation URLs or form queries.
                         current["url"] = spec["url"] if page.url == spec["url"] else None
-                        current.update(observe_viewport(path))
+                        current.update(observe_viewport(path, current))
                         checkpoints.append(current)
                         reference = next((c for c in checkpoints[:-1] if c["label"] == step["reference"]), None)
                         check["label"] = step["label"]
@@ -254,6 +309,14 @@ def browser_inspection(spec):
                             raise LookupError("Earlier checkpoint reference unavailable; correct its failed selector/check before comparison.")
                         if not _checkpoint_assertion(current, reference, step["expectation"]):
                             raise ValueError("Checkpoint interaction assertion failed; compare the recorded scroll, bounds and properties.")
+                    elif action == "wheel":
+                        # Playwright's actionability check rejects an intercepted
+                        # target. Dispatch alone never proves a camera change.
+                        locator.hover(timeout=timeout)
+                        page.mouse.wheel(0, step["amount"])
+                        page.wait_for_timeout(200)
+                        check["wheel_delta"] = step["amount"]
+                        check["scope"] = "Input dispatched only. Verify the effect separately."
                     elif action == "key":
                         if locator:
                             locator.focus()
@@ -377,7 +440,8 @@ def browser_inspection(spec):
                     check["passed"] = True
                 except Exception as error:
                     check["error"] = str(error)[:300]
-                    check["failure_kind"] = ('action_incompatible' if isinstance(error, InspectionActionError)
+                    check["failure_kind"] = ('target_obstructed' if action == "wheel" and "intercepts pointer events" in str(error)
+                        else 'action_incompatible' if isinstance(error, InspectionActionError)
                         else _failure_kind(str(error),target,checkpoint_attached,action=action))
                 checks.append(check)
             layout = page.evaluate("""() => {
@@ -421,6 +485,9 @@ def browser_inspection(spec):
             for value in layout["missingFragments"]:
                 problem("missing_fragment", value)
             final = observe_viewport(spec["screenshot"])
+            if not listener_current():
+                return {**_browser_unavailable("preview_ownership_lost", "The owned preview stopped or changed."),
+                        "preview_server_started": True}
             source_verified, source_fingerprint = False, None
             if spec.get("expected_sources"):
                 from app.task_engine.project_evidence import verify_served
@@ -441,6 +508,8 @@ def browser_inspection(spec):
                     problem("project_source_mismatch", "The preview did not serve the frozen project files.")
             passed = not problems and all(item["passed"] for item in checks)
             return {"passed": passed, "verification_status": "passed" if passed else "failed", "url": page.url,
+                "http_status": response.status, "entry_sha256": entry_sha256,
+                "preview_ownership": "inspection" if server else "external_unconfirmed",
                 "source_files_verified": source_verified, "source_fingerprint": source_fingerprint,
                 "title": page.title()[:200], "checks": checks, "problems": problems, "layout": layout,
                 "capture_targets": capture_targets, "checkpoints": checkpoints, **final,
@@ -593,8 +662,12 @@ def capture_window(window):
 if __name__ == "__main__":
     try:
         spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-        result = browser_inspection(spec) if spec["kind"] == "browser" else desktop_inspection(spec)
-        print(json.dumps(result, ensure_ascii=False))
+        if spec["kind"] == "document":
+            from app.runtime.document_inspection import inspect_document
+            result = inspect_document(spec, Path(sys.argv[1]).parent)
+        else:
+            result = browser_inspection(spec) if spec["kind"] == "browser" else desktop_inspection(spec)
+        print(json.dumps(result))
     except ImportError:
         print("Inspection dependency unavailable. Install the verification extra and Playwright Chromium.")
         sys.exit(2)

@@ -40,6 +40,7 @@ class RegionEvidence(_Evidence):
     # selectors, page URLs, model prose or diagnostic excerpts are copied here.
     region: tuple[int, int, int, int] | None = None
     captured: bool
+    page_number: int | None = Field(default=None, ge=1, exclude_if=lambda v: v is None)
     delivered: bool
     model_assessment: Literal["defect", "no_defect_seen", "uncertain", "incomplete"] | None = None
     advisory_count: int | None = None
@@ -48,7 +49,13 @@ class RegionEvidence(_Evidence):
 
 class InspectionEvidence(_Evidence):
     call_id: str = Field(max_length=128)
-    kind: Literal["browser", "desktop"] | None = None
+    kind: Literal["browser", "desktop", "document"] | None = None
+    artifact_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", exclude_if=lambda v: v is None)
+    page_count: int | None = Field(default=None, ge=1, exclude_if=lambda v: v is None)
+    assessed_pages: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    screenshots_excluded: bool = Field(default=False, exclude_if=lambda v: not v)
+    preview_ownership: Literal["inspection", "external_unconfirmed"] | None = Field(
+        default=None, exclude_if=lambda v: v is None)
     automated: Literal["passed", "failed", "unavailable"]
     passed_assertions: int
     failed_assertions: int
@@ -58,7 +65,7 @@ class InspectionEvidence(_Evidence):
 
     @property
     def inspection_complete(self):
-        return self.automated != "unavailable"
+        return self.automated != "unavailable" and bool(self.regions)
 
 
 class VerificationSummary(_Evidence):
@@ -93,7 +100,9 @@ class VerificationSummary(_Evidence):
         for item in self.inspections:
             if item.superseded:
                 continue
-            if item.stale or not item.inspection_complete:
+            if item.stale or not item.inspection_complete or item.preview_ownership == "external_unconfirmed":
+                return True
+            if item.kind == "document" and (not item.page_count or item.assessed_pages != item.page_count):
                 return True
             for region in item.regions:
                 if item.kind == "browser" and (region.advisory_count is None or region.scan_truncated):
@@ -165,7 +174,7 @@ def _region(shot, images):
     hints = shot.get("layout_diagnostics") or {}
     bounds = hints.get("region")
     region = tuple(bounds[k] for k in ("x", "y", "width", "height")) if bounds else None
-    return RegionEvidence(region=region, captured=bool(image), delivered=image.get("delivered", False),
+    return RegionEvidence(region=region, page_number=shot.get("page_number"), captured=bool(image), delivered=image.get("delivered", False),
         model_assessment=image.get("assessment"), scan_truncated=hints.get("truncated", False),
         advisory_count=len(hints["findings"]) if "findings" in hints else None)
 
@@ -173,13 +182,20 @@ def _region(shot, images):
 def _inspections(calls, deliveries):
     if not any(item.call.capability == "project.inspect" for item in calls):
         return
-    from app.agent.goals import TaskGoal, replay_goal
+    from app.agent.goals import TaskGoal, path_key, replay_goal
     from app.agent.inspection_images import inspection_evidence
     # The image join omits screenshot-free calls. Use the same versioned goal
     # rules for their assertions, supersession and observed mutations too.
     goal = replay_goal(TaskGoal(goal_id="turn-1", objective="", evidence_version=2), calls)
     images = inspection_evidence(calls, deliveries)
     checks = {entry.call_id: entry for entry in goal.verification}
+    assessed = {}
+    for image in images.values():
+        check = checks.get(image["call_id"])
+        if (check and check.kind == "document" and check.passed and not check.stale
+                and image["assessment"] in {"no_defect_seen", "defect"}):
+            key = path_key(check.project_path), check.artifact_sha256
+            assessed.setdefault(key, set()).add(image["page"])
     for item in calls:
         if item.call.capability != "project.inspect":
             continue
@@ -189,8 +205,15 @@ def _inspections(calls, deliveries):
         assertions = check.interaction_assertions if check else ()
         ran = result.success and output.get("inspection_complete") is True
         kind = item.call.arguments.get("kind")
-        yield InspectionEvidence(call_id=result.call_id, kind=kind if kind in ("browser", "desktop") else None,
-            automated=("passed" if check and check.passed else "failed") if ran else "unavailable",
+        pages = None
+        if kind == "document" and check and not check.stale:
+            pages = len(assessed.get((path_key(check.project_path), check.artifact_sha256), ()))
+        yield InspectionEvidence(call_id=result.call_id, kind=kind if kind in ("browser", "desktop", "document") else None,
+            artifact_sha256=check.artifact_sha256 if check else None, page_count=output.get("page_count"), assessed_pages=pages,
+            screenshots_excluded=item.call.arguments.get("capture_screenshots") is False,
+            preview_ownership=output.get("preview_ownership"),
+            automated=("passed" if check and check.passed else "failed")
+                if ran or output.get("verification_status") == "failed" else "unavailable",
             stale=bool(check and check.stale), superseded=result.call_id in goal.superseded_verification,
             passed_assertions=sum(a.passed for a in assertions),
             failed_assertions=sum(not a.passed for a in assertions),

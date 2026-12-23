@@ -26,4 +26,11 @@ The installation lock is released after profile shutdown. See
 
 ## Document support
 
+The Windows source bootstrap provisions a pinned application-local LibreOffice
+image independently of Python. The approved `project.inspect` document path
+uses up to six short-lived, job-owned workers for DOCX, PPTX and XLSX. Each
+worker exports a private copy and passes the PDF to the existing Qt renderer.
+The [Office preview guide](docs/office-preview.md) describes setup, repair,
+calculation evidence and trust limits.
+
 The app can read supported Office file formats as attachments using general parsers. The retired Office MCP implementation and registrations are absent. Compatibility readers can still display historical Office receipts locally and omit retired arguments and results from provider history. [Security architecture](docs/security-architecture.md).

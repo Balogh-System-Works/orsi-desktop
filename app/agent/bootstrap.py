@@ -103,8 +103,7 @@ def build_agent_runtime(
         if executor.journal.path != journal_location:
             raise AgentBootstrapError("Thread execution requires the same profile journal.")
     run_directory = (journal_path.parent if journal_path is not None else state_directory) / "runs_v2"
-    environment = {"desktop": str(Path.home() / "Desktop"), "application_root": str(root),
-                   **(task_environment or {})}
+    environment = {"application_root": str(root), **(task_environment or {})}
     if workspace is not None:
         environment["workspace_root"] = str(workspace.root)
     python = root / "runtime/python/python.exe"

@@ -11,9 +11,9 @@ from pathlib import Path
 import shutil
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Lock, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic, sleep
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -24,14 +24,18 @@ from app.capabilities.contracts import (Capability, CapabilityErrorCode as Code,
 from app.runtime.browser_runtime import (BROWSER_BUNDLE, BROWSER_REGISTRY, HEADLESS_SHELL,
                                          browser_executable, browser_revisions)
 from app.runtime.git_runtime import bundled_git_executable
+from app.runtime.document_inspection import executable_identity, file_revision
+from app.runtime.office_preview import engine_path, local_engine, short_scratch_parent
 from app.runtime.owned_process import start_owned_process
-from app.runtime.process_environment import cleanup_worker_home, isolated_home
+from app.runtime.process_environment import WORKER_HOME_PREFIX, cleanup_worker_home, isolated_home, shell_profile_notice
 from app.security.path_policy import resolve_read_path
 
 MAX_INSPECTION_IMAGES = 5  # Four explicit checkpoints and the final viewport.
 MAX_INSPECTION_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_INSPECTION_WIRE_BYTES = MAX_INSPECTION_IMAGE_BYTES * 4 // 3 + 256 * 1024
 _APPLICATION_ROOT = Path(__file__).resolve().parents[2]
+# One workstation process can host several capability instances and sessions.
+_OFFICE_SLOTS = BoundedSemaphore(6)
 
 
 def _bundled_python(*, desktop=False) -> Path | None:
@@ -78,7 +82,7 @@ class ProjectVerificationArguments(BaseModel):
 class InspectionStep(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     action: Literal["click", "fill", "select_option", "scroll", "visible", "text", "wait", "in_view", "model_loaded",
-        "checkpoint", "key", "touch", "scroll_to", "frame_timing"] = Field(
+        "checkpoint", "key", "touch", "scroll_to", "frame_timing", "wheel"] = Field(
         description="select_option selects one native HTML select option by exact value and verifies its current selected value; use a separate text/checkpoint assertion for the resulting app behavior. fill supports text inputs, not native selects. checkpoint records scroll position, target bounds and selected styles without moving the target, plus pixels only when capture_screenshots is true. Use named initial/partial/completed/return checkpoints in one session. key and touch use native input; scroll_to sets an absolute scroll position. frame_timing samples bounded animation-frame intervals, not proof of smooth rendering. in_view only moves offscreen targets.")
     target: str = Field(default="", max_length=256, description="Browser CSS selector or unique desktop automation ID/exact accessible name. Empty scroll target means the page.")
     value: str = Field(default="", max_length=1000,
@@ -92,8 +96,9 @@ class InspectionStep(BaseModel):
     properties: list[str] = Field(default_factory=lambda: ["opacity", "transform", "visibility"], max_length=8,
         description="Checkpoint/frame timing styles: opacity, transform, visibility, display, position, or CSS custom properties such as --words-progress.")
     reference: str = Field(default="", max_length=64, pattern=r"^[A-Za-z0-9_.-]*$",
-        description="Earlier checkpoint label for same_state, scroll_up or scroll_down assertions.")
-    expectation: Literal["observe", "visible", "same_state", "scroll_up", "scroll_down"] = "observe"
+        description="Earlier checkpoint label for state, scroll or pixel comparisons. Pixel checks compare the same visible target box.")
+    expectation: Literal["observe", "visible", "same_state", "scroll_up", "scroll_down",
+                         "pixels_changed", "pixels_same"] = "observe"
 
     @model_validator(mode="after")
     def validate_observation(self):
@@ -106,7 +111,7 @@ class InspectionStep(BaseModel):
             raise ValueError("select_option requires an exact selector and explicit option value.")
         if self.action != "checkpoint" and (self.label or self.reference or self.expectation != "observe"):
             raise ValueError("Checkpoint assertions require a checkpoint action.")
-        if self.expectation in {"same_state", "scroll_up", "scroll_down"} and not self.reference:
+        if self.expectation in {"same_state", "scroll_up", "scroll_down", "pixels_changed", "pixels_same"} and not self.reference:
             raise ValueError("Comparison assertions require an earlier checkpoint reference.")
         if self.action == "key" and self.value not in {"ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", "Space"}:
             raise ValueError("Use a supported navigation key.")
@@ -117,8 +122,14 @@ class InspectionStep(BaseModel):
 
 class ProjectInspectionArguments(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    project_path: str = Field(min_length=1, max_length=32767)
-    kind: Literal["browser", "desktop"]
+    project_path: str = Field(min_length=1, max_length=32767,
+        description="Project directory, or for kind=document the exact PDF, DOCX, PPTX or XLSX file.")
+    kind: Literal["browser", "desktop", "document"]
+    pages: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list, max_length=5,
+        description="Document only. Distinct one-based pages or slides, default [1]. Repeat in small batches. "
+        "PDF uses bundled Qt PDF. Office uses isolated LibreOffice when available. "
+        "Use timeout_seconds=60 for concurrent Office inspections. XLSX uses recalculated Calc print pages. "
+        "Inspect each requested page, report partial or unavailable review and repeat after edits.")
     capture_screenshots: bool = Field(default=True, description=(
         "Set false for automated browser checks only or when screenshots are prohibited. "
         "This skips all checkpoint and final screenshots while keeping checks and structural layout diagnostics. "
@@ -138,6 +149,13 @@ class ProjectInspectionArguments(BaseModel):
 
     @model_validator(mode="after")
     def validate_target(self):
+        if self.kind == "document":
+            if (not self.capture_screenshots or self.steps or self.pid is not None or self.url is not None
+                    or self.server_executable is not None or self.server_arguments or len(set(self.pages)) != len(self.pages)):
+                raise ValueError("Documents require distinct pages, screenshots and no browser or desktop options.")
+            return self
+        if self.pages:
+            raise ValueError("Page selection requires kind=document.")
         if self.kind == "browser":
             if self.url is None or self.pid is not None:
                 raise ValueError("Browser inspection requires a loopback HTTP URL and no PID.")
@@ -154,6 +172,10 @@ class ProjectInspectionArguments(BaseModel):
             raise ValueError("Native option selection is browser-only.")
         labels = set()
         for step in self.steps:
+            if step.action == "wheel" and (self.kind != "browser" or not step.target.strip() or not step.amount):
+                raise ValueError("Wheel requires a browser target and nonzero amount.")
+            if step.expectation.startswith("pixels_") and not self.capture_screenshots:
+                raise ValueError("Pixel comparisons require screenshots.")
             if step.action == "checkpoint":
                 if step.label in labels or step.reference and step.reference not in labels:
                     raise ValueError("Checkpoint labels must be unique and references must name an earlier checkpoint.")
@@ -192,6 +214,10 @@ def inspection_argument_error(details) -> str:
         "model_type": "must be an object",
     }
     cross_field = {
+        "Documents require distinct pages, screenshots and no browser or desktop options.",
+        "Page selection requires kind=document.",
+        "Wheel requires a browser target and nonzero amount.",
+        "Pixel comparisons require screenshots.",
         "Only selected computed properties and bounded CSS custom properties are supported.",
         "A checkpoint requires a selector and unique label.",
         "select_option requires an exact selector and explicit option value.",
@@ -230,12 +256,35 @@ def inspection_argument_error(details) -> str:
     return ("Invalid inspection arguments. " + "; ".join(hints))[:500]
 
 
+def _office_engine(path):
+    suffix = path.suffix.lower()
+    if suffix not in {".docx", ".pptx", ".xlsx"}:
+        return None
+    engine = local_engine(_APPLICATION_ROOT)
+    # Only the pinned version has been tested with the Calc load settings.
+    if engine or suffix == ".xlsx":
+        return engine
+    # Preserve the existing installed fallback. Never search the project or PATH.
+    for key in ("ProgramFiles", "ProgramFiles(x86)"):
+        if os.environ.get(key):
+            candidate = Path(os.environ[key]) / "LibreOffice/program/soffice.com"
+            if candidate.is_file() and candidate.resolve() == candidate:
+                return candidate
+    return None
+
+
+def _document_target(path):
+    engine = _office_engine(path)
+    return {"document_revision": file_revision(path.stat()),
+            "office_engine": str(engine) if engine else None,
+            "engine_identity": _file_identity(engine) if engine else None}
+
+
 def _file_identity(path: Path) -> tuple:
     try:
-        value = path.stat()
+        return executable_identity(path)
     except OSError as exc:
         raise Error(Code.INACCESSIBLE, "The approved executable is no longer accessible.") from exc
-    return (str(path), value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
 
 
 def _executable(raw: str) -> Path:
@@ -321,8 +370,8 @@ def worker_environment() -> dict[str, str]:
     return values
 
 
-def run_worker(command: list[str], *, cwd: Path, timeout: int, cancellation, limit=48 * 1024, windows_command_line=None,
-               job_memory_bytes=1024 * 1024 * 1024, environment=None) -> dict:
+def run_worker(command: list[str], *, cwd: Path, timeout: float, cancellation, limit=48 * 1024, windows_command_line=None,
+               job_memory_bytes=1024 * 1024 * 1024, environment=None, report_worker_home=False) -> dict:
     """Drain capped pipe output; atomically own and release all worker descendants."""
     read_fd, write_fd = os.pipe()
     data, exceeded, finished = bytearray(), Event(), Event()
@@ -346,7 +395,7 @@ def run_worker(command: list[str], *, cwd: Path, timeout: int, cancellation, lim
         env = worker_environment()
         if environment is not None:
             env.update(environment)
-        temporary_home = TemporaryDirectory(prefix="orsi-worker-home-")
+        temporary_home = TemporaryDirectory(prefix=WORKER_HOME_PREFIX)
         isolated_home(env, temporary_home.name)
         process = start_owned_process(command, cwd=cwd, env=env, stdout=write_fd, stderr=write_fd,
             windows_command_line=windows_command_line, job_memory_bytes=job_memory_bytes)
@@ -394,6 +443,8 @@ def run_worker(command: list[str], *, cwd: Path, timeout: int, cancellation, lim
     result = {"exit_code": exit_code, "stop_reason": reason,
         "output": bytes(data).decode("utf-8", errors="replace"), "output_truncated": exceeded.is_set(),
         "owned_processes_released": True}
+    if report_worker_home and temporary_home is not None:
+        result.update(shell_profile_notice(result["output"], temporary_home.name))
     if not home_removed:
         result["worker_home_cleanup_failed"] = True
     return result
@@ -414,6 +465,11 @@ class _ProjectCapability(Capability):
         else:
             path = resolve_read_path(arguments.project_path, portable_root=context.portable_root,
                 allowed_roots=context.allowed_read_roots).resolved
+        if arguments.kind == "document":
+            if (not path.is_file() or path.suffix.lower() not in {".pdf", ".docx", ".pptx", ".xlsx"}
+                    or ":" in str(path)[len(path.drive):] or path.stat().st_nlink != 1):
+                raise Error(Code.INVALID_ARGUMENTS, "Choose one regular PDF, DOCX, PPTX or XLSX file.")
+            return path
         if not path.is_dir() or path == path.parent:
             raise Error(Code.INVALID_ARGUMENTS, "Verification requires an existing project directory below a drive root.")
         return path
@@ -425,6 +481,8 @@ class _ProjectCapability(Capability):
         st = project.stat()
         executable = getattr(arguments, "executable", None) or getattr(arguments, "server_executable", None)
         identities = [str(project), st.st_dev, st.st_ino]
+        if arguments.kind == "document":
+            return self._document_identity(project, _document_target(project), context)
         if context.project_sources:
             identities.append(context.project_sources)
         if executable is not None:
@@ -438,6 +496,10 @@ class _ProjectCapability(Capability):
                 raise Error(Code.PERMISSION_DENIED, "The desktop process must belong to the approved project directory.")
             identities.append((pid, created, executable))
         return hashlib.sha256(json.dumps(identities).encode()).hexdigest()
+
+    @staticmethod
+    def _document_identity(project, target, context):
+        return hashlib.sha256(json.dumps([str(project), target, context.project_sources]).encode()).hexdigest()
 
     def approval_preview(self, arguments, context):
         executable = getattr(arguments, "executable", None) or getattr(arguments, "server_executable", None)
@@ -508,21 +570,23 @@ class ProjectInspectCapability(_ProjectCapability):
 
     name = "project.inspect"
     description = ("Use project.inspect for local browser checks with managed Chromium, even if shell Playwright cannot find it. "
+        "For PDF, DOCX, PPTX or XLSX use kind=document with project_path set to the exact file and pages=[1] etc. "
+        "XLSX uses Calc print layout. Verify expected formula results independently. "
+        "For canvas zoom use wheel on the canvas, then checkpoint pixels_changed against an earlier label, "
+        "reverse and test reset with pixels_same. Check an app readout or inspect scale too. Animation can change pixels. "
         "For automated checks only or no screenshots, use kind=browser and capture_screenshots=false. "
-        "This keeps structural diagnostics and leaves appearance unverified. Report unavailable verification honestly. "
-        "Runs up to 12 approved interactions/checks in one session with up to four named checkpoints. "
-        "By default captures screenshots at checkpoints and at the end. Also supports project desktop inspection. "
+        "Report unverified appearance. Use up to 12 steps and four checkpoints. "
         "For scroll/animation complaints, capture initial, partial, complete and return states with relevant computed properties; "
         "use checkpoint assertions to test visibility, immediate reverse scrolling and restoration at the same position. "
         "Use native key/touch navigation and frame_timing for requested jerkiness investigations. "
         "Use wait (selector/state or a bounded delay) for intro completion, then in_view on the affected section. "
         "model_loaded checks model-viewer readiness; a loaded model still requires screenshot review for visual correctness. "
-        "Browser inspection reports broken loaded references, console errors, overflow and actual scroll movement. "
         "If the preview is not already running, supply server_executable and server_arguments in this call. "
-        "For a static site, use Host locations.python_executable with server_arguments=['-m','http.server',PORT,'--bind','127.0.0.1']; match PORT to url. "
+        "An external listener proves only what its URL served. Confirm the intended source separately. "
+        "For static HTML use its directory as project_path, URL-encode the relative path and use a free port with "
+        "server_executable='python', server_arguments=['-m','http.server',PORT,'--bind','127.0.0.1']. "
         "For npm previews use server_executable='npm' with separate server_arguments. "
-        "Computed properties accept only opacity, transform, visibility, display, position and bounded --custom-properties. "
-        "Correct rejected arguments in the same task; argument rejection does not establish that the browser is unavailable. "
+        "Correct rejected arguments before concluding the browser is unavailable. "
         "A server started by shell.run stops when that shell call returns. Desktop targets use automation IDs. "
         "Success and screenshot delivery do not establish visual review. Consider advisory layout_diagnostics for each captured region.")
     arguments_model = ProjectInspectionArguments
@@ -534,6 +598,16 @@ class ProjectInspectCapability(_ProjectCapability):
         self._inspection_images = {}
 
     def approval_preview(self, arguments, context):
+        if arguments.kind == "document":
+            suffix = Path(arguments.project_path).suffix.lower()
+            conversion = ""
+            if suffix == ".xlsx":
+                conversion = "LibreOffice may recalculate formulas and export print pages on a temporary copy. "
+            elif suffix in {".docx", ".pptx"}:
+                conversion = "LibreOffice may convert a temporary copy. "
+            return ("Render selected pages locally. " + conversion
+                    + "In Cloud mode the selected model may receive the page images.\n"
+                    + super().approval_preview(arguments, context))
         if not arguments.capture_screenshots:
             return ("Automated browser checks and structural diagnostics only. No screenshots will be captured.\n"
                     + super().approval_preview(arguments, context))
@@ -550,18 +624,49 @@ class ProjectInspectCapability(_ProjectCapability):
             return self._inspection_images.pop(call_id, {})
 
     def execute(self, arguments, context):
+        document = arguments.kind == "document"
         project = self._authorize(arguments, context)
+        target = _document_target(project) if document else {}
+        if document and self._document_identity(project, target, context) != context.authorized_resource_identity:
+            raise Error(Code.PERMISSION_DENIED, "The approved document or renderer changed.")
+        self.take_images(context.call_id)
+        if not target.get("office_engine"):
+            return self._inspect(arguments, context, project, target, arguments.timeout_seconds)
+        deadline = monotonic() + arguments.timeout_seconds
+        acquired = False
+        try:
+            while not acquired and monotonic() < deadline:
+                context.cancellation.raise_if_cancelled()
+                acquired = _OFFICE_SLOTS.acquire(timeout=0.05)
+            context.cancellation.raise_if_cancelled()
+            if acquired:
+                self._authorize(arguments, context)  # Recheck after waiting for a slot.
+            remaining = deadline - monotonic()
+            if not acquired or remaining <= 0:
+                return {"project_path": str(project), "kind": "document", "passed": False, "evidence_version": 2,
+                        "inspection_complete": False, "verification_status": "unavailable",
+                        "failure_kind": "office_busy", "visual_verification_status": "incomplete",
+                        "error": "Office worker wait timed out. Retry when an inspection finishes."}
+            return self._inspect(arguments, context, project, target, remaining)
+        finally:
+            if acquired:
+                _OFFICE_SLOTS.release()
+
+    def _inspect(self, arguments, context, project, target, timeout):
+        document = arguments.kind == "document"
         command = project_command(arguments.server_executable, arguments.server_arguments)[0] if arguments.server_executable else None
         browsers = inspection_browser_directory(self.state_directory) if arguments.kind == "browser" else None
         # Playwright ships with desktop Python, even when project commands use a separate developer Python.
-        python = _bundled_python(desktop=True) if arguments.kind == "browser" else None
+        python = _bundled_python(desktop=True) if arguments.kind != "desktop" else None
         interpreter = [str(python), "-I"] if python is not None else [sys.executable]
-        self.clear_images()
+        local_office = target.get("office_engine") == str(engine_path(_APPLICATION_ROOT))
         # The request spec is short lived. Pixels use the child stdout pipe
         # and never arrive in the filesystem or in a durable tool receipt.
-        with TemporaryDirectory(prefix="orsi-inspection-") as directory:
+        parent = short_scratch_parent(_APPLICATION_ROOT) if target.get("office_engine") else None
+        with TemporaryDirectory(prefix="orsi-inspection-", dir=parent) as directory:
             spec = Path(directory) / "inspection.json"
             spec.write_text(json.dumps({**arguments.model_dump(mode="json"), "project_path": str(project),
+                **target,
                 "server_executable": command[0] if command else None,
                 "server_arguments": command[1:] if command else [],
                 "expected_sources": dict(context.project_sources),
@@ -571,13 +676,18 @@ class ProjectInspectCapability(_ProjectCapability):
                 "browser_directory": str(browsers) if browsers is not None else None}), encoding="utf-8")
             worker = Path(__file__).resolve().parents[1] / "runtime" / "inspection_worker.py"
             result = run_worker([*interpreter, "-B", str(worker), str(spec)], cwd=_APPLICATION_ROOT,
-                timeout=arguments.timeout_seconds, cancellation=context.cancellation,
-                job_memory_bytes=4 * 1024 * 1024 * 1024, limit=MAX_INSPECTION_WIRE_BYTES)
+                timeout=timeout, cancellation=context.cancellation,
+                environment={"TEMP": directory, "TMP": directory},
+                job_memory_bytes=(1 if local_office else 4) * 1024**3, limit=MAX_INSPECTION_WIRE_BYTES)
         if result["exit_code"] != 0 or result["stop_reason"] is not None:
             # The worker's private pipe may include image data even on failure.
             safe_status = {key: value for key, value in result.items() if key != "output"}
             return {"project_path": str(project), "kind": arguments.kind, "passed": False, "evidence_version": 2,
+                "verification_status": "unavailable", "failure_kind": result.get("stop_reason") or "worker_failed",
+                "error": "Inspection did not finish. Visual verification is incomplete.",
                 "inspection_complete": False, "content_is_untrusted": True, **safe_status}
+        if document:
+            self._authorize(arguments, context)
         try:
             observations = json.loads(result["output"])
             if not isinstance(observations, dict):
@@ -587,6 +697,24 @@ class ProjectInspectCapability(_ProjectCapability):
             if not isinstance(encoded, dict) or not isinstance(checkpoints, list) or len(checkpoints) >= MAX_INSPECTION_IMAGES:
                 raise ValueError
             labels = {step.label: step.target for step in arguments.steps if step.action == "checkpoint"}
+            if document:
+                pages = arguments.pages or [1]
+                if observations.get("passed"):
+                    count = observations["page_count"]
+                    if (observations.get("passed") is not True or observations.get("inspection_complete") is not True
+                            or type(count) is not int or count < max(pages)
+                            or not re.fullmatch(r"[a-f0-9]{64}", observations["artifact_sha256"])
+                            or len(checkpoints) + 1 != len(pages)
+                            or any(not isinstance(shot, dict) or shot.get("page_number") != n
+                                   or shot.get("label") != f"page-{n}"
+                                   for shot, n in zip([*checkpoints, observations], pages))
+                            or not observations.get("screenshot_path")):
+                        raise ValueError
+                    labels = {f"page-{n}": "page" for n in pages[:-1]}
+                    observations["render_coverage"] = "all" if len(pages) == count else "partial"
+                elif (observations.get("inspection_complete") is not False or checkpoints
+                        or encoded or observations.get("screenshot_path")):
+                    raise ValueError
             total_bytes, seen, images = 0, set(), {}
             captures = []
             for index, checkpoint in enumerate(checkpoints):
@@ -624,7 +752,7 @@ class ProjectInspectCapability(_ProjectCapability):
         context.cancellation.raise_if_cancelled()
         if images:
             with self._image_lock:
-                self._inspection_images = {context.call_id: images}
+                self._inspection_images[context.call_id] = images
         observations.pop("worker_home_cleanup_failed", None)
         if result.get("worker_home_cleanup_failed"):
             observations["worker_home_cleanup_failed"] = True

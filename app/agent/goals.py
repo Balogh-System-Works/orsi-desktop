@@ -9,6 +9,7 @@ import os
 import hashlib
 import json
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -52,7 +53,9 @@ class VerificationEvidence(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     call_id: str = Field(min_length=1, max_length=128)
     project_path: str = Field(min_length=1, max_length=32767)
-    kind: Literal["build", "test", "browser", "desktop"]
+    kind: Literal["build", "test", "browser", "desktop", "document"]
+    artifact_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", exclude_if=lambda v: v is None)
+    entry_key: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", exclude_if=lambda v: v is None)
     passed: bool
     stale: bool = False
     screenshot_path: str | None = None
@@ -102,13 +105,25 @@ def observe_goal(goal: TaskGoal, settled, *, prior_calls=()) -> TaskGoal:
     if call.capability in {"project.verify", "project.inspect"}:
         project = output.get("project_path") or call.arguments.get("project_path")
         kind = call.arguments.get("kind")
-        if isinstance(project, str) and kind in {"build", "test", "browser", "desktop"}:
+        if isinstance(project, str) and kind in {"build", "test", "browser", "desktop", "document"}:
             scenario = None
             if goal.evidence_version == 2:
                 keys = ('kind', 'url', 'pid', 'steps', 'width', 'height', 'executable', 'arguments')
+                if kind == "document":
+                    keys += ("pages",)
                 scenario = hashlib.sha256(json.dumps({key: call.arguments.get(key) for key in keys},
                     sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            entry_key = None
+            revision = output.get("artifact_sha256") if kind == "document" else None
+            if kind == "browser" and output.get("entry_sha256"):
+                # Ports of disposable previews change between calls. This only
+                # identifies the entry response, never every script or asset.
+                url = urlsplit(call.arguments["url"])
+                origin = None if output.get("preview_ownership") == "inspection" else url.netloc
+                entry_key = hashlib.sha256(json.dumps([origin, url.path, url.query]).encode()).hexdigest()
+                revision = output["entry_sha256"]
             item = VerificationEvidence(call_id=result.call_id, project_path=project, kind=kind,
+                artifact_sha256=revision, entry_key=entry_key,
                 passed=result.success and output.get("passed") is True,
                 screenshot_path=output.get("screenshot_path") if isinstance(output.get("screenshot_path"), str) else None,
                 **_versioned_verification_details(output, kind=kind, success=result.success))
@@ -120,9 +135,15 @@ def observe_goal(goal: TaskGoal, settled, *, prior_calls=()) -> TaskGoal:
                             and scenarios.get(old.call_id) == scenario and path_key(old.project_path) == path_key(project)):
                         superseded[old.call_id] = item.call_id
                 scenarios[item.call_id] = scenario
-            return goal.model_copy(update={"verification": (*goal.verification, item),
+            prior = goal.verification
+            if kind == "document" or entry_key is not None:
+                prior = tuple(old.model_copy(update={"stale": True})
+                    if old.kind == kind and path_key(old.project_path) == path_key(project)
+                    and old.entry_key == entry_key and old.artifact_sha256 != revision else old for old in prior)
+            return goal.model_copy(update={"verification": (*prior, item),
                 "verification_scenarios": scenarios, "superseded_verification": superseded,
-                "unavailable_checks": tuple(value for value in goal.unavailable_checks if value != check) if result.success else goal.unavailable_checks})
+                "unavailable_checks": tuple(value for value in goal.unavailable_checks if value != check)
+                if result.success and kind != "document" else goal.unavailable_checks})
     if call.capability in {"filesystem.edit_text", "filesystem.write_text", "filesystem.copy", "filesystem.move", "filesystem.trash"} and (
             result.success or result.error is not None and result.error.code == CapabilityErrorCode.OUTCOME_UNKNOWN):
         paths = [output.get("path"), *(call.arguments.get(key) for key in ("path", "source_path", "destination_path"))]

@@ -7,6 +7,7 @@ from enum import IntEnum, StrEnum
 from pathlib import Path
 
 from app.capabilities.contracts import CapabilityErrorCode, CapabilityExecutionError
+from app.runtime.process_environment import WORKER_HOME_NOTICE, is_worker_home
 from app.security.confidentiality import inside_workspace
 from app.security.credential_data import credential_path
 from app.security.path_policy import ResolvedPath, resolve_read_path
@@ -88,6 +89,22 @@ class HostReadScope(StrEnum):
     FULL_LOCAL = "full_local"
 
 
+_USER_FOLDERS = {name.casefold(): name for name in ("Desktop", "Documents", "Downloads")}
+
+
+def _windows_user_folder(name: str) -> Path:
+    """Query the interactive host without creating a folder or probing a redirect."""
+    from win32com.shell import shell, shellcon
+    import pywintypes
+
+    try:
+        return Path(shell.SHGetKnownFolderPath(
+            getattr(shell, "FOLDERID_" + name), shellcon.KF_FLAG_DONT_VERIFY, None))
+    except (OSError, pywintypes.error, pywintypes.com_error) as exc:
+        raise CapabilityExecutionError(CapabilityErrorCode.INACCESSIBLE,
+            "Windows could not resolve the requested user folder. Ask for its exact path.") from exc
+
+
 class WindowsDriveType(IntEnum):
     UNKNOWN = 0
     NO_ROOT_DIRECTORY = 1
@@ -118,10 +135,13 @@ class HostAccessPolicy:
     local_read_roots: tuple[Path, ...] = ()
     protected_roots: tuple[Path, ...] = ()
     workspace_root: Path | None = None
+    use_windows_known_folders: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.read_scope, HostReadScope):
             raise TypeError("Host read scope must be a HostReadScope value.")
+        if type(self.use_windows_known_folders) is not bool:
+            raise TypeError("Windows known-folder lookup requires an explicit boolean.")
         if not isinstance(self.application_root, Path) or not isinstance(
             self.user_home, Path
         ):
@@ -195,12 +215,14 @@ class HostAccessPolicy:
         application_root: Path,
         user_home: Path,
         acknowledged: bool,
+        use_windows_known_folders: bool = False,
     ) -> HostAccessPolicy:
         return cls(
             read_scope=HostReadScope.FULL_LOCAL,
             application_root=application_root,
             user_home=user_home,
             full_local_read_acknowledged=acknowledged,
+            use_windows_known_folders=use_windows_known_folders,
         )
 
     def resolve_read(self, raw_path: str) -> ResolvedPath:
@@ -211,7 +233,10 @@ class HostAccessPolicy:
                 allowed_roots=(self.application_root,),
             )
         else:
-            result = _resolve_full_local_read_path(raw_path, user_home=self.workspace_root or self.user_home)
+            result = _resolve_full_local_read_path(raw_path, user_home=self.workspace_root or self.user_home,
+                known_folders=self.use_windows_known_folders and self.workspace_root is None)
+        if is_worker_home(result.requested) or is_worker_home(result.resolved):
+            raise CapabilityExecutionError(CapabilityErrorCode.PERMISSION_DENIED, WORKER_HOME_NOTICE)
         if not inside_workspace(result.resolved, self.workspace_root):
             raise CapabilityExecutionError(CapabilityErrorCode.PERMISSION_DENIED,
                 "The path is outside this conversation’s workspace.")
@@ -239,7 +264,7 @@ class HostAccessPolicy:
         return self.local_read_roots
 
 
-def _resolve_full_local_read_path(raw_path: str, *, user_home: Path) -> ResolvedPath:
+def _resolve_full_local_read_path(raw_path: str, *, user_home: Path, known_folders: bool = False) -> ResolvedPath:
     if not isinstance(raw_path, str):
         raise TypeError("Host read paths must be strings.")
     if not raw_path.strip():
@@ -265,7 +290,22 @@ def _resolve_full_local_read_path(raw_path: str, *, user_home: Path) -> Resolved
             CapabilityErrorCode.INVALID_ARGUMENTS,
             "Drive-relative paths are ambiguous and are not accepted.",
         )
-    if not requested.is_absolute():
+    folder = None
+    if known_folders and not requested.is_absolute() and requested.parts:
+        folder = _USER_FOLDERS.get(requested.parts[0].casefold())
+    if folder:
+        children = requested.parts[1:]
+        if any(part == ".." or ":" in part for part in children):
+            raise CapabilityExecutionError(CapabilityErrorCode.PERMISSION_DENIED,
+                "A known-folder path cannot contain traversal or a second drive.")
+        base = _windows_user_folder(folder)
+        _reject_special_windows_path(str(base))
+        if (not base.is_absolute() or ".." in base.parts
+                or _windows_drive_type(Path(base.anchor)) not in _ALLOWED_LOCAL_READ_DRIVE_TYPES):
+            raise CapabilityExecutionError(CapabilityErrorCode.PERMISSION_DENIED,
+                "The known folder must be on an enabled local drive.")
+        requested = base.joinpath(*children)
+    elif not requested.is_absolute():
         requested = user_home / requested
 
     try:
@@ -277,6 +317,11 @@ def _resolve_full_local_read_path(raw_path: str, *, user_home: Path) -> Resolved
         ) from exc
 
     _reject_special_windows_path(str(resolved))
+    # Accept the OS-configured location, but never turn a further junction into
+    # a seemingly direct destination in a stat result.
+    if folder and resolved != requested:
+        raise CapabilityExecutionError(CapabilityErrorCode.PERMISSION_DENIED,
+            "The known-folder path was redirected. Ask for the exact local destination.")
     if not resolved.is_absolute() or not resolved.drive:
         raise CapabilityExecutionError(
             CapabilityErrorCode.INVALID_ARGUMENTS,

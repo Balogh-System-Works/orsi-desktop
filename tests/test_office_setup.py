@@ -1,0 +1,157 @@
+"""Exercise setup and repair against small, disposable images."""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+from types import SimpleNamespace
+from zipfile import ZipFile
+
+import pytest
+
+from app.runtime import office_image as image
+from app.runtime import office_preview as office
+from app.runtime import document_inspection as documents
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("office_setup", ROOT / "packaging/verify-office-runtime.py")
+setup = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(setup)
+
+
+def write_image(folder):
+    (folder / "program").mkdir(parents=True)
+    (folder / "program/unit.dll").write_bytes(b"test")
+    (folder / "NOTICE").write_bytes(b"notice")
+    return folder
+
+
+@pytest.fixture
+def install(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    (runtime / ".bootstrap").mkdir(parents=True)
+    reference = write_image(tmp_path / "release")
+    lines = [hashlib.sha256((reference / name).read_bytes()).hexdigest() + "  " + name + "\n"
+             for name in ("NOTICE", "program/unit.dll")]
+    monkeypatch.setattr(image, "PAYLOAD_SHA256", hashlib.sha256("".join(lines).encode()).hexdigest())
+    calls = []
+
+    def extract(stage):
+        calls.append("download")
+        return write_image(stage / "image")
+
+    monkeypatch.setattr(setup, "extract", extract)
+    monkeypatch.setattr(setup, "smoke", lambda: calls.append("smoke"))
+    monkeypatch.setattr(setup.shutil, "disk_usage", lambda _: SimpleNamespace(free=4 * 1024**3))
+    return runtime, runtime / image.DIRECTORY, image.inventory_path(runtime), calls
+
+
+def test_setup_reuse_audit_and_repair(install):
+    runtime, folder, cache, calls = install
+    setup.provision(runtime, audit=False)
+    assert calls == ["download", "smoke"]
+    assert image.read_inventory(cache) == image.verify_image(folder)
+    setup.provision(runtime, audit=False)
+    assert len(calls) == 2
+    setup.provision(runtime, audit=True)
+    assert calls.pop() == "smoke"
+    (folder / "NOTICE").unlink()
+    setup.provision(runtime, audit=False)
+    assert calls == ["download", "smoke"] * 2
+    assert (folder / "NOTICE").read_bytes() == b"notice"
+    assert len(list(cache.parent.glob("office-recovery-*"))) == 1
+    assert not list(runtime.glob("lo-*"))
+
+
+@pytest.mark.parametrize("damage", ["empty", "wrong_hash", "truncated"])
+def test_inventory_damage_does_not_download(install, damage):
+    runtime, folder, cache, calls = install
+    setup.provision(runtime, audit=True)
+    expected = image.read_inventory(cache)
+    if damage == "wrong_hash":
+        data = image.read_inventory(cache)
+        data["NOTICE"][2] = "0" * 64
+        cache.write_text(json.dumps(data))
+    else:
+        cache.write_bytes(b"{}" if damage == "empty" else b"{")
+    setup.provision(runtime, audit=False)
+    assert calls.count("download") == 1
+    assert image.read_inventory(cache) == expected
+
+
+@pytest.mark.parametrize("change", ["extra", "removed", "changed", "preserved_timestamp", "hardlink"])
+def test_bad_payload_fails_closed(install, change):
+    runtime, folder, cache, calls = install
+    setup.provision(runtime, audit=False)
+    file = folder / "program/unit.dll"
+    if change == "extra":
+        (folder / "program/addin.dll").touch()
+    elif change == "removed":
+        file.unlink()
+    elif change == "hardlink":
+        (runtime / "outside").hardlink_to(file)
+    else:
+        info = file.stat()
+        file.write_bytes(b"evil")
+        if change == "preserved_timestamp":
+            os.utime(file, ns=(info.st_atime_ns, info.st_mtime_ns))
+    with pytest.raises(image.InvalidImage):
+        image.verify_image(folder, cache=cache)
+
+
+@pytest.mark.parametrize("failure", ["space", "network", "damaged_candidate", "launch"])
+def test_rollback_keeps_previous_image_and_index(install, monkeypatch, failure):
+    runtime, folder, cache, _ = install
+    setup.provision(runtime, audit=False)
+    prior = cache.read_bytes()
+    (folder / "unexpected.txt").write_bytes(b"keep")
+    if failure == "space":
+        monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=1))
+    elif failure == "network":
+        def unavailable(_):
+            raise OSError("offline")
+        monkeypatch.setattr(setup, "extract", unavailable)
+    elif failure == "damaged_candidate":
+        def corrupt(stage):
+            new = write_image(stage / "image")
+            (new / "NOTICE").unlink()
+            return new
+        monkeypatch.setattr(setup, "extract", corrupt)
+    else:
+        def failed():
+            raise RuntimeError("no pages")
+        monkeypatch.setattr(setup, "smoke", failed)
+    with pytest.raises((OSError, ValueError, RuntimeError)):
+        setup.provision(runtime, audit=True)
+    assert (folder / "unexpected.txt").read_bytes() == b"keep"
+    assert cache.read_bytes() == prior
+    assert not list(runtime.glob("lo-*")) and not list(cache.parent.glob("office-recovery-*"))
+
+
+@pytest.mark.parametrize("part,content", [
+    ("word/_rels/extra.rels", '<Relationships><Relationship Target="%2f%2fother/file"/></Relationships>'),
+    ("word/header2.xml", '<w:hdr xmlns:w="urn:test"><w:instrText>INCLUDE</w:instrText>'
+                         '<w:instrText>PICTURE "external"</w:instrText></w:hdr>'),
+    ("word/activeX/activeX1.xml", "<test/>"),
+    ("word/%65mbeddings/object.zip", "synthetic"),
+    ("word/../word/extra.xml", "<test/>"),
+])
+def test_unsafe_office_content_cannot_start_converter(tmp_path, monkeypatch, part, content):
+    from docx import Document
+    path = tmp_path / "sample.docx"
+    doc = Document()
+    doc.add_paragraph("Synthetic")
+    doc.save(path)
+    with ZipFile(path, "a") as archive:
+        archive.writestr(part, content)
+    monkeypatch.setattr(documents.subprocess, "run", lambda *a, **k: pytest.fail("converter launched"))
+    with pytest.raises(office.UnsupportedContent):
+        documents._convert(path.read_bytes(), ".docx", tmp_path, Path("synthetic"))
+
+
+def test_pin_and_compatibility_entry_point():
+    pin = json.loads((ROOT / "packaging/public-office.lock.json").read_bytes())
+    assert pin["version"] == image.VERSION and len(pin["sha256"]) == 64
+    assert pin["url"].startswith("https://download.documentfoundation.org/libreoffice/stable/")
+    assert "--verify-bootstrap" in (ROOT / "tools/install_office_preview.ps1").read_text()

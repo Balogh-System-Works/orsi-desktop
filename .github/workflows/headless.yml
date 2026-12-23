@@ -10,7 +10,7 @@ permissions:
 jobs:
   bootstrap:
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +58,8 @@ jobs:
           if ((Get-ExecutionPolicy -Scope Process) -ne 'Restricted') { throw 'Launcher changed the parent execution policy' }
           $log = Join-Path $env:ORSI_TEST_SOURCE 'runtime/.bootstrap/install.log'
           if (@(Select-String -LiteralPath $log -Pattern 'Acquiring Python').Count -ne 1) { throw 'Expected one installation' }
+          if (@(Select-String -LiteralPath $log -Pattern 'Acquiring application-local LibreOffice').Count -ne 1) { throw 'Expected one Office installation' }
+          if (-not (Select-String -LiteralPath $log -SimpleMatch 'Verified Writer, Impress, Calc recalculation and Qt PDF previews.')) { throw 'Office smoke test missing' }
 
       - name: Check reuse and failure recovery
         shell: powershell
@@ -95,7 +97,7 @@ jobs:
           $python = Join-Path $env:ORSI_TEST_SOURCE 'runtime/python/python.exe'
           & $python -I -B -m pip --isolated install --disable-pip-version-check --no-deps --only-binary=:all: --require-hashes --target state/pytest-deps -r packaging/public-test.lock
           if ($LASTEXITCODE -ne 0) { throw 'Focused test dependencies could not be installed' }
-          & $python -I -B -c "import runpy, sys; sys.path.append('state/pytest-deps'); runpy.run_module('pytest', run_name='__main__')" tests/test_public_bootstrap.py tests/test_document_runtime.py tests/test_public_browser_runtime.py tests/test_portable_deployment.py::test_portable_deployment_imports_before_settings tests/test_portable_pilot_package.py::test_prebuilt_zip_keeps_the_standalone_preview_browser tests/test_retired_office_history.py tests/test_message_metadata_compatibility.py tests/test_skill_installer.py::test_portable_launcher_preserves_caller_relative_paths_and_exit_code --basetemp state/pytest-ci
+          & $python -I -B -c "import runpy, sys; sys.path.append('state/pytest-deps'); runpy.run_module('pytest', run_name='__main__')" tests/test_public_bootstrap.py tests/test_office_setup.py tests/test_office_preview.py tests/test_document_runtime.py tests/test_public_browser_runtime.py tests/test_portable_deployment.py::test_portable_deployment_imports_before_settings tests/test_portable_pilot_package.py::test_prebuilt_zip_keeps_the_standalone_preview_browser tests/test_retired_office_history.py tests/test_message_metadata_compatibility.py tests/test_skill_installer.py::test_portable_launcher_preserves_caller_relative_paths_and_exit_code --basetemp state/pytest-ci
           if ($LASTEXITCODE -ne 0) { throw 'Focused regression tests failed' }
           $ignored = @('runtime/python/python.exe', 'runtime/.bootstrap/install.log', 'runtime/.bootstrap/work-sentinel/python.tar.gz', 'profiles/ci-profile', 'state/profile_locator_v1.json', 'config/credentials.json', '.env')
           git check-ignore -v -- $ignored

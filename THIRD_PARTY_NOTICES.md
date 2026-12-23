@@ -1,5 +1,15 @@
 # Third-party notices
 
+## Office preview
+
+The Windows source launcher downloads the unmodified LibreOffice 26.8.4.1
+MSI from The Document Foundation. The private image retains `license.txt`,
+`LICENSE.html`, `NOTICE`, credits and component notices. See the
+[LibreOffice license information](https://www.libreoffice.org/licenses/)
+for MPL 2.0 and third-party terms. The publisher provides
+[corresponding 26.8.4 sources](https://download.documentfoundation.org/libreoffice/src/26.8.4/).
+The public cloud pilot exporter excludes this image.
+
 ## Offline speech recognition
 
 [Vosk](https://github.com/alphacep/vosk-api/blob/master/COPYING) and the

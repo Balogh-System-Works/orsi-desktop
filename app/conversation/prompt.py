@@ -226,9 +226,8 @@ def agent_system_prompt(
         if user_home:
             home = user_home.rstrip("\\/")
             known_path_instruction = (
-                f"The current Windows user's home directory is {home}. Deterministic known-folder "
-                f"aliases resolve as follows: desktop is {home}\\Desktop, downloads is "
-                f"{home}\\Downloads, documents is {home}\\Documents, and home is {home}. "
+                f"The current Windows user's home directory is {home}. Known folders can be redirected. "
+                "Resolve Desktop, Downloads or Documents with filesystem.stat using the folder name. "
                 "If the user asks what is inside a named folder on Desktop, list Desktop\\<name> "
                 "directly or find <name> inside Desktop first; do not merely list Desktop and "
                 "answer that the named folder exists. For a write request whose parent is a known "
@@ -694,13 +693,13 @@ def compact_agent_system_prompt(
         home = user_home.rstrip("\\/")
         aliases = (
             f" The current relative read root is exactly {home}. "
-            f"Known-folder paths are exact: Desktop={home}\\Desktop, "
-            f"Downloads={home}\\Downloads, Documents={home}\\Documents. "
             "Folder labels are not path prefixes; do not attach them to a supplied filename."
         )
-    elif read_scope == HostReadScope.FULL_LOCAL:
-        aliases = (" For a request targeting Desktop, Downloads, or Documents, use the corresponding "
-                   "home-relative path. Keep explicitly supplied paths unchanged.")
+    if read_scope == HostReadScope.FULL_LOCAL and "filesystem.stat" in capability_names:
+        aliases += (
+            " Outside a selected workspace, resolve Desktop, Downloads or Documents by name with filesystem.stat. "
+            "Within a workspace those names are relative to that workspace. Keep explicit paths unchanged."
+        )
     names = ", ".join(capability_names)
     read_batch_guidance = (
         "When the relevant file paths are known, group up to four independent filesystem.read_text calls "

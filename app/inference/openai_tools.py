@@ -203,7 +203,7 @@ def responses_input(messages: Iterable[dict], definitions: Iterable[ModelCapabil
 def _inspection_history_calls(raw_calls, definitions):
     """Validate legacy inspections using null default sentinels; replay original bytes.
 
-    Only the added capture flag and checkpoint fields may be missing. Raw
+    Only the added capture flag, pages and checkpoint fields may be missing. Raw
     evidence and all original arguments still have to match the settled calls.
     Live response decoding remains strict.
     """
@@ -216,6 +216,7 @@ def _inspection_history_calls(raw_calls, definitions):
         try:
             arguments = json.loads(item['arguments'])
             arguments.setdefault('capture_screenshots', None)
+            arguments.setdefault('pages', None)
             for step in arguments.get('steps') or []:
                 for key in ('label', 'properties', 'reference', 'expectation'):
                     step.setdefault(key, None)

@@ -19,6 +19,7 @@ if __package__ in {None, ""}:
 from app.runtime.browser_runtime import (BROWSER_BUNDLE, BROWSER_REGISTRY, WINDOWS_EXECUTABLES,
                                          browser_executable, browser_revisions)
 from app.runtime.git_runtime import GIT_BUNDLE, MINGIT_FILES
+from app.runtime.office_image import DIRECTORY as OFFICE_DIRECTORY
 
 PUBLIC_FILES = (
     "ORSI.cmd", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "pyproject.toml", "requirements.txt",
@@ -78,7 +79,9 @@ def git(source: Path, *args: str) -> bytes:
 def runtime_files(runtime: Path) -> list[Path]:
     ordinary(runtime)
     names = {p.name for p in runtime.iterdir()}
-    if "python" not in names or names - {"python", "READY.txt", ".bootstrap"}:
+    # Source setup acquires LibreOffice independently. The public pilot
+    # continues to export only the sealed Python tree, never the Office MSI.
+    if "python" not in names or names - {"python", "READY.txt", ".bootstrap", OFFICE_DIRECTORY}:
         raise ValueError("Use a fresh cloud-only runtime, with no server or download cache.")
     python = runtime / "python"
     ordinary(python)

@@ -407,6 +407,19 @@ try {
         Assert-PlainPath $directory
         [IO.Directory]::CreateDirectory($directory) | Out-Null
     }
+    # Office is independently repairable. Its version never invalidates a
+    # working Python, browser, Git or inference installation.
+    if ($Launch -or -not $Quiet) {
+        try {
+            $officeMode = if ($Launch) { "startup" } else { "verify" }
+            Write-Step "Verifying Office previews..."
+            Invoke-Native (Join-Path $pythonRoot "python.exe") @("-I", "-B", "-X", "utf8",
+                (Join-Path $PSScriptRoot "verify-office-runtime.py"), $officeMode) "Office preview setup"
+        } catch {
+            if (-not $Launch) { throw }
+            Write-Step "Office previews unavailable. Run ORSI.cmd --verify-bootstrap to retry. Continuing startup."
+        }
+    }
     if ($Launch) {
         Write-Step "Starting O.R.S.I..."
         $env:PATH = "$(Join-Path $pythonRoot 'Lib/site-packages/nvidia/cu13/bin/x86_64');$env:PATH"

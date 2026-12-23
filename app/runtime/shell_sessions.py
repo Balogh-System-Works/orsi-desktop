@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from app.capabilities.contracts import CapabilityErrorCode as Code, CapabilityExecutionError as Error
 from app.runtime.owned_process import start_owned_process
-from app.runtime.process_environment import cleanup_worker_home, isolated_home
+from app.runtime.process_environment import SHELL_HOME_PREFIX, cleanup_worker_home, isolated_home, shell_profile_notice
 
 
 MAX_ACTIVE_SESSIONS = 4
@@ -35,7 +35,7 @@ class ShellSession:
         self._temporary_home = None
         try:
             env = dict(env)
-            self._temporary_home = TemporaryDirectory(prefix="orsi-shell-home-")
+            self._temporary_home = TemporaryDirectory(prefix=SHELL_HOME_PREFIX)
             isolated_home(env, self._temporary_home.name)
             self._process = start_owned_process(command, cwd=workdir, env=env,
                 stdout=write_fd, stderr=write_fd, windows_command_line=windows_command_line)
@@ -149,9 +149,11 @@ class ShellSession:
             status = ("exited" if reason == "exited" else "timed_out" if reason == "lifetime_expired"
                       else "stopped" if self._released else "cleanup_failed") if finished else (
                           "stopping" if reason is not None else "running")
+            output = data.decode("utf-8", errors="replace")
             return {"session_id": self.id, "workdir": str(self.workdir), "shell": self.shell,
                 "status": status, "running": status == "running", "exit_code": self._exit_code,
-                "stop_reason": reason, "output": data.decode("utf-8", errors="replace"),
+                "stop_reason": reason, "output": output,
+                **shell_profile_notice(output, self._temporary_home.name),
                 "output_offset": start, "output_next_offset": end, "output_total_bytes": self._total,
                 "output_lost_bytes": max(0, oldest - offset), "output_has_more": end < self._total,
                 "output_truncated": start > offset or end < self._total,

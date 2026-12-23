@@ -5,6 +5,22 @@ determine which context can be reused. Structured file operations are confined
 to the selected workspace and remain subject to the configured host-access
 policy. Cloud chat, public research and Live voice are separate recipients.
 
+## User folders and shell profiles
+
+With full local access and no selected workspace, `filesystem.stat` resolves
+`Desktop`, `Documents` and `Downloads` through Windows known folders. This
+supports configured local locations such as a Desktop under OneDrive. If
+Windows cannot resolve the name safely, O.R.S.I. asks for an exact local path.
+Workspace and portable access keep their own relative roots. Explicit absolute
+paths retain their meaning.
+
+Shell workers run with a disposable home. Use the folder returned by
+`filesystem.stat` or its conversation-local reference for the destination,
+then run scripts relative to their approved working directory. File tools
+reject worker profile destinations. Resolving a different location grants no
+write or execution permission. Each proposed action still requires its usual
+checks and approval.
+
 ## Conversation and workspace
 
 Changing the selected working folder opens a separate conversation by default

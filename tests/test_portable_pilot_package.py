@@ -8,6 +8,7 @@ import zipfile
 import pytest
 
 from app.runtime.git_runtime import MINGIT_FILES
+from app.runtime.office_image import DIRECTORY as OFFICE_DIRECTORY
 from tools.assemble_portable_pilot import PUBLIC_FILES, PYTHON_PATHS, STANDALONE_PATHS, assemble, verify_payload
 
 
@@ -142,6 +143,8 @@ def test_prebuilt_zip_keeps_the_standalone_preview_browser(inputs, missing_helpe
         target.write_bytes(data)
     (runtime / ".bootstrap").mkdir()
     (runtime / ".bootstrap/install.log").write_text("private fixture")
+    (runtime / OFFICE_DIRECTORY).mkdir()
+    (runtime / OFFICE_DIRECTORY / "engine.msi").write_bytes(b"source installation only")
     if missing_helper is not None:
         missing, message = {
             "winldd": ("playwright-browsers/winldd-1007/PrintDeps.exe", "missing winldd"),
@@ -159,7 +162,7 @@ def test_prebuilt_zip_keeps_the_standalone_preview_browser(inputs, missing_helpe
         for path, data in artifacts.items():
             assert archive.read(prefix + "python/" + path) == data
         assert archive.read(prefix + "READY.txt").strip() == b"Inference backend: cloud"
-        assert not any(name.endswith(("DEPENDENCIES_VALIDATED", ".orsi-ready.json", "install.log", "debug.log", "private-installation"))
+        assert not any(name.endswith(("DEPENDENCIES_VALIDATED", ".orsi-ready.json", "install.log", "debug.log", "private-installation", "engine.msi"))
                        for name in archive.namelist())
 
 

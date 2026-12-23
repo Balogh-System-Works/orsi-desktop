@@ -265,6 +265,7 @@ def build_application(
                         application_root=PATHS.root,
                         user_home=Path.home(),
                         acknowledged=True,
+                        use_windows_known_folders=True,
                     )
                     if agent_config.full_local_read_enabled
                     else HostAccessPolicy.portable_root(PATHS.root)

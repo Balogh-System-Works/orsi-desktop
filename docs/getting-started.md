@@ -8,7 +8,9 @@ Clone `https://github.com/Balogh-System-Works/orsi-desktop.git` or extract the s
 
 The launcher prepares the portable CPython 3.12 runtime and dependencies and then opens the existing profile screen. The installed runtime includes MinGit for agent Git operations. A Git client is only needed in advance if you choose to clone the source. The launcher scopes PowerShell execution policy to its installer process. An enforced organizational policy can still block it.
 
-Allow 2 GiB of free space for downloads, temporary staging, and the cloud runtime. The first setup or a repair needs HTTPS access to GitHub Releases, PyPI, and the Playwright browser CDN, including their download hosts. Browser preview inspection uses the application-local Chromium shell installed by the launcher. A valid runtime can be reused offline. Online provider, web search, and Live voice features still require network access.
+Allow 5 GiB of free space for downloads, temporary staging and the cloud runtime with Office previews. The first setup or a repair needs HTTPS access to GitHub Releases, PyPI, the Playwright browser CDN, download.documentfoundation.org and their download hosts. Browser inspection uses the application-local Chromium shell. Verified runtimes work offline. Online provider, web search and Live voice features still require network access.
+
+Source setup automatically prepares [Office previews](office-preview.md) for DOCX, PPTX and XLSX. The private engine occupies about 1.50 GiB. If Office setup fails, Desktop can still start. Run `ORSI.cmd --verify-bootstrap` to retry and verify all three formats. This command reports a failure if Office remains unavailable.
 
 ## Use Desktop in the background
 

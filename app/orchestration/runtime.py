@@ -34,6 +34,7 @@ from app.runtime.activity import report_activity
 from app.settings.agent_limits import MAX_OUTPUT_REPAIRS, MAX_PROVIDER_REPAIRS
 from app.runtime.semantic_progress import NarrativeItem, OperationKind
 from app.runtime.cancellation import CancellationSource, CancellationToken, LinkedCancellationToken, TaskCancelled
+from app.security.host_access import HostReadScope
 from app.orchestration.store import RunStore, RunStateUnavailable, UnresolvedToolWork, command_identity
 from app.orchestration.provider_turn import ProviderTurn, ProviderTurnFailure
 from app.orchestration.inspection import INSPECTION_REPAIR_GUIDANCE, needs_inspection_repair
@@ -84,7 +85,7 @@ class AgentRuntime(ToolHost):
         self._lifetime_cancellation = CancellationSource()
         self._cached_results = {}
         self._scope_roots = tuple(Path(p).resolve(strict=True) for p in scope_roots)
-        self._host_environment = host_environment or {"desktop": str(Path.home()/"Desktop")}
+        self._host_environment = host_environment or {}
         self.last_model_failure = self.last_host_failure = self.last_argument_failure = None
         self.last_task_snapshot = None
 
@@ -254,11 +255,33 @@ class AgentRuntime(ToolHost):
             if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
         advertised = {d.name for d in definitions}
         guidance = GUIDANCE
+        if "shell.run" in advertised:
+            guidance += (
+                "\nShell HOME, USERPROFILE and Path.home() are disposable worker locations. "
+                "Never use them to locate a user destination. Run scripts relative to their approved workdir."
+            )
+        if ("filesystem.stat" in advertised and host_access_policy is not None
+                and host_access_policy.read_scope == HostReadScope.FULL_LOCAL and host_access_policy.workspace_root is None):
+            guidance += (
+                '\nFor a requested Desktop, Documents or Downloads destination first call filesystem.stat '
+                'with the folder name alone, for example {"path":"Desktop"}. Use its returned path or local-path: '
+                'reference in tool path fields. Append /child for a new folder. Prefer filesystem.mkdir if available. '
+                'If a disposable profile was mistaken for a user folder, resolve the requested parent afresh. '
+                'Check what already exists and request normal approval for any new action. '
+                'Never redirect an explicit path, bypass a denial or repeat an uncertain operation.'
+            )
         if "shell.run" in advertised and getattr(self.registry.resolve("shell.run"), "document_python", None):
             guidance += (
                 '\nFor Office/PDF tasks use shell.run PowerShell with bundled libraries. '
                 'To check availability run & $env:ORSI_APP_PYTHON -I -B -c "import openpyxl, docx, pptx, pypdf, reportlab". '
                 'Use the same interpreter for scripts. Plain python and py may select other environments.'
+            )
+        if "project.inspect" in advertised:
+            guidance += (
+                '\nFor layout checks of approved PDF, DOCX, PPTX or XLSX files use project.inspect kind=document. '
+                'Desktop can run application-local LibreOffice even when no Office executable is on PATH. '
+                'Assess the returned pages before claiming visual review. Calc previews show print pages. '
+                'Verify expected formula results independently and report incomplete coverage.'
             )
         locations = self._host_environment
         tool_paths = None
@@ -1149,7 +1172,8 @@ class AgentRuntime(ToolHost):
                                 supplements.append({"role": "system", "content": INSPECTION_REPAIR_GUIDANCE})
                             if outcome.result.success and not token.is_cancelled:
                                 tool = self.registry.resolve(call.capability)
-                                supplement = inspection_image_message(tool, outcome.result, self.model, pending_visuals)
+                                supplement = inspection_image_message(tool, outcome.result, self.model, pending_visuals,
+                                                                      transcript=transcript)
                                 if supplement is not None:
                                     supplements.append(supplement)
                     if outcome.stop_status is not None:

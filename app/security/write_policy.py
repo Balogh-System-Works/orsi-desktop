@@ -6,6 +6,7 @@ from pathlib import Path, PureWindowsPath
 import re
 
 from app.capabilities.contracts import CapabilityErrorCode, CapabilityExecutionError
+from app.runtime.process_environment import WORKER_HOME_NOTICE, is_worker_home
 from app.security.host_access import windows_local_drive_roots
 from app.security.path_policy import is_path_within
 
@@ -101,6 +102,8 @@ class HostWritePolicy:
             self._deny(f"{action} requires an exact absolute local-drive path.")
         if len(path.parts) < 3 or len(path.parts) > 64:
             self._deny(location_hint)
+        if is_worker_home(path):
+            self._deny(WORKER_HOME_NOTICE)
         for part in path.parts[1:]:
             if (part in {".", ".."} or part.endswith((".", " ")) or _DEVICE_NAME.match(part)
                     or re.search(r'[<>:"|?*\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]', part)):

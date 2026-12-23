@@ -151,6 +151,8 @@ class RepairLoopTracker:
             return None
         if call.capability != 'project.inspect':
             return None
+        if call.arguments.get("kind") == "document":
+            return None  # Page rendering never establishes a browser defect or repair prerequisite.
         if not result.success:
             return 'Inspection arguments/execution failed. Correct the reported tool/setup error before retrying; no browser behavior was established.'
         if output.get('inspection_complete') is not True:

@@ -5,6 +5,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 import re
 
 from app.security.commentary_paths import project_commentary_paths
+from app.runtime.process_environment import is_worker_home, project_worker_homes
 
 
 _PATH_FIELDS = {"directory", "file", "filename", "cwd", "workdir", "workdir_display",
@@ -44,6 +45,8 @@ class ToolResultPaths:
         self._paths = {}
 
     def _reference(self, path):
+        if is_worker_home(path):
+            return "[disposable worker profile]"
         if PureWindowsPath(path).is_absolute():
             path = str(PureWindowsPath(path))
         identity = sha256((self.conversation_id + "\0" + path).encode()).hexdigest()[:24]
@@ -54,6 +57,10 @@ class ToolResultPaths:
     def _project(self, value, disclosed, *, key="", literal_fields=(), commentary=False):
         if isinstance(value, dict):
             capability = value.get("capability")
+            output = value.get("output")
+            if capability == "shell.run" and isinstance(output, dict) and isinstance(output.get("output"), str):
+                # Mask before tokenizing live and recalled results. Keep receipts and log offsets intact.
+                value = {**value, "output": {**output, "output": project_worker_homes(output["output"])}}
             source_fields = (_LITERAL_OUTPUT_FIELDS.get(capability, ())
                              if not commentary and isinstance(capability, str) else ())
             return {self._project(name, disclosed, commentary=commentary): item if name in literal_fields else
