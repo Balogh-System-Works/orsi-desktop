@@ -293,11 +293,77 @@ def test_unknown_early_event_requests_one_complete_reply_from_settled_context(
         runtime.shutdown()
 
 
-@pytest.mark.parametrize("stage", ["known-provider-tool", "invalid-sequence", "after-output"])
+def reasoning_extension(payload):
+    """A fourth, unrecognized event while the first reasoning item is open."""
+    frames = events({**payload, "output": [
+        {"type": "reasoning", "id": "rs_private", "summary": [], "encrypted_content": "opaque"},
+        *payload["output"]]})
+    frames.insert(1, {"type": "response.in_progress", "response": frames[0]["response"]})
+    frames.insert(3, {"type": "response.private-extension", "item_id": "rs_private", "output_index": 0,
+                      "delta": "PRIVATE-DATA" + "x" * 68000})
+    return [{**frame, "sequence_number": i} for i, frame in enumerate(frames)]
+
+
+@pytest.mark.parametrize("ending", ["completed", "eof", "wrong-id"])
+def test_unknown_event_during_reasoning_preserves_six_settled_calls(make_engine, tmp_path, caplog, ending):
+    requests = []
+    frames = reasoning_extension(response("Done", id="resp_final"))
+    if ending == "wrong-id":
+        frames[-1]["response"]["id"] = "resp_wrong"
+
+    def handle(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        index = len(requests)
+        if index <= 6:
+            call = function(definition, {"value": str(index)}, call_id=f"call_{index}")
+            return sse_response(response(id=f"resp_{index}", output=[call]))
+        if index == 7:
+            return streaming_response(Stream(frames[:4] if ending == "eof" else frames))
+        assert ending == "eof" and index == 8 and body == {**requests[6], "stream": False}
+        return httpx.Response(200, json=response("Done", id="resp_recovery"))
+
+    runtime, _, capability, _, _ = build_runtime(tmp_path, [], model=make_engine(handle))
+    definition = runtime.registry.model_definitions()[0]
+    try:
+        result = run(runtime, tmp_path)
+        if ending == "wrong-id":
+            assert result.status == AgentRunStatus.INCOMPLETE and result.completion.failure_reason == "invalid_terminal"
+        else:
+            assert result.status == AgentRunStatus.COMPLETED and result.assistant_text == "Done"
+        assert len(requests) == 7 + (ending == "eof")
+        assert result.completion.request_metrics.attempts == 1 + (ending == "eof")
+        assert capability.values == list("123456") and len(result.settled_calls) == 6
+        assert "PRIVATE-DATA" not in caplog.text + json.dumps(requests)
+        assert "response.private-extension" not in caplog.text
+    finally:
+        runtime.shutdown()
+
+
+def test_reasoning_extension_needs_no_retry_and_never_reaches_preview(make_engine):
+    requests, previews = [], []
+
+    def handle(request):
+        requests.append(request)
+        return streaming_response(Stream(reasoning_extension(response("Done"))))
+
+    engine = make_engine(handle, max_retries=0)
+    engine.set_text_observer(previews.append)
+    answer = engine.respond(MESSAGES)
+    assert answer == "Done" and len(requests) == 1
+    assert previews[-1] == "Done" and "PRIVATE-DATA" not in "".join(previews)
+    assert "PRIVATE-DATA" not in answer.openai_response.items_json
+
+
+@pytest.mark.parametrize("stage", ["known-provider-tool", "invalid-sequence", "after-output", "tool", "snapshot"])
 def test_early_event_recovery_rejects_unapproved_or_already_started_streams(make_engine, stage):
     values = early_provider_error()[:2]
     if stage == "after-output":
         values = events(response("Partial answer."), terminal=False)
+    elif stage == "tool":
+        values = events(response(output=[function()]), terminal=False)
+    elif stage == "snapshot":
+        values[1]["response"] = {**values[1]["response"], "output": [function()]}
     values.append({"type": ("response.web_search_call.in_progress" if stage == "known-provider-tool"
                             else "response.private-future-event"),
                    "sequence_number": len(values) + int(stage == "invalid-sequence")})
@@ -457,7 +523,7 @@ def test_concurrent_replies_retry_independently_without_repeating_tools(make_eng
             together.wait()  # All six tools have settled before any continuation succeeds.
         if len(history) <= 1 + int(job[-1]):
             return httpx.Response(503, json={"error": {"code": "server_error"}}, headers={"retry-after-ms": "1"})
-        return sse_response(response("Done " + job, id="resp_" + job))
+        return streaming_response(Stream(reasoning_extension(response("Done " + job, id="resp_" + job))))
 
     workers = {}
     try:

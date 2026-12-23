@@ -1013,6 +1013,8 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         async def stream_response(client):
             nonlocal state, stream_opened, terminal_recovery
             retried = False
+            allow_extensions = (phase == "reply" and not projection
+                                and all(tool.get("type") == "function" for tool in tools or ()))
             while True:
                 use_terminal = False
                 stream = await open_response(client, body)
@@ -1021,21 +1023,12 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                 try:
                     async with stream:
                         async for event in stream:
-                            payload = state.accept(event)
+                            payload = state.accept(event, allow_extensions=allow_extensions)
                             measurement.observe(state)
                             if payload is not None:
                                 return finish(payload)
                 except (openai.APIStatusError, openai.APIConnectionError, openai.APIResponseValidationError):
                     raise
-                except StreamProtocolError as exc:
-                    if (exc.failure_reason != "unsupported_event" or phase != "reply"
-                            or not tools or any(tool.get("type") != "function" for tool in tools)
-                            or not state.unknown_event_before_output or not attempts.can_retry):
-                        raise
-                    # An additive stream event can be unfamiliar to this SDK.
-                    # Discard this stream and validate a fresh complete reply.
-                    record_stream_failure(log, state, reason=exc.failure_reason)
-                    use_terminal = True
                 except openai.APIError as exc:
                     # The SDK consumes SSE error envelopes before state.accept().
                     failure_reason, safe_code = _stream_error_diagnostic(_error_code(exc.body))
@@ -1045,7 +1038,14 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                             or not state.only_empty_lifecycle_events or not attempts.can_retry):
                         raise state.interrupted(failure_reason=failure_reason) from None
                 else:
-                    raise state.interrupted()
+                    # Exhaust the current stream before paying for another reply.
+                    # Only a clean EOF without text or a call can use this fallback.
+                    if not state.skipped_extension or not state.awaiting_output:
+                        raise state.interrupted()
+                    if not tools or not attempts.can_retry:
+                        raise state.interrupted(failure_reason="unsupported_event")
+                    record_stream_failure(log, state, reason="unsupported_event")
+                    use_terminal = True
 
                 # Start a fresh generation with the same input and local diagnostic ID.
                 # The HTTP hook admits it separately against the API rate budget.

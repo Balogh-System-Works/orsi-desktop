@@ -52,6 +52,8 @@ class ResponsesStreamState:
         self.sequence = -1
         self.events = 0
         self._empty_lifecycle_events = 0
+        self._output_snapshot = False
+        self.skipped_extension = False
         self.bytes = 0
         self.chars = 0
         self.texts, self.refusals = [], []
@@ -71,10 +73,9 @@ class ResponsesStreamState:
         return self.started and self.events == self._empty_lifecycle_events
 
     @property
-    def unknown_event_before_output(self):
-        # The rejected event is already included in the stream's counters.
-        return (self.started and self.last_event_fingerprint is not None
-                and self.events == self._empty_lifecycle_events + 1)
+    def awaiting_output(self):
+        return (self.started and not self._output_snapshot and not self.parts
+                and not self.chars and not self.observed_function_call)
 
     def publish(self, *, force=False):
         # A terminal event may flush new deltas, but never redeliver the same snapshot.
@@ -101,7 +102,7 @@ class ResponsesStreamState:
         record_stream_failure(log, self, reason=completion.failure_reason)
         return IncompleteResponseError(completion.failure_message, completion, self.partial_text)
 
-    def accept(self, event):
+    def accept(self, event, *, allow_extensions=False):
         value = event.model_dump(mode="json", exclude_none=True)
         kind = value.get("type")
         self.last_event_fingerprint = event_fingerprint(kind)
@@ -123,6 +124,8 @@ class ResponsesStreamState:
             self.started, self.identity = True, payload["id"]
             if payload.get("status") in ("queued", "in_progress") and payload.get("output") == []:
                 self._empty_lifecycle_events += 1
+            else:
+                self._output_snapshot = True
             self.publish(force=True)
             return None
         if not self.started:
@@ -145,6 +148,8 @@ class ResponsesStreamState:
                 self.active = True
             if payload.get("output") == []:
                 self._empty_lifecycle_events += 1
+            else:
+                self._output_snapshot = True
             return None
         if kind in _TERMINALS:
             payload = value.get("response")
@@ -208,5 +213,10 @@ class ResponsesStreamState:
             from app.runtime.activity import report_activity
             report_activity(self.activity, "Generating image…")
         elif kind not in _PASSIVE:
-            raise StreamProtocolError("unsupported_event")
+            # Unknown events can accompany private reasoning. Count their bytes
+            # and sequence, but never use their contents for preview or dispatch.
+            # Known events from unsupported APIs have no fingerprint and fail.
+            if not (allow_extensions and self.awaiting_output and self.last_event_fingerprint):
+                raise StreamProtocolError("unsupported_event")
+            self.skipped_extension = True
         return None
