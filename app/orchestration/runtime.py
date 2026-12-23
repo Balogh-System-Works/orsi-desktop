@@ -734,7 +734,8 @@ class AgentRuntime(ToolHost):
                         completion = error.completion
                         if bounded_level:
                             completion = completion.model_copy(update={"recovery_level": bounded_level})
-                        completions.append(completion)
+                        if completion.credential_block_source is None:  # A local block made no provider request.
+                            completions.append(completion)
                     reply_loss = error.provider_code
                     if error.completion is not None and error.completion.request_phase == "reply":
                         reply_loss = error.completion.failure_reason or reply_loss

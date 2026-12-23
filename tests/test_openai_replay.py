@@ -143,6 +143,35 @@ def test_tool_response_selects_only_eligible_progress_for_live(phases, expected)
     assert normalized.live_commentary == expected
 
 
+def test_opaque_collision_uses_plain_text_without_relaxing_credential_checks(monkeypatch):
+    collision = "A" * 100 + "-sk-" + "B" * 100
+    engine, _, bodies, _ = scripted_sdk(monkeypatch, [response("Done")])
+
+    def transcript(opaque, prompt="continue", **fields):
+        replay = evidence([{**reasoning(), "encrypted_content": opaque, **fields}, message("First")])
+        return [{"role": "assistant", "content": "First", REPLAY_KEY: replay.model_dump()},
+                {"role": "user", "content": prompt}]
+
+    original = transcript(collision)
+    try:
+        assert engine.respond(original) == "Done"
+        assert bodies[0]["input"] == [{"role": "assistant", "content": "First"}, original[-1]]
+        assert collision in json.dumps(original)
+        for messages, source in (
+            (transcript(collision + "fake-never-live"), "provider_metadata"),
+            (transcript(collision, summary=[{"type": "summary_text", "text": "password=synthetic-secret"}]),
+             "provider_metadata"),
+            (transcript(collision, json.dumps({"type": "reasoning", "encrypted_content": collision})), "user_input"),
+        ):
+            with pytest.raises(CloudInferenceError) as failure:
+                engine.respond(messages)
+            assert failure.value.code == CloudErrorCode.CREDENTIALS_IN_INPUT
+            assert failure.value.completion.credential_block_source == source
+        assert len(bodies) == 1
+    finally:
+        engine.close()
+
+
 def test_plain_text_restart_replays_reasoning_and_phase_without_duplicate_assistant(monkeypatch, tmp_path):
     first = [reasoning(), message("First")]
     engine, _, bodies, _ = scripted_sdk(monkeypatch, [response(output=first), response(id="resp_second", output=[message("Second", "msg_second")])])

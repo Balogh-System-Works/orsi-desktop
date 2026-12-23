@@ -1067,7 +1067,7 @@ class ConversationService:
             status = AgentRunStatus.INTERNAL_FAILURE
         return AgentRunResult(status=status, message=str(error).strip()[:500] or "The turn stopped.",
             steps=0, capability_calls=0, protocol_failures=0,
-            completion=completion, completion_history=history or (completion,),
+            completion=completion, completion_history=history or (() if completion.credential_block_source else (completion,)),
             partial_text=getattr(error, "partial_text", None) or None)
 
     def _workspace_recall_message(
@@ -1228,7 +1228,8 @@ class ConversationService:
             return CompletionText(result.partial_text, result.completion, result.completion_history,
                                   status_message=result.message)
         if result.status != AgentRunStatus.COMPLETED:
-            if result.status == AgentRunStatus.MODEL_UNAVAILABLE and result.completion.request_metrics is not None:
+            if result.status == AgentRunStatus.MODEL_UNAVAILABLE and (
+                    result.completion.request_metrics is not None or result.completion.credential_block_source):
                 raise AgentStoppedError(result)
             if result.status in RECOVERY_STOP_STATUSES:
                 raise AgentStoppedError(result)

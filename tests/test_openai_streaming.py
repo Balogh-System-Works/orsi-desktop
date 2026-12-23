@@ -441,6 +441,7 @@ def test_concurrent_replies_retry_independently_without_repeating_tools(make_eng
     pacer = OpenAIRatePacer({})
     calls = {f"job-{i}": [] for i in range(6)}
     together = Barrier(len(calls), timeout=10)
+    collision = "A" * 100 + "-sk-" + "B" * 100
 
     def handle(request):
         body = json.loads(request.content)
@@ -448,7 +449,10 @@ def test_concurrent_replies_retry_independently_without_repeating_tools(make_eng
         history = calls[job]
         history.append(body)
         if len(history) == 1:
-            return sse_response(response(output=[function(definition, {"value": job}, call_id="call_" + job)]))
+            opaque = collision if int(job[-1]) % 2 else "ordinary-opaque"
+            return sse_response(response(output=[
+                {"type": "reasoning", "id": "rs_" + job, "summary": [], "encrypted_content": opaque},
+                function(definition, {"value": job}, call_id="call_" + job)]))
         if len(history) == 2:
             together.wait()  # All six tools have settled before any continuation succeeds.
         if len(history) <= 1 + int(job[-1]):
@@ -477,8 +481,12 @@ def test_concurrent_replies_retry_independently_without_repeating_tools(make_eng
                 retries = int(job[-1])
                 assert result.completion.request_metrics.attempts == retries + 1
                 assert calls[job][1:] == [calls[job][1]] * (retries + 1)
-                assert [item["call_id"] for item in calls[job][1]["input"]
-                        if item.get("type") == "function_call_output"] == ["call_" + job]
+                items = calls[job][1]["input"]
+                assert collision not in json.dumps(items)
+                assert [item["encrypted_content"] for item in items if item.get("type") == "reasoning"] == (
+                    [] if retries % 2 else ["ordinary-opaque"])
+                assert [item["call_id"] for item in items if "call_id" in item] == ["call_" + job] * 2
+                assert json.loads(items[-1]["output"])["output"]["echo"] == job
         assert len(pacer.budgets["gpt-6-luna"].ledger) == sum(map(len, calls.values()))
     finally:
         for runtime, _ in workers.values():

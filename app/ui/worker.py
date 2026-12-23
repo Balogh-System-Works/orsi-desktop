@@ -282,7 +282,9 @@ class ConversationWorker(QObject):
             from app.vault.profiles import public_error
             message = public_error(exc) if isinstance(exc, VaultError) else str(exc)
             completion = getattr(exc, "completion", None)
-            if isinstance(completion, CompletionMetadata) and completion.request_phase == "image_generation":
+            if isinstance(completion, CompletionMetadata) and completion.credential_block_source:
+                message = CompletionText(message, completion, ())
+            elif isinstance(completion, CompletionMetadata) and completion.request_phase == "image_generation":
                 message = CompletionText(message, completion, getattr(exc, "completion_history", None))
             response = message
         if invoked:

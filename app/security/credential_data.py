@@ -90,6 +90,14 @@ def credential_path(path):
     )
 
 
+def opaque_credential_collision(value, *, active_key):
+    """Identify a candidate for omission, never an exception to outbound scanning."""
+    if not isinstance(value, str) or (active_key and active_key in value):
+        return False
+    match = _SECRET.search(value)
+    return bool(match and match.start() > 0 and re.fullmatch(r"[A-Za-z0-9_-]{64,}={0,2}", value))
+
+
 def contains_credential(value, *, active_key="", exact_substring=False, commentary=False):
     """Check text and structured payloads without logging or retaining any match."""
     pending = [value]

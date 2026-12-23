@@ -21,6 +21,9 @@ _HistoricalPreviewBlock = Literal[
     "credential_detected", "preview_unavailable", "evidence_unavailable", "not_dispatched", "delivery_unconfirmed",
 ]
 
+CredentialBlockSource = Literal["user_input", "assistant_message", "tool_arguments", "tool_output",
+                                "provider_metadata", "context"]
+
 ResponseFailureReason = Literal[
     "stream_ended", "stream_timeout", "stream_connection", "invalid_stream",
     "protocol_limit", "invalid_sequence", "invalid_identity", "missing_creation",
@@ -116,6 +119,7 @@ class CompletionMetadata(BaseModel):
     interrupted: bool = False
     request_metrics: OpenAIRequestMetrics | None = None
     failure_reason: ResponseFailureReason | None = None
+    credential_block_source: CredentialBlockSource | None = Field(default=None, exclude_if=lambda value: value is None)
     # A runtime recovery stop is separate from a provider response failure.
     local_stop_reason: Literal[
         "repeated_call", "semantic_correction_limit", "incomplete", "cancelled", "timed_out",

@@ -19,7 +19,7 @@ from app.conversation.image_guidance import IMAGE_INTENT_GUIDANCE
 from app.inference.attachments import AttachmentError, attachment_references
 from app.inference.openai_context import estimate_input_tokens
 from app.runtime.cancellation import CancellationToken
-from app.security.credential_data import contains_credential, credential_path
+from app.security.credential_data import contains_credential, credential_path, opaque_credential_collision
 
 # Official Responses transport limits; source tokens/account ceilings also apply.
 MAX_FILE_BYTES = 50_000_000
@@ -75,8 +75,8 @@ def _decode_text(raw):
     return raw.decode(encoding, errors="replace")
 
 
-def credential_safe_inputs(inputs, *, active_key):
-    """Check the Responses payload with the same credential used on the wire."""
+def credential_block_source(inputs, *, active_key):
+    """Return only a fixed category. Never retain matching content or field names."""
     def screen(value):
         if isinstance(value, list):
             return [screen(item) for item in value]
@@ -105,7 +105,63 @@ def credential_safe_inputs(inputs, *, active_key):
                 return {key: screen(item) for key, item in value.items() if key != "image_url"}
         return {key: screen(item) for key, item in value.items()}
 
-    return not contains_credential(screen(inputs), active_key=active_key)
+    items = inputs if isinstance(inputs, (list, tuple)) else (inputs,)
+    for item in items:
+        if not contains_credential(screen(item), active_key=active_key, exact_substring=True):
+            continue
+        if isinstance(item, dict):
+            if item.get("type") == "function_call_output":
+                return "tool_output"
+            if item.get("type") == "function_call":
+                return "tool_arguments"
+            if item.get("type") == "reasoning":
+                return "provider_metadata"
+            if item.get("role") == "user":
+                return "user_input"
+            if item.get("role") == "assistant":
+                return "assistant_message"
+        return "context"
+    return None
+
+
+def credential_safe_inputs(inputs, *, active_key):
+    return credential_block_source(inputs, active_key=active_key) is None
+
+
+def screen_cloud_inputs(inputs, replay_fallbacks, *, active_key):
+    """Replace only validated replay spans with their ordinary transcript form.
+
+    Drop the whole provider item group so no item refers to missing reasoning.
+    Preserve the original call IDs and the separate settled results. Screen
+    the final wire input again, including every replacement.
+    """
+    blocked = credential_block_source(inputs, active_key=active_key)
+    if blocked != "provider_metadata" or not replay_fallbacks:
+        return inputs, blocked
+    result, offset = [], 0
+    for start, end, plain in replay_fallbacks:
+        group = inputs[start:end]
+        remainder = list(group)
+        changed = False
+        for index, item in enumerate(group):
+            if item.get("type") == "reasoning" and opaque_credential_collision(
+                    item.get("encrypted_content"), active_key=active_key):
+                remainder[index] = {k: v for k, v in item.items() if k != "encrypted_content"}
+                changed = True
+        if not changed:
+            continue
+        # A second match anywhere else must still block, including summaries,
+        # original argument strings and the selected key in another item.
+        other = credential_block_source(remainder, active_key=active_key)
+        if other:
+            return inputs, other
+        result.extend(inputs[offset:start])
+        result.extend(plain)
+        offset = end
+    if not offset:
+        return inputs, blocked
+    result.extend(inputs[offset:])
+    return result, credential_block_source(result, active_key=active_key)
 
 
 def validate_sources(references):

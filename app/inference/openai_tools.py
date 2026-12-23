@@ -157,7 +157,8 @@ def _arguments(schema: dict, value: Any, root: dict, *, from_wire: bool, depth: 
     return deepcopy(value)
 
 
-def responses_input(messages: Iterable[dict], definitions: Iterable[ModelCapabilityDefinition], *, model_id=None) -> list[dict]:
+def responses_input(messages: Iterable[dict], definitions: Iterable[ModelCapabilityDefinition], *,
+                    model_id=None, replay_fallbacks=None) -> list[dict]:
     from app.inference.openai_replay import OpenAIReplay, REPLAY_KEY, neutral_messages
     definitions = model_capability_definitions(definitions, require_nonempty=True)
     transcript = tuple(messages)
@@ -187,11 +188,14 @@ def responses_input(messages: Iterable[dict], definitions: Iterable[ModelCapabil
                 if index > latest_user:
                     raise ValueError("An OpenAI tool turn cannot change model during continuation.")
             else:
-                segment = replay.items()
-                for item in segment:
+                items = replay.items()
+                for item in items:
                     if item["id"] in item_ids:
                         raise ValueError("OpenAI replay items require unique identities.")
                     item_ids.add(item["id"])
+                if replay_fallbacks is not None:
+                    replay_fallbacks.append((len(result), len(result) + len(items), segment))
+                segment = items
         result.extend(segment)
     return result
 

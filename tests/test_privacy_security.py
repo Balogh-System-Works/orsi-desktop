@@ -187,6 +187,7 @@ def test_fictional_password_example_reaches_provider_but_selected_key_does_not(m
 
 @pytest.mark.parametrize("failure_code", [CloudErrorCode.CREDENTIALS_IN_INPUT, CloudErrorCode.PERMISSION])
 def test_cloud_access_errors_after_automatic_web_search_explain_the_actual_boundary(tmp_path, monkeypatch, failure_code):
+    from app.inference.request_report import request_report
     from app.settings.web import WebSearchSettings
 
     factory = openai.DefaultAsyncHttpxClient
@@ -202,7 +203,10 @@ def test_cloud_access_errors_after_automatic_web_search_explain_the_actual_bound
             tool = next(tool for tool in tools if "query" in tool["parameters"]["properties"])
             arguments = dict.fromkeys(tool["parameters"]["properties"])
             arguments["query"] = "public fixture"
-            return sse_response(response(output=[{"id": "fc_web", "type": "function_call",
+            return sse_response(response(output=[
+                {"type": "reasoning", "id": "rs_web", "summary": [],
+                 "encrypted_content": "A" * 100 + "-sk-" + "B" * 100},
+                {"id": "fc_web", "type": "function_call",
                 "call_id": "call_web", "name": tool["name"], "arguments": json.dumps(arguments),
                 "status": "completed"}]))
         return httpx.Response(403, json={"error": {"message": SYNTHETIC_MARKER}})
@@ -231,6 +235,11 @@ def test_cloud_access_errors_after_automatic_web_search_explain_the_actual_bound
         assert runtime.last_model_failure["provider_code"] == failure_code
         assert len(requests) == (1 if local_block else 2)
         assert len(web_calls) == 1 and not reviews
+        if local_block:
+            report = request_report(failure.value.completion, failure.value.completion_history)
+            assert json.loads(report)["turn"]["credential_block_source"] == "tool_output"
+            assert json.loads(report)["recorded_requests"] == 1
+            assert SYNTHETIC_MARKER not in report and SYNTHETIC_KEY not in report
         settled, = ConversationStore(store.path).turns()[0].settled_calls
         assert settled.call.capability == "web.search" and settled.result.success
     finally:

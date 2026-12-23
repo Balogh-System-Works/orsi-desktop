@@ -585,18 +585,20 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         for message in neutral:
             if "attachments" in message:
                 attachment_references(message["attachments"])
-        inputs = []
+        inputs, replay_fallbacks = [], []
         for message, plain in zip(messages, neutral, strict=True):
             if REPLAY_KEY in message:
                 replay = OpenAIReplay.model_validate(message[REPLAY_KEY])
                 if replay.call_ids or replay.text.strip() != plain["content"].strip():
                     raise ValueError("OpenAI text evidence does not match its transcript.")
-                inputs.extend(replay.items() if replay.model == self.active_model else [plain])
-            else:
-                inputs.append(plain)
+                if replay.model == self.active_model:
+                    start = len(inputs)
+                    inputs.extend(replay.items())
+                    replay_fallbacks.append((start, len(inputs), [plain]))
+                    continue
+            inputs.append(plain)
         inputs, estimate = self._project_attachments(inputs)
-        payload = (self._request(inputs) if estimate is None else
-                   self._request(inputs, attachment_estimate=estimate))
+        payload = self._request(inputs, attachment_estimate=estimate, replay_fallbacks=replay_fallbacks)
         result = normalize_text_response(payload)
         if not result.completion.incomplete:
             result = CompletionText(result, openai_response=self._replay(payload))
@@ -731,7 +733,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
     def _request(self, inputs: list[dict], *, tools: list[dict] | None = None,
                  attachment_estimate: int | None = None, count_only: bool = False,
                  image_generation: bool = False, request_phase: str | None = None,
-                 source_messages=None, projection_token=None, title_runner=None) -> dict:
+                 source_messages=None, projection_token=None, title_runner=None, replay_fallbacks=()) -> dict:
         title = title_runner is not None
         projection = projection_token is not None
         with self._lock:
@@ -751,9 +753,17 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             import openai
         except ImportError:
             raise CloudInferenceError("The OpenAI SDK is missing from this runtime.", code=CloudErrorCode.PROVIDER_UNAVAILABLE) from None
-        from app.conversation.cloud_attachments import credential_safe_inputs
-        if not credential_safe_inputs(inputs, active_key=api_key):
-            raise CloudInferenceError(CLOUD_INPUT_BLOCKED, code=CloudErrorCode.CREDENTIALS_IN_INPUT)
+        from app.conversation.cloud_attachments import screen_cloud_inputs
+        screened, blocked = screen_cloud_inputs(inputs, replay_fallbacks, active_key=api_key)
+        if screened is not inputs:
+            # Use a full stateless request. An incremental continuation could
+            # reference the very provider items omitted from this request.
+            source_messages = None
+            inputs = screened
+        if blocked:
+            error = CloudInferenceError(CLOUD_INPUT_BLOCKED, code=CloudErrorCode.CREDENTIALS_IN_INPUT)
+            error.completion = CompletionMetadata(finish_reason="error", credential_block_source=blocked)
+            raise error
         with self._lock:
             self._ensure_open()
             if recipient != self.processing_recipient() or pacer is not self._rate_pacer:
@@ -860,7 +870,8 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         websocket_signature = None
         incremental_input = None
         previous_response_id = None
-        if body["stream"] and tools is not None and attachment_estimate is None and not image_generation:
+        if (body["stream"] and tools is not None and source_messages is not None
+                and attachment_estimate is None and not image_generation):
             with self._lock:
                 if recipient != self.processing_recipient():
                     raise recipient_changed()
@@ -1315,14 +1326,16 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         tools = responses_function_tools(bounded_definitions(definitions, level))
         # Settled history is validated with the original schema, never narrowed
         # retroactively by the current generation-only bounds.
-        inputs = responses_input(messages, definitions, model_id=self.active_model)
+        replay_fallbacks = []
+        inputs = responses_input(messages, definitions, model_id=self.active_model, replay_fallbacks=replay_fallbacks)
         inputs, estimate = self._project_attachments(inputs)
         from app.inference.local_images import has_image_inputs
         if has_image_inputs(messages):
             estimate = self.count_image_message_tokens(messages)
         previous_ids = {item["call_id"] for item in inputs if item.get("type") == "function_call"}
         try:
-            payload = self._request(inputs, tools=tools, attachment_estimate=estimate, source_messages=messages)
+            payload = self._request(inputs, tools=tools, attachment_estimate=estimate, source_messages=messages,
+                                    replay_fallbacks=replay_fallbacks)
         except IncompleteResponseError as exc:
             return ModelResponse.failure(ModelProtocolFailureCode.STREAM_INTERRUPTED,
                 "The OpenAI stream ended before a validated terminal response.").model_copy(

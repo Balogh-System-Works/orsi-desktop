@@ -2,7 +2,7 @@
 import json
 from typing import get_args
 
-from app.inference.completion import CompletionMetadata, ResponseFailureReason, ToolStop
+from app.inference.completion import CompletionMetadata, CredentialBlockSource, ResponseFailureReason, ToolStop
 from app.inference.openai_metrics import safe_metrics_event
 
 _FINISHES = {"stop", "tool_calls", "length", "content_filter", "cancelled", "error", "refusal",
@@ -54,6 +54,9 @@ def request_report(completion: CompletionMetadata, history=()):
         if final["finish_reason"] in {"agent_task_unfinished", "agent_recovery_stop", "agent_budget_limit"}:
             final["finish_reason"] = None  # The original provider finish may be absent from older records.
     turn = {"local_stop_reason": summary["local_stop_reason"]}
+    source = _label(completion.credential_block_source, get_args(CredentialBlockSource))
+    if source:
+        turn["credential_block_source"] = source
     if isinstance(completion.tool_stop, ToolStop):
         # Validate a fresh mapping even for model_copy updates that skipped validation.
         try:
