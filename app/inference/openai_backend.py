@@ -120,6 +120,16 @@ def _stream_error_diagnostic(code, *, default: ResponseFailureReason = "provider
     return default, "unrecognized"
 
 
+def _retryable_failed_reply(payload):
+    # Keep any reported usage on its original request. A failed terminal
+    # may echo private reasoning, but never retry past a message or tool.
+    output = payload.get("output")
+    return (payload.get("status") == "failed" and payload.get("usage") is None
+            and _STREAM_ERROR_REASONS.get(_error_code(payload)) == "provider_unavailable"
+            and isinstance(output, list)
+            and all(isinstance(item, dict) and item.get("type") == "reasoning" for item in output))
+
+
 class _ResponsePayload(dict):
     """Bind replay to the requested profile even when an alias resolves to a snapshot."""
     def __init__(self, payload, requested_model, request_metrics=None, *, request_phase=None, observed_function_call=None):
@@ -982,7 +992,8 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                 log.warning("OpenAI failed response: category=%s code=%s", failure_reason, safe_code)
                 record_stream_failure(log, state, origin="provider_terminal", reason=failure_reason, code=safe_code)
                 if (state.partial_text or terminal_recovery
-                        or failure_reason == "provider_unavailable" and state.observed_function_call):
+                        or failure_reason == "provider_unavailable" and
+                        (state.observed_function_call or payload.get("usage") is None)):
                     raise state.interrupted(failure_reason=failure_reason)
                 raise _provider_error(None, _error_code(payload))
             pacer.settle(reservation, _token_usage(payload))
@@ -1008,15 +1019,15 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                     or not payload["id"] or payload.get("status") not in ("completed", "incomplete", "failed")):
                 raise StreamProtocolError("invalid_terminal")
             measurement.observe(state)
-            return finish(payload)
+            return payload
 
         async def stream_response(client):
-            nonlocal state, stream_opened, terminal_recovery
-            retried = False
+            nonlocal state, terminal_recovery
             allow_extensions = (phase == "reply" and not projection
                                 and all(tool.get("type") == "function" for tool in tools or ()))
-            while True:
-                use_terminal = False
+
+            async def read_stream():
+                nonlocal stream_opened
                 stream = await open_response(client, body)
                 stream_opened = True
                 report_activity(activity, "Generating image…" if image_generation else "Generating response…")
@@ -1026,7 +1037,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                             payload = state.accept(event, allow_extensions=allow_extensions)
                             measurement.observe(state)
                             if payload is not None:
-                                return finish(payload)
+                                return payload
                 except (openai.APIStatusError, openai.APIConnectionError, openai.APIResponseValidationError):
                     raise
                 except openai.APIError as exc:
@@ -1034,27 +1045,39 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                     failure_reason, safe_code = _stream_error_diagnostic(_error_code(exc.body))
                     log.warning("OpenAI SDK stream error: category=%s code=%s", failure_reason, safe_code)
                     record_stream_failure(log, state, origin="sdk_envelope", reason=failure_reason, code=safe_code)
-                    if (projection or phase != "reply" or failure_reason != "provider_unavailable"
-                            or not state.only_empty_lifecycle_events or not attempts.can_retry):
+                    if (not allow_extensions or failure_reason != "provider_unavailable"
+                            or not state.only_private_progress or not attempts.can_retry):
                         raise state.interrupted(failure_reason=failure_reason) from None
                 else:
                     # Exhaust the current stream before paying for another reply.
                     # Only a clean EOF without text or a call can use this fallback.
-                    if not state.skipped_extension or not state.awaiting_output:
+                    if not state.skipped_extension or not state.only_private_progress:
                         raise state.interrupted()
                     if not tools or not attempts.can_retry:
                         raise state.interrupted(failure_reason="unsupported_event")
                     record_stream_failure(log, state, reason="unsupported_event")
-                    use_terminal = True
+                return None  # The failed attempt produced no usable output.
 
-                # Start a fresh generation with the same input and local diagnostic ID.
-                # The HTTP hook admits it separately against the API rate budget.
+            retried = False
+            while True:
+                if terminal_recovery:
+                    report_activity(activity, "Requesting the complete cloud reply…")
+                    payload = await terminal_response(client, {**body, "stream": False})
+                else:
+                    payload = await read_stream()
+                if payload is not None:
+                    if not (allow_extensions and attempts.can_retry
+                            and (terminal_recovery or state.only_private_progress)
+                            and _retryable_failed_reply(payload)):
+                        return finish(payload)
+                    record_stream_failure(log, state, origin="provider_terminal",
+                                          reason="provider_unavailable", code=_error_code(payload))
+
+                # All sends share the same deadline, retry counter and settled
+                # input. After private progress, avoid repeating a long stream.
+                terminal_recovery = terminal_recovery or retried or state.skipped_extension or bool(state.items)
                 await wait_for_retry({})
                 state = new_stream_state(state.observer)
-                if use_terminal or retried:
-                    terminal_recovery = True
-                    report_activity(activity, "Requesting the complete cloud reply…")
-                    return await terminal_response(client, {**body, "stream": False})
                 retried = True
 
         async def request():
@@ -1172,7 +1195,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                     runner.http_client.event_hooks["response"] = [observe_headers]
                     client = runner.client
                     if not body["stream"]:
-                        return await terminal_response(client, body)
+                        return finish(await terminal_response(client, body))
                     return await stream_response(client)
             except asyncio.CancelledError:
                 raise state.interrupted("cancelled") from None

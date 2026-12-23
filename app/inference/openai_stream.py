@@ -51,8 +51,7 @@ class ResponsesStreamState:
         self.observed_function_call = False
         self.sequence = -1
         self.events = 0
-        self._empty_lifecycle_events = 0
-        self._output_snapshot = False
+        self._output_seen = False
         self.skipped_extension = False
         self.bytes = 0
         self.chars = 0
@@ -69,12 +68,14 @@ class ResponsesStreamState:
         return "".join(self.refusals or self.texts) or None
 
     @property
-    def only_empty_lifecycle_events(self):
-        return self.started and self.events == self._empty_lifecycle_events
+    def only_private_progress(self):
+        # A reasoning item is never published or dispatched. A message or a
+        # function call belongs to the caller's interruption handling instead.
+        return self.awaiting_output and all(item["type"] == "reasoning" for item in self.items.values())
 
     @property
     def awaiting_output(self):
-        return (self.started and not self._output_snapshot and not self.parts
+        return (self.started and not self._output_seen and not self.parts
                 and not self.chars and not self.observed_function_call)
 
     def publish(self, *, force=False):
@@ -122,10 +123,8 @@ class ResponsesStreamState:
                     or not payload["id"]):
                 raise StreamProtocolError("invalid_identity")
             self.started, self.identity = True, payload["id"]
-            if payload.get("status") in ("queued", "in_progress") and payload.get("output") == []:
-                self._empty_lifecycle_events += 1
-            else:
-                self._output_snapshot = True
+            if payload.get("status") not in ("queued", "in_progress") or payload.get("output") != []:
+                self._output_seen = True
             self.publish(force=True)
             return None
         if not self.started:
@@ -146,10 +145,8 @@ class ResponsesStreamState:
                 self.queued = True
             else:
                 self.active = True
-            if payload.get("output") == []:
-                self._empty_lifecycle_events += 1
-            else:
-                self._output_snapshot = True
+            if payload.get("output") != []:
+                self._output_seen = True
             return None
         if kind in _TERMINALS:
             payload = value.get("response")
@@ -212,7 +209,10 @@ class ResponsesStreamState:
                 raise StreamProtocolError("invalid_output_item")
             from app.runtime.activity import report_activity
             report_activity(self.activity, "Generating image…")
-        elif kind not in _PASSIVE:
+        elif kind in _PASSIVE:
+            if not kind.startswith("response.reasoning_"):
+                self._output_seen = True
+        else:
             # Unknown events can accompany private reasoning. Count their bytes
             # and sequence, but never use their contents for preview or dispatch.
             # Known events from unsupported APIs have no fingerprint and fail.

@@ -225,7 +225,7 @@ def test_dispatch_receipt_failure_prevents_execution_and_continuation(monkeypatc
 
     def unavailable_dispatch(identity):
         receipt = original_factory(identity)
-        receipt.start_tool = Mock(side_effect=RunStateUnavailable("The dispatch receipt could not be saved."))
+        receipt.start_tools = Mock(side_effect=RunStateUnavailable("The dispatch receipt could not be saved."))
         return receipt
 
     monkeypatch.setattr(runtime, "_run_store_factory", unavailable_dispatch)

@@ -67,7 +67,7 @@ def test_reproduced_21_call_pattern_fits_current_capacity_and_preserves_profile(
     clock, requests, sent = Clock(), [], []
     token_inputs = [5699, 6565, 7484, 8404, 9199, 9985, 10802, 12146, 12910, 13211,
         13844, 15616, 15912, 16178, 16705, 18645, 20605, 22602, 23599, 23773, 24006]
-    settings = load_cloud_config().model_copy(update={"rate_limits": limits()})
+    settings = load_cloud_config().model_copy(update={"default_model": "gpt-6-luna", "rate_limits": limits()})
     def handle(request):
         requests.append(json.loads(request.content))
         # Admission never overspends the minute budget, including reply space.
@@ -110,7 +110,7 @@ def test_server_reset_header_delays_the_next_wire_request(make_engine, resource,
 
 def test_32_step_agent_finishes_after_rate_waits_without_repeating_tools(make_engine, tmp_path):
     clock, requests = Clock(), []
-    settings = load_cloud_config().model_copy(update={"rate_limits": limits()})
+    settings = load_cloud_config().model_copy(update={"default_model": "gpt-6-luna", "rate_limits": limits()})
     def handle(request):
         requests.append(json.loads(request.content))
         index = len(requests)

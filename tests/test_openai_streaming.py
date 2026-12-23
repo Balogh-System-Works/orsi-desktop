@@ -501,6 +501,63 @@ def test_three_interrupted_streams_with_oversized_replacements_keep_all_receipts
         service.shutdown()
 
 
+def interrupted_reasoning():
+    frames = reasoning_extension(response())[:4]
+    return streaming_response(Stream([*frames, {**frames[-1], "sequence_number": 4}, early_provider_error()[-1]]))
+
+
+def test_late_server_error_recovers_after_three_tool_repairs(make_engine, tmp_path, caplog):
+    from app.capabilities.contracts import CapabilityErrorCode, CapabilityExecutionError
+    from tests.test_agent_runtime import EchoCapability
+
+    class Probe(EchoCapability):
+        max_calls_per_batch = 5
+
+        def execute(self, arguments, context):
+            output = super().execute(arguments, context)
+            if int(arguments.value) <= 40:
+                raise CapabilityExecutionError(CapabilityErrorCode.NOT_FOUND, "Synthetic miss")
+            return output
+
+    requests, proposed = [], []
+
+    def handle(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        step = len(requests)
+        if step in (14, 16, 20):
+            call = function(definition, {"value": "discarded"}, call_id=f"lost_{step}")
+            frames = events(response(output=[call]), terminal=False)[:-1]
+            return streaming_response(Stream([*frames, early_provider_error()[-1]]))
+        if step == 22:
+            return interrupted_reasoning()
+        if step == 23:
+            return httpx.Response(200, json=response("Finished.", id="resp_done"))
+        count = 1 if step in (15, 17, 21) else 5 if step <= 9 else 4
+        calls = []
+        for _ in range(count):
+            value = str(len(proposed) + 1)
+            proposed.append(value)
+            calls.append(function(definition, {"value": value}, call_id="call_" + value))
+        return sse_response(response(id=f"resp_{step}", output=calls))
+
+    runtime, _, probe, _, _ = build_runtime(tmp_path, [], capability=Probe(), model=make_engine(handle))
+    definition = runtime.registry.model_definitions()[0]
+    try:
+        result = run(runtime, tmp_path)
+        assert result.status == AgentRunStatus.COMPLETED and result.assistant_text == "Finished."
+        assert result.output_repairs == 3 and result.model_requests == 22
+        assert result.completion.request_metrics.attempts == 2 and len(requests) == 23
+        assert requests[-1] == {**requests[-2], "stream": False}
+        assert len(result.settled_calls) == len(proposed) == 72 and probe.values == proposed
+        assert sum(not call.result.success for call in result.settled_calls) == 40
+        assert [item["call_id"] for item in requests[-1]["input"]
+                if item.get("type") == "function_call_output"] == ["call_" + v for v in proposed]
+        assert "PRIVATE-DATA" not in json.dumps(requests) + caplog.text
+    finally:
+        runtime.shutdown()
+
+
 def test_concurrent_replies_retry_independently_without_repeating_tools(make_engine, tmp_path):
     from app.inference.openai_rate_limits import OpenAIRatePacer
 
@@ -521,8 +578,12 @@ def test_concurrent_replies_retry_independently_without_repeating_tools(make_eng
                 function(definition, {"value": job}, call_id="call_" + job)]))
         if len(history) == 2:
             together.wait()  # All six tools have settled before any continuation succeeds.
+        if len(history) == 1 + int(job[-1]) and int(job[-1]) % 2:
+            return interrupted_reasoning()
         if len(history) <= 1 + int(job[-1]):
             return httpx.Response(503, json={"error": {"code": "server_error"}}, headers={"retry-after-ms": "1"})
+        if not body["stream"]:
+            return httpx.Response(200, json=response("Done " + job, id="resp_" + job))
         return streaming_response(Stream(reasoning_extension(response("Done " + job, id="resp_" + job))))
 
     workers = {}
@@ -546,7 +607,8 @@ def test_concurrent_replies_retry_independently_without_repeating_tools(make_eng
                 assert capability.values == [job] and result.capability_calls == len(result.settled_calls) == 1
                 retries = int(job[-1])
                 assert result.completion.request_metrics.attempts == retries + 1
-                assert calls[job][1:] == [calls[job][1]] * (retries + 1)
+                assert calls[job][1:-1] == [calls[job][1]] * retries
+                assert calls[job][-1] == {**calls[job][1], "stream": retries % 2 == 0}
                 items = calls[job][1]["input"]
                 assert collision not in json.dumps(items)
                 assert [item["encrypted_content"] for item in items if item.get("type") == "reasoning"] == (
@@ -822,13 +884,13 @@ def test_sdk_error_envelope_after_two_events_is_not_misreported_as_decoding_fail
     assert f"category={expected}" in caplog.text and '"events": 2' in caplog.text and '"sequence": 1' in caplog.text
     assert "private-provider-message" not in caplog.text and "private-param" not in caplog.text
     assert not any(part in caplog.text for part in ("private-unknown-code", "invalid-code-type", "private-terminal-body"))
-    assert completion.request_metrics.attempts == (3 if code == "server_error" else 1)
+    assert completion.request_metrics.attempts == (4 if code == "server_error" else 1)
     assert len(streams) == (2 if code == "server_error" else 1)
     assert all(stream.closed.is_set() for stream in streams)
 
 
-@pytest.mark.parametrize("output", ["text", "function_call", "reasoning", "snapshot", "no_creation"])
-def test_provider_internal_error_retries_only_after_empty_lifecycle_events(make_engine, output):
+@pytest.mark.parametrize("output", ["text", "function_call", "message_start", "snapshot", "no_creation"])
+def test_provider_internal_error_never_retries_ambiguous_or_public_output(make_engine, output):
     definition = capability_definition()
     values = early_provider_error()
     if output == "snapshot":
@@ -838,8 +900,8 @@ def test_provider_internal_error_retries_only_after_empty_lifecycle_events(make_
     else:
         if output == "function_call":
             payload = response(output=[function(definition)])
-        elif output == "reasoning":
-            payload = response(output=[{"type": "reasoning", "id": "rs_test", "summary": []}])
+        elif output == "message_start":
+            payload = response(output=[{**response()["output"][0], "content": []}])
         else:
             payload = response("Partial answer.")
         values = [*events(payload, terminal=False), values[-1]]
