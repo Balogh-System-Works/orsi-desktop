@@ -65,7 +65,7 @@ _FAILURE_MESSAGES = {
     "provider_context_overflow": "The cloud provider reported that the request exceeds its context limit.",
     "provider_authentication": "The cloud provider rejected authentication during streaming.",
     "provider_permission": "The cloud provider rejected access to the request or model during streaming.",
-    "provider_unavailable": "The cloud provider reported an internal error during streaming. Try again later.",
+    "provider_unavailable": "The cloud provider could not complete the request. Try again later.",
     "provider_bad_request": "The cloud provider rejected the request during streaming.",
     "sdk_response_validation": "The cloud response did not match the SDK's expected format.",
 }

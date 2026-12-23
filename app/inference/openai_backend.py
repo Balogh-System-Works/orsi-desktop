@@ -41,6 +41,7 @@ from app.inference.openai_context import (
 )
 from app.inference.openai_metrics import RequestMeasurement, record_request_metrics
 from app.inference.openai_rate_limits import OpenAIRatePacer
+from app.inference.reply_retries import ReplyAttempts, reply_attempts, retry_delay
 from app.settings.model_capabilities import CHAT_CONTRACTS
 from app.settings.openai_cloud import OpenAIAccountRateLimits, OpenAICloudConfig, OpenAIModelCatalog
 from app.state.storage import JsonStore
@@ -51,7 +52,6 @@ from app.inference.attachments import AttachmentError, has_attachments, attachme
 log = logging.getLogger(__name__)
 _MAX_TEXT_CHARS = 1_000_000
 _MAX_TERMINAL_RESPONSE_BYTES = 64 * 1024 * 1024
-_EARLY_STREAM_RETRY_DELAY = 0.5
 _CONTEXT_ERROR_CODES = {"context_length_exceeded", "context_window_exceeded", "input_too_long"}
 _QUOTA_ERROR_CODES = {"insufficient_quota", "billing_hard_limit_reached", "billing_not_active"}
 _STREAM_ERROR_REASONS = {
@@ -166,9 +166,9 @@ def _provider_error(status: int | None, code: str | None) -> CloudInferenceError
         kind, message, retryable, fallback = CloudErrorCode.CONTEXT_OVERFLOW, "The OpenAI request exceeds the model's context limit.", False, False
     elif code in _QUOTA_ERROR_CODES or status == 402:
         kind, message, retryable, fallback = CloudErrorCode.QUOTA, "OpenAI API quota or billing is unavailable. Check the API account.", False, False
-    elif status == 401:
+    elif status == 401 or code == "invalid_api_key":
         kind, message, retryable, fallback = CloudErrorCode.AUTHENTICATION, "The OpenAI API key was rejected. Enter a valid session key.", False, False
-    elif status == 403:
+    elif status == 403 or code == "permission_denied":
         kind, message, retryable, fallback = CloudErrorCode.PERMISSION, CLOUD_ACCESS_DENIED, False, False
     elif status == 429:
         kind, message, retryable, fallback = CloudErrorCode.RATE_LIMIT, "OpenAI rate limits were reached. Try again later.", True, True
@@ -612,8 +612,10 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         # Only called inside runner.run, which serializes requests and their hooks.
         if runner.client is None:
             runner.http_client = private_http_client(sdk, event_hooks={})
+            # Only the reply loop may retry. SDK retries would multiply the
+            # allowance and could also repeat unrelated operations.
             runner.client = private_sdk_client(sdk, api_key=api_key, base_url=self.config.base_url,
-                timeout=self.config.timeout_seconds, max_retries=self.config.max_retries,
+                timeout=self.config.timeout_seconds, max_retries=0,
                 http_client=runner.http_client)
         return runner.client
 
@@ -665,8 +667,6 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                 client = self._ensure_http_client(runner, openai, api_key)
                 # Replace both chat hooks, including rate accounting, for this upload.
                 runner.http_client.event_hooks = {"request": [openai_wire_guard(api_key), guard_recipient]}
-                if client.max_retries:
-                    client = client.with_options(max_retries=0)
                 upload = asyncio.create_task(client.audio.transcriptions.create(
                     model=GPT_TRANSCRIBE, file=("recording.wav", wav, "audio/wav"), timeout=30))
                 try:
@@ -889,6 +889,8 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                         source_messages, definitions, profile.id, previous_response_id,
                     )
         measurement = RequestMeasurement()
+        attempts = (reply_attempts(self.config.max_retries) if phase == "reply" and not projection and not count_only
+                    else ReplyAttempts(max_retries=0))
         stream_opened = False
         reservation = None
         admission_error = None
@@ -908,21 +910,53 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                 except CloudInferenceError as exc:
                     admission_error = exc
                     raise
+            if cancellation is not None and cancellation.is_cancelled:
+                raise asyncio.CancelledError
+            if recipient != self.processing_recipient():
+                admission_error = recipient_changed()
+                raise admission_error
+            attempts.sent += 1
             await measurement.request_hook(request)
 
-        async def no_quota_retry(response):
+        async def observe_headers(response):
             pacer.settle(reservation)
             pacer.observe(profile.id, response.headers)
-            # The SDK's public response hook runs before status retry handling.
-            # Quota is permanent even though its HTTP status can be 429.
-            if response.status_code == 429:
-                await response.aread()
+
+        async def wait_for_retry(headers):
+            nonlocal reservation
+            pacer.settle(reservation)
+            reservation = None
+            report_activity(activity, f"Retrying the cloud response ({attempts.sent}/{attempts.max_retries})…")
+            await asyncio.sleep(retry_delay(attempts.sent, headers))
+
+        async def open_response(client, request_body):
+            import httpx
+
+            # Retry only the generation request, before consuming any output.
+            # The same immutable input includes all previously settled results.
+            while True:
+                if cancellation is not None and cancellation.is_cancelled:
+                    raise state.interrupted("cancelled")
                 try:
-                    code = _error_code(response.json())
-                except ValueError:
-                    code = None
-                if code in _QUOTA_ERROR_CODES:
-                    response.headers["x-should-retry"] = "false"
+                    if request_body["stream"]:
+                        return await client.responses.create(**request_body)
+                    return await client.post("/responses", cast_to=httpx.Response, body=request_body, stream=True)
+                except openai.APIStatusError as exc:
+                    headers = exc.response.headers
+                    code = _error_code(exc.body)
+                    error = _provider_error(exc.status_code, code)
+                    if not error.retryable or headers.get("x-should-retry") == "false" or not attempts.can_retry:
+                        raise
+                    reason = "provider_rate_limit" if error.code == CloudErrorCode.RATE_LIMIT else "provider_unavailable"
+                    record_stream_failure(log, state, origin="http_response", reason=reason,
+                                          code=code, http_status=exc.status_code)
+                except openai.APIConnectionError as exc:
+                    # The SDK also wraps local hook failures as connection errors.
+                    if (admission_error is not None or not attempts.can_retry
+                            or not isinstance(exc.__cause__, httpx.RequestError)):
+                        raise
+                    headers = {}
+                await wait_for_retry(headers)
 
         terminal_usage = terminal_tier = terminal_model = terminal_failure = None
         terminal_recovery = False
@@ -944,10 +978,8 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             return payload
 
         async def terminal_response(client, request_body):
-            import httpx
-
             # Read raw HTTP bytes with the same size bound as image replies.
-            response = await client.post("/responses", cast_to=httpx.Response, body=request_body, stream=True)
+            response = await open_response(client, request_body)
             data = bytearray()
             try:
                 async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
@@ -968,13 +1000,11 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             return finish(payload)
 
         async def stream_response(client):
-            nonlocal state, stream_opened, reservation, terminal_recovery
+            nonlocal state, stream_opened, terminal_recovery
             retried = False
             while True:
                 use_terminal = False
-                if cancellation is not None and cancellation.is_cancelled:
-                    raise state.interrupted("cancelled")
-                stream = await client.responses.create(**body)
+                stream = await open_response(client, body)
                 stream_opened = True
                 report_activity(activity, "Generating image…" if image_generation else "Generating response…")
                 try:
@@ -989,7 +1019,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                 except StreamProtocolError as exc:
                     if (exc.failure_reason != "unsupported_event" or phase != "reply"
                             or not tools or any(tool.get("type") != "function" for tool in tools)
-                            or not state.unknown_event_before_output):
+                            or not state.unknown_event_before_output or not attempts.can_retry):
                         raise
                     # An additive stream event can be unfamiliar to this SDK.
                     # Discard this stream and validate a fresh complete reply.
@@ -1001,27 +1031,19 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                     log.warning("OpenAI SDK stream error: category=%s code=%s", failure_reason, safe_code)
                     record_stream_failure(log, state, origin="sdk_envelope", reason=failure_reason, code=safe_code)
                     if (projection or phase != "reply" or failure_reason != "provider_unavailable"
-                            or not state.only_empty_lifecycle_events):
+                            or not state.only_empty_lifecycle_events or not attempts.can_retry):
                         raise state.interrupted(failure_reason=failure_reason) from None
                 else:
                     raise state.interrupted()
 
                 # Start a fresh generation with the same input and local diagnostic ID.
                 # The HTTP hook admits it separately against the API rate budget.
-                pacer.settle(reservation)
-                reservation = None
-                if client.max_retries:
-                    client = client.with_options(max_retries=0)
+                await wait_for_retry({})
+                state = new_stream_state(state.observer)
                 if use_terminal or retried:
                     terminal_recovery = True
                     report_activity(activity, "Requesting the complete cloud reply…")
-                    if cancellation is not None and cancellation.is_cancelled:
-                        raise state.interrupted("cancelled")
-                    state = new_stream_state(state.observer)
                     return await terminal_response(client, {**body, "stream": False})
-                report_activity(activity, "Retrying the cloud response…")
-                await asyncio.sleep(_EARLY_STREAM_RETRY_DELAY)
-                state = new_stream_state(state.observer)
                 retried = True
 
         async def request():
@@ -1030,7 +1052,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             import httpx
             measurement.start()
             try:
-                # One deadline includes connection, SDK backoff and stream reads.
+                # One deadline includes connection, retry backoff and stream reads.
                 timeout = min(12, self.config.timeout_seconds) if projection else self.config.timeout_seconds
                 async with asyncio.timeout(timeout):
                     if cancellation is not None and cancellation.is_cancelled:
@@ -1056,6 +1078,7 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                                 separators=(",", ":"), allow_nan=False,
                             ).encode("utf-8")).hexdigest()
                             measurement.attempts += 1
+                            attempts.sent += 1
                             report_activity(activity, "Generating response…")
                             try:
                                 payload = await asyncio.to_thread(
@@ -1092,30 +1115,14 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                         # so base64 bytes cannot be treated as text tokens.
                         report_activity(activity, "Checking cloud attachment context…")
                         count_reservation = await pacer.acquire(profile.id, 1, activity=activity)
-                        count_attempts = 0
                         async def count_request(request):
-                            nonlocal count_attempts, count_reservation, admission_error
+                            nonlocal admission_error
                             if recipient != self.processing_recipient():
                                 admission_error = recipient_changed()
                                 raise admission_error
-                            if count_attempts:
-                                try:
-                                    count_reservation = await pacer.acquire(profile.id, 1, activity=activity)
-                                except CloudInferenceError as exc:
-                                    admission_error = exc
-                                    raise
-                            count_attempts += 1
                         async def count_headers(response):
                             pacer.settle(count_reservation, TokenUsage(input_tokens=0, output_tokens=0, total_tokens=0))
                             pacer.observe(profile.id, response.headers)
-                            if response.status_code == 429:
-                                await response.aread()
-                                try:
-                                    code = _error_code(response.json())
-                                except ValueError:
-                                    code = None
-                                if code in _QUOTA_ERROR_CODES:
-                                    response.headers["x-should-retry"] = "false"
                         runner.http_client.event_hooks["request"] = [wire_guard, count_request]
                         runner.http_client.event_hooks["response"] = [count_headers]
                         try:
@@ -1151,13 +1158,8 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                         reservation = await pacer.acquire(profile.id, estimated_input + 256 + body["max_output_tokens"],
                             activity=activity)
                     runner.http_client.event_hooks["request"] = [wire_guard, request_hook]
-                    runner.http_client.event_hooks["response"] = [no_quota_retry]
-                    if image_generation and runner.image_client is None:
-                        runner.image_client = private_sdk_client(openai, api_key=api_key, base_url=self.config.base_url,
-                            timeout=self.config.timeout_seconds, max_retries=0, http_client=runner.http_client)
-                    client = runner.image_client if image_generation else runner.client
-                    if projection and client.max_retries:
-                        client = client.with_options(max_retries=0)
+                    runner.http_client.event_hooks["response"] = [observe_headers]
+                    client = runner.client
                     if not body["stream"]:
                         return await terminal_response(client, body)
                     return await stream_response(client)

@@ -5,7 +5,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
-from threading import Event
+from threading import Barrier, Event
 from time import monotonic
 
 import httpx
@@ -253,7 +253,7 @@ def test_unknown_early_event_requests_one_complete_reply_from_settled_context(
         requests.append(json.loads(request.content))
         if not requests[-1]["stream"]:
             if terminal_outcome == "http-error":
-                return httpx.Response(500, json={"error": {"code": "server_error"}})
+                return httpx.Response(500, json={"error": {"code": "server_error"}}, headers={"retry-after-ms": "1"})
             return httpx.Response(200, json=terminal)
         stream = Stream(replies.pop(0))
         streams.append(stream)
@@ -279,14 +279,15 @@ def test_unknown_early_event_requests_one_complete_reply_from_settled_context(
         expected = AgentRunStatus.COMPLETED if terminal_valid else AgentRunStatus.INCOMPLETE
         assert result.status == expected
         assert capability.values == (["previous", "replacement"] if terminal_valid else ["previous"])
-        assert len(requests) == (4 if terminal_valid else 3)
+        attempts = 4 if terminal_outcome == "http-error" else 2
+        assert len(requests) == 1 + attempts + int(terminal_valid)
         assert requests[2] == {**requests[1], "stream": False}
         assert [item["call_id"] for item in requests[2]["input"]
                 if item.get("type") == "function_call_output"] == ["call_previous"]
         assert "DISCARDED_PROVIDER_PAYLOAD" not in json.dumps(requests[2])
         assert "DISCARDED_PROVIDER_PAYLOAD" not in caplog.text and "response.private-future-event" not in caplog.text
         assert "unsupported_event" in caplog.text and "event_fingerprint" in caplog.text
-        assert result.completion_history[1].request_metrics.attempts == 2
+        assert result.completion_history[1].request_metrics.attempts == attempts
         assert all(stream.closed.is_set() for stream in streams)
     finally:
         runtime.shutdown()
@@ -434,14 +435,68 @@ def test_three_interrupted_streams_with_oversized_replacements_keep_all_receipts
         service.shutdown()
 
 
-def test_failed_http_continuation_retains_the_attempt_and_settled_tool(make_engine, tmp_path, caplog):
+def test_concurrent_replies_retry_independently_without_repeating_tools(make_engine, tmp_path):
+    from app.inference.openai_rate_limits import OpenAIRatePacer
+
+    pacer = OpenAIRatePacer({})
+    calls = {f"job-{i}": [] for i in range(6)}
+    together = Barrier(len(calls), timeout=10)
+
+    def handle(request):
+        body = json.loads(request.content)
+        job = next(item["content"] for item in body["input"] if item.get("role") == "user")
+        history = calls[job]
+        history.append(body)
+        if len(history) == 1:
+            return sse_response(response(output=[function(definition, {"value": job}, call_id="call_" + job)]))
+        if len(history) == 2:
+            together.wait()  # All six tools have settled before any continuation succeeds.
+        if len(history) <= 1 + int(job[-1]):
+            return httpx.Response(503, json={"error": {"code": "server_error"}}, headers={"retry-after-ms": "1"})
+        return sse_response(response("Done " + job, id="resp_" + job))
+
+    workers = {}
+    try:
+        for job in calls:
+            root = tmp_path / job
+            root.mkdir()
+            engine = make_engine(handle)
+            engine._rate_pacer = pacer
+            runtime, _, capability, _, _ = build_runtime(root, [], model=engine)
+            workers[job] = runtime, capability
+        definition = runtime.registry.model_definitions()[0]
+        with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+            futures = {job: pool.submit(runtime.run, [{"role": "user", "content": job}],
+                session_id=job, turn_id=job, portable_root=tmp_path / job)
+                for job, (runtime, _) in workers.items()}
+            for job, future in futures.items():
+                result = future.result(timeout=20)
+                _, capability = workers[job]
+                assert result.status == AgentRunStatus.COMPLETED and result.assistant_text == "Done " + job
+                assert capability.values == [job] and result.capability_calls == len(result.settled_calls) == 1
+                retries = int(job[-1])
+                assert result.completion.request_metrics.attempts == retries + 1
+                assert calls[job][1:] == [calls[job][1]] * (retries + 1)
+                assert [item["call_id"] for item in calls[job][1]["input"]
+                        if item.get("type") == "function_call_output"] == ["call_" + job]
+        assert len(pacer.budgets["gpt-6-luna"].ledger) == sum(map(len, calls.values()))
+    finally:
+        for runtime, _ in workers.values():
+            runtime.shutdown()
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_failed_http_continuation_retains_the_attempt_and_settled_tool(make_engine, tmp_path, caplog, disconnect):
     calls = []
 
     def handle(request):
         calls.append(json.loads(request.content))
         if len(calls) == 1:
             return sse_response(response(output=[function(definition, {"value": "settled"})]))
-        return httpx.Response(500, json={"error": {"code": "server_error", "message": "private-http-error"}})
+        if disconnect and len(calls) == 3:
+            return streaming_response(Stream([], failure=httpx.ReadError))
+        return httpx.Response(500, json={"error": {"code": "server_error", "message": "private-http-error"}},
+                              headers={"retry-after-ms": "1"})
 
     engine = make_engine(handle)
     runtime, _, capability, _, _ = build_runtime(tmp_path, [], model=engine)
@@ -449,9 +504,10 @@ def test_failed_http_continuation_retains_the_attempt_and_settled_tool(make_engi
     try:
         result = run(runtime, tmp_path)
         assert result.status == AgentRunStatus.MODEL_UNAVAILABLE and capability.values == ["settled"]
-        assert len(result.settled_calls) == 1 and len(calls) == 2
-        assert [entry.request_metrics.outcome for entry in result.completion_history] == ["completed", "error"]
-        assert result.completion.request_metrics.attempts == 1 and result.completion.failure_reason == "provider_unavailable"
+        assert len(result.settled_calls) == 1 and len(calls) == 7
+        metrics = [entry.request_metrics for entry in result.completion_history]
+        assert [m.attempts for m in metrics] == ([1, 2, 4] if disconnect else [1, 6])
+        assert metrics[-1].outcome == "error" and result.completion.failure_reason == "provider_unavailable"
         assert '"http_status": 500' in caplog.text
         assert "private-http-error" not in result.message + caplog.text
     finally:
@@ -477,7 +533,7 @@ def test_stop_interrupts_pending_io_or_retry_delay_and_next_request_works(make_e
         return streaming_response(stream)
     engine = make_engine(handle, max_retries=2)
     if stage == "stream_retry":
-        engine.set_activity_observer(lambda text: waiting.set() if text == "Retrying the cloud response…" else None)
+        engine.set_activity_observer(lambda text: waiting.set() if text == "Retrying the cloud response (1/2)…" else None)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(engine.respond, MESSAGES)
         try:
@@ -521,7 +577,7 @@ def test_shutdown_and_key_replacement_release_active_request_and_owned_thread(ma
     (429, "rate_limit_exceeded", 3), (500, "server_error", 3),
     (429, "insufficient_quota", 1), (401, "invalid_api_key", 1), (400, "invalid_parameter", 1),
 ])
-def test_sdk_owns_pre_stream_retries_and_does_not_retry_permanent_errors(make_engine, status, code, expected_calls):
+def test_pre_stream_retries_skip_permanent_errors(make_engine, status, code, expected_calls):
     calls = []
     def handle(request):
         calls.append(request)

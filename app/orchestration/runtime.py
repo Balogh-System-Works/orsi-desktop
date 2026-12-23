@@ -40,6 +40,7 @@ from app.orchestration.inspection import INSPECTION_REPAIR_GUIDANCE, needs_inspe
 from app.orchestration.task_outcome import unresolved_denied_reversal
 from app.inference.openai_replay import REPLAY_KEY
 from app.inference.openai_context import InputUsageBoundary, reported_input_tokens
+from app.inference.reply_retries import ReplyAttempts
 from app.inference.tool_generation import recovery_violation, recovery_feedback
 from app.conversation.retired_office import retired_office_tool
 from app.conversation.context import capability_schema_reserve, calculate_context_budget, transcript_bytes
@@ -295,6 +296,7 @@ class AgentRuntime(ToolHost):
         semantic_corrections = 0
         catalog_corrections = 0
         transport_retry_used = context_retry_used = force_context_compaction = False
+        reconnect_attempts = None
         edit_progress = EditProgressTracker()
 
         def record_tool_correction(tool_result):
@@ -459,11 +461,12 @@ class AgentRuntime(ToolHost):
             return outcome
 
         def recover_provider_reply(reason):
-            nonlocal transport_retry_used, context_retry_used, force_context_compaction
+            nonlocal transport_retry_used, reconnect_attempts, context_retry_used, force_context_compaction
             if token.is_cancelled or getattr(self.model, "mode", None) != "cloud":
                 return False
-            if reason in _REPLY_TRANSPORT_LOSSES and not transport_retry_used:
+            if reason in _REPLY_TRANSPORT_LOSSES and not transport_retry_used and attempts.can_retry:
                 transport_retry_used = True
+                reconnect_attempts = attempts
                 report_activity(activity_observer, "Reconnecting to finish the current step…")
                 return True
             if reason in _REPLY_CONTEXT_REJECTIONS and compactor is not None and not context_retry_used:
@@ -712,18 +715,20 @@ class AgentRuntime(ToolHost):
                     requests += 1
                     report_activity(context_observer, budget)
                     remaining = max(0.001, deadline._deadline-self._timestamp()) if deadline._deadline is not None else None
-                    if text_fallback:
-                        response = self._decision.fallback(provider_messages, timeout_seconds=remaining, cancellation=token)
-                        if not response.completion.incomplete:
-                            response = self._decode_text_fallback(response, definitions)
-                    else:
-                        response = self._decision.decide(provider_messages, definitions, timeout_seconds=remaining,
-                                                        cancellation=token, recovery_level=bounded_level)
-                        if (response.kind == ModelResponseKind.PROTOCOL_FAILURE and response.protocol_failure.code
-                                == ModelProtocolFailureCode.UNSUPPORTED_CAPABILITY_CALLS):
-                            # A transport or provider error never causes this downgrade.
-                            text_fallback = True
-                            continue
+                    attempts, reconnect_attempts = reconnect_attempts or ReplyAttempts(), None
+                    with attempts.bind():
+                        if text_fallback:
+                            response = self._decision.fallback(provider_messages, timeout_seconds=remaining, cancellation=token)
+                            if not response.completion.incomplete:
+                                response = self._decode_text_fallback(response, definitions)
+                        else:
+                            response = self._decision.decide(provider_messages, definitions, timeout_seconds=remaining,
+                                                            cancellation=token, recovery_level=bounded_level)
+                            if (response.kind == ModelResponseKind.PROTOCOL_FAILURE and response.protocol_failure.code
+                                    == ModelProtocolFailureCode.UNSUPPORTED_CAPABILITY_CALLS):
+                                # A transport or provider error never causes this downgrade.
+                                text_fallback = True
+                                continue
                 except ProviderTurnFailure as error:
                     if error.completion is not None:
                         completion = error.completion

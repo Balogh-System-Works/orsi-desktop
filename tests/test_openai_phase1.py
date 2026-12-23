@@ -164,16 +164,17 @@ def sse_response(payload):
                           headers={"content-type": "text/event-stream", "x-request-id": "request-test"})
 
 
-def test_checked_in_configuration_uses_luna_and_unqualified_bounded_profiles():
+def test_checked_in_configuration_uses_sol_and_unqualified_bounded_profiles():
     settings = load_cloud_config()
     assert isinstance(settings, OpenAICloudConfig)
-    assert settings.default_model == "gpt-6-luna"
+    assert settings.default_model == "gpt-6.1-sol"
     assert settings.default_mode == "local" and not settings.fallback_to_local
-    assert settings.max_retries == 0
+    assert settings.max_retries == config().max_retries == 5
     assert all(not item.qualified for item in settings.profiles)
-    assert settings.profile(settings.default_model).effective_context_length == 1050000
-    assert settings.profile(settings.default_model).max_input_tokens == 922000
-    assert settings.profile(settings.default_model).max_output_tokens == 128000
+    luna = settings.profile("gpt-6-luna")
+    assert luna.effective_context_length == 1050000
+    assert luna.max_input_tokens == 922000
+    assert luna.max_output_tokens == 128000
     assert settings.timeout_seconds == 1800
     sol = settings.profile("gpt-6.1-sol")
     assert sol.effective_context_length == 1050000
@@ -354,7 +355,8 @@ def test_session_key_change_releases_old_client_and_close_is_terminal(monkeypatc
 def test_sdk_errors_are_classified_without_exposing_bodies_or_silently_switching_models(
         monkeypatch, caplog, status, provider_code, expected, retryable):
     payload = {"error": {"code": provider_code, "message": "private-input test-key-never-live"}}
-    engine, client, requests, _ = engine_with_transport(monkeypatch, payload, status=status)
+    engine, client, requests, _ = engine_with_transport(monkeypatch, payload, status=status,
+                                                        engine_config=config(max_retries=0))
     with caplog.at_level(logging.INFO), pytest.raises(CloudInferenceError) as failure:
         engine.respond([{"role": "user", "content": "private-input"}])
     assert failure.value.code == expected and failure.value.retryable is retryable
@@ -372,10 +374,11 @@ def test_sdk_errors_are_classified_without_exposing_bodies_or_silently_switching
 ])
 def test_connection_and_timeout_are_separate_errors(monkeypatch, exception, expected):
     engine, _, requests, _ = engine_with_transport(
-        monkeypatch, failure=lambda request: exception("private-connection-error", request=request))
+        monkeypatch, failure=lambda request: exception("private-connection-error", request=request),
+        engine_config=config(max_retries=1))
     with pytest.raises(CloudInferenceError) as failure:
         engine.respond([{"role": "user", "content": "hello"}])
-    assert failure.value.code == expected and len(requests) == 1
+    assert failure.value.code == expected and len(requests) == 2
     assert "private-connection-error" not in str(failure.value)
     engine.close()
 

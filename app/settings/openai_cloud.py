@@ -78,7 +78,7 @@ class OpenAICloudConfig(BaseModel):
     default_model: str = "gpt-6-luna"
     profiles: tuple[OpenAIModelProfile, ...] = Field(min_length=1, max_length=128)
     timeout_seconds: int = Field(90, ge=5, le=1800)
-    max_retries: int = Field(0, ge=0, le=5)
+    max_retries: int = Field(5, ge=0, le=5)
     default_mode: Literal["local", "cloud"] = "local"
     fallback_to_local: bool = False
     rate_limits: dict[str, OpenAIRateLimits] = Field(default_factory=dict)

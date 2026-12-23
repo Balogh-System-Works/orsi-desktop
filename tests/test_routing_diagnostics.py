@@ -83,7 +83,8 @@ def test_settled_edit_is_not_replayed_when_cloud_reply_fails(make_engine, tmp_pa
         requests.append(request)
         if not json.loads(request.content)["stream"]:
             assert failure == "provider_unavailable" and not payloads
-            return httpx.Response(503, json={"error": {"code": "server_error", "message": "PRIVATE-HTTP-BODY"}})
+            return httpx.Response(503, json={"error": {"code": "server_error", "message": "PRIVATE-HTTP-BODY"}},
+                                  headers={"retry-after-ms": "1"})
         stream = Stream(payloads.pop(0))
         streams.append(stream)
         return streaming_response(stream)
@@ -108,9 +109,9 @@ def test_settled_edit_is_not_replayed_when_cloud_reply_fails(make_engine, tmp_pa
         with caplog.at_level(logging.INFO):
             if failure == "provider_unavailable":
                 answer = service.run("Fix main.py.")
-                assert "Successful file operations: 1." in answer
+                assert "Tool results recorded: 1." in answer
                 assert "Earlier tool results are shown below" in answer.status_message
-                assert answer.completion.incomplete and answer.completion.request_metrics.attempts == 3
+                assert answer.completion.incomplete and answer.completion.request_metrics.attempts == 4
                 http_failure = next(r for r in records(caplog, "[stream]") if r["origin"] == "http_response")
                 assert http_failure["http_status"] == 503
                 assert "PRIVATE-HTTP-BODY" not in caplog.text
@@ -121,7 +122,7 @@ def test_settled_edit_is_not_replayed_when_cloud_reply_fails(make_engine, tmp_pa
         assert terminal["successful_calls"] == terminal["settled_calls"] == 1
         assert terminal["failure_reason"] == failure
         assert terminal["semantic_corrections"] == 0
-        request_count = 4 if failure == "provider_unavailable" else 2
+        request_count = 5 if failure == "provider_unavailable" else 2
         assert len(requests) == request_count and len(approvals) == 1
         assert target.read_bytes() == b"new\n" and all(s.closed.is_set() for s in streams)
         restored = ConversationStore(service.store.path)
@@ -129,7 +130,7 @@ def test_settled_edit_is_not_replayed_when_cloud_reply_fails(make_engine, tmp_pa
         assert restored.turns()[-1].settled_calls[0].result.success
         assert len(service.agent_runtime.executor.journal.records) == 1
         if failure == "provider_unavailable":
-            assert "Successful file operations: 1." in restored.messages()[-1]["content"]
+            assert "Tool results recorded: 1." in restored.messages()[-1]["content"]
         assert len(requests) == request_count and target.read_bytes() == b"new\n"
     finally:
         service.shutdown()
@@ -233,7 +234,7 @@ def test_sdk_envelope_and_invalid_tool_arguments_are_separate_domains(make_engin
         requests.append(request)
         if not json.loads(request.content)["stream"]:
             assert not payloads
-            return httpx.Response(503, json={"error": {"code": "server_error"}})
+            return httpx.Response(503, json={"error": {"code": "server_error"}}, headers={"retry-after-ms": "1"})
         stream = Stream(payloads.pop(0))
         streams.append(stream)
         return streaming_response(stream)
@@ -259,13 +260,13 @@ def test_sdk_envelope_and_invalid_tool_arguments_are_separate_domains(make_engin
         envelope = [r for r in records(caplog, "[stream]") if r["origin"] == "sdk_envelope"]
         assert envelope[-1]["code"] == "server_error"
         assert envelope[-1]["reason"] == "provider_unavailable"
-        assert len(requests) == 4 and all(s.closed.is_set() for s in streams)
+        assert len(requests) == 5 and all(s.closed.is_set() for s in streams)
         assert "private-provider-message" not in caplog.text and "private-param" not in caplog.text
         assert not any(token in caplog.text for token in ("PRIVATE", str(tmp_path)))
         restored = ConversationStore(store.path)
         assert restored.turns()[-1].outcome.semantic_corrections == 1
         assert len(restored.turns()[-1].settled_calls) == 1
-        assert len(requests) == 4
+        assert len(requests) == 5
         assert target.read_bytes() == b"old\n"
     finally:
         service.shutdown()
