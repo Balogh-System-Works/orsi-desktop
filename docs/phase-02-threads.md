@@ -281,9 +281,12 @@ An uncertain shell outcome pauses new changes across the unlocked profile.
 Use **Review interrupted operations** to identify the command and check its
 effects before acknowledging it. The same operation ID refers to one call
 even when the notice appears in several views. Reads remain available.
-If Windows temporarily locks a worker's private home after process release,
-Desktop retries that cleanup for up to four additional attempts. It never
-restarts the command. Persistent failures still require review.
+After a confirmed command exit, process-tree release and output collection,
+Desktop retries temporary Windows locks on the worker's private folder up
+to six times over 3.15 seconds. Only folder cleanup is retried. If it still
+fails, the affected thread keeps the exit code and reports that temporary
+files may remain. Other threads can continue. An uncertain command outcome
+still requires review across the profile.
 
 An interrupted cloud proposal is discarded before dispatch. Desktop can
 request two smaller proposals per turn. It can request a third only for

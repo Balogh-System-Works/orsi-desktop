@@ -258,53 +258,90 @@ def test_serialized_output_keeps_status_inside_executor_envelope(tmp_path):
     assert output["exit_code"] == 0 and output["stop_reason"] is None
 
 
-@pytest.mark.parametrize("persistent", [False, True])
-def test_worker_home_contention_never_relaunches_command(tmp_path, monkeypatch, persistent):
+def test_six_shell_threads_continue_after_worker_home_contention_without_replay(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
     from app.capabilities import project_verification as worker
+    from app.execution.audit import CallLifecycleState
     from app.inference.request_report import request_report
 
-    original = worker.TemporaryDirectory
-    attempts = []
+    cleaning = Barrier(6, timeout=15)
+    settled = Barrier(6, timeout=20)
+    attempts = {}
 
-    class LockedHome(original):
+    class LockedHome(worker.TemporaryDirectory):
+        def __init__(self, **kwargs):
+            super().__init__(dir=tmp_path, **kwargs)
+
         def cleanup(self):
-            attempts.append(1)
-            if persistent or len(attempts) == 1:
-                if len(attempts) == 5:
-                    super().cleanup()  # Dispose the fixture even on the simulated final failure.
-                error = PermissionError("PRIVATE LOCK DETAILS")
-                error.winerror = 32
-                raise error
+            probe = Path(self.name) / "probe.txt"
+            if probe.exists():
+                job = probe.read_text().strip()
+                if job not in attempts:
+                    attempts[job] = 0
+                    cleaning.wait()  # Six simultaneous calls in the shared executor.
+                attempts[job] += 1
+                if job == "job0" or (job == "job1" and attempts[job] <= 5):
+                    with probe.open("rb"):  # A real Windows sharing violation.
+                        super().cleanup()
+                    pytest.fail("The open probe should prevent removal.")
             super().cleanup()
 
     monkeypatch.setattr(worker, "TemporaryDirectory", LockedHome)
-    model = RoomyScriptedModel([call(1, "shell.run", **arguments(tmp_path,
-        "Add-Content -LiteralPath 'marker.txt' -Value 'once'")), ModelResponse.text("Finished.")])
-    runtime = build_agent_runtime(model, config=AgentFeatureConfig(filesystem_stat_enabled=True, shell_run_enabled=True),
-        portable_root=tmp_path, state_directory=tmp_path / "state")
-    runtime.set_tool_approval_required(False)
-    service = ConversationService(model, ConversationStore(tmp_path / "chat.json"),
-                                  agent_runtime=runtime, portable_root=tmp_path)
+    services = []
+    config = AgentFeatureConfig(filesystem_stat_enabled=True, shell_run_enabled=True)
     try:
-        service.run("Run the command once.")
-        outcome = service._turn_result
-        assert (tmp_path / "marker.txt").read_text().splitlines() == ["once"]
-        assert len(attempts) == (5 if persistent else 2)
-        assert len(runtime.executor.journal.records) == len(outcome.settled_calls) == 1
-        assert bool(runtime.executor.journal.review_required) == persistent
-        restored = ConversationStore(service.store.path).turns()[0].outcome
-        report = request_report(restored.completion, restored.completion_history)
-        assert all(secret not in report for secret in ("marker.txt", "PRIVATE", "Add-Content", tmp_path.name))
-        if persistent:
-            assert outcome.status == AgentRunStatus.ACTION_OUTCOME_UNKNOWN
-            stop = json.loads(report)["turn"]["tool_stop"]
-            assert stop == {"operation": "shell.run", "stage": "home_cleanup", "reason": "outcome_unknown",
-                            "duration_ms": outcome.settled_calls[0].result.duration_ms}
-        else:
-            assert outcome.status == AgentRunStatus.COMPLETED
-            assert "tool_stop" not in json.loads(report)["turn"]
+        for i in range(6):
+            root = tmp_path / f"job{i}"
+            root.mkdir()
+            first = rf'echo first>>marker.txt& echo job{i}>"%USERPROFILE%\probe.txt"'
+            model = RoomyScriptedModel([call(1, "shell.run", **arguments(root, first, shell="cmd")),
+                call(2, "shell.run", **arguments(root, "echo second>>marker.txt", shell="cmd")),
+                ModelResponse.text("Finished.")])
+            # Only dispatch follow-up commands after the failed cleanup is journaled.
+            model.before_request[1] = lambda *_: settled.wait()
+            runtime = build_agent_runtime(model, config=config, portable_root=tmp_path,
+                state_directory=tmp_path / "state", workstation_agent=services[0].agent_runtime if services else None)
+            runtime.set_tool_approval_required(False)
+            services.append(ConversationService(model, ConversationStore(root / "chat.json"),
+                agent_runtime=runtime, portable_root=tmp_path))
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [pool.submit(service.run, "Run both commands once.") for service in services]
+            for i, future in enumerate(futures):
+                answer = future.result(timeout=35)
+                assert ("temporary worker folder" in answer) == (i == 0)
+                root = tmp_path / f"job{i}"
+                assert (root / "marker.txt").read_text().splitlines() == ["first", "second"]
+                turn = ConversationStore(services[i].store.path).turns()[0]
+                assert turn.outcome.status == AgentRunStatus.COMPLETED and len(turn.settled_calls) == 2
+                first = turn.settled_calls[0].result.output
+                assert first["exit_code"] == 0 and first["command_succeeded"] and first["owned_processes_released"]
+                assert first.get("worker_home_cleanup_failed", False) is (i == 0)
+                report = request_report(turn.outcome.completion, turn.outcome.completion_history)
+                assert "tool_stop" not in json.loads(report)["turn"] and "probe.txt" not in report
+        assert attempts["job0"] == 7 and attempts["job1"] == 6
+        journal = services[0].agent_runtime.executor.journal
+        assert len(journal.records) == 12 and not journal.review_required
+        assert all(record.state == CallLifecycleState.COMPLETED for record in journal.records)
     finally:
-        service.shutdown()
+        for service in reversed(services):
+            service.shutdown()
+
+
+def test_cleanup_failure_cannot_certify_an_interrupted_worker(tmp_path, monkeypatch):
+    from app.capabilities import project_verification as worker
+
+    class FailedCleanup(worker.TemporaryDirectory):
+        def cleanup(self):
+            super().cleanup()
+            raise OSError("private cleanup details")
+
+    monkeypatch.setattr(worker, "TemporaryDirectory", FailedCleanup)
+    with pytest.raises(CapabilityExecutionError) as failure:
+        worker.run_worker([sys.executable, "-c", "print('output over limit')"], cwd=tmp_path,
+                          timeout=5, cancellation=CancellationSource().token, limit=1)
+    assert failure.value.code == Code.OUTCOME_UNKNOWN and failure.value.stage == "home_cleanup"
+    assert "private cleanup details" not in str(failure.value)
 
 
 @pytest.mark.parametrize("mode", ["approve", "deny", "automatic"])

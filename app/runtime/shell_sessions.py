@@ -28,6 +28,8 @@ class ShellSession:
         self._lock, self._stop, self._finished = RLock(), Event(), Event()
         self._data, self._total = bytearray(), 0
         self._reason, self._exit_code, self._released = None, None, False
+        self._drained = Event()
+        self._home_cleanup_failed = False
         self._storage_check = storage_check
         read_fd, write_fd = os.pipe()
         self._temporary_home = None
@@ -53,6 +55,7 @@ class ShellSession:
                         self._data.extend(chunk)
                         if len(self._data) > OUTPUT_BUFFER_BYTES:
                             del self._data[:-OUTPUT_BUFFER_BYTES]
+            self._drained.set()
 
         self._reader = Thread(target=drain, daemon=True, name="orsi-shell-output")
         self._watcher = Thread(target=self._watch, daemon=True, name="orsi-shell-owner")
@@ -96,9 +99,12 @@ class ShellSession:
             try:
                 self._process.close()  # Also closes descendants after exit or a monitor error.
                 self._reader.join(5)
-                cleanup_worker_home(self._temporary_home)
+                drained = self._drained.is_set()
+                home_removed = cleanup_worker_home(self._temporary_home, command_finished=(
+                    drained and self._reason == "exited" and type(self._exit_code) is int))
                 with self._lock:
-                    self._released = not self._reader.is_alive()
+                    self._home_cleanup_failed = not home_removed
+                    self._released = drained
                     if not self._released:
                         self._reason = "cleanup_failed"
             except Exception:
@@ -150,6 +156,7 @@ class ShellSession:
                 "output_lost_bytes": max(0, oldest - offset), "output_has_more": end < self._total,
                 "output_truncated": start > offset or end < self._total,
                 "owned_processes_released": self._released,
+                **({"worker_home_cleanup_failed": True} if self._home_cleanup_failed else {}),
                 "background_processes_retained": not finished,
                 "command_completed": finished, "command_succeeded": finished and reason == "exited" and self._exit_code == 0,
                 "expires_in_seconds": max(0, round(self.deadline - monotonic())),

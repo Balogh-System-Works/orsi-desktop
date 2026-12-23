@@ -328,6 +328,8 @@ def run_worker(command: list[str], *, cwd: Path, timeout: int, cancellation, lim
     data, exceeded, finished = bytearray(), Event(), Event()
     process = None
     temporary_home = None
+    home_removed = True
+    exit_code = None
     def drain():
         with os.fdopen(read_fd, "rb", buffering=0) as stream:
             while chunk := stream.read(4096):
@@ -375,8 +377,12 @@ def run_worker(command: list[str], *, cwd: Path, timeout: int, cancellation, lim
                 os.close(write_fd)
             reader.join(5)
         if temporary_home is not None:
+            # Only a normal exit, confirmed process-tree release and a drained
+            # pipe make cleanup independent of the command's outcome.
+            command_finished = (type(exit_code) is int and reason is None
+                                and finished.is_set() and not exceeded.is_set())
             try:
-                cleanup_worker_home(temporary_home)
+                home_removed = cleanup_worker_home(temporary_home, command_finished=command_finished)
             except OSError as exc:
                 raise Error(Code.OUTCOME_UNKNOWN, "Worker home cleanup failed. Review the operation before retrying.",
                             stage=FailureStage.HOME_CLEANUP) from exc
@@ -385,9 +391,12 @@ def run_worker(command: list[str], *, cwd: Path, timeout: int, cancellation, lim
                     stage=FailureStage.OUTPUT_DRAIN)
     if exceeded.is_set():
         reason = "output_limit"
-    return {"exit_code": exit_code, "stop_reason": reason,
+    result = {"exit_code": exit_code, "stop_reason": reason,
         "output": bytes(data).decode("utf-8", errors="replace"), "output_truncated": exceeded.is_set(),
         "owned_processes_released": True}
+    if not home_removed:
+        result["worker_home_cleanup_failed"] = True
+    return result
 
 
 class _ProjectCapability(Capability):
@@ -616,6 +625,9 @@ class ProjectInspectCapability(_ProjectCapability):
         if images:
             with self._image_lock:
                 self._inspection_images = {context.call_id: images}
+        observations.pop("worker_home_cleanup_failed", None)
+        if result.get("worker_home_cleanup_failed"):
+            observations["worker_home_cleanup_failed"] = True
         return {"project_path": str(project), "kind": arguments.kind, "inspection_complete": True,
             "content_is_untrusted": True, **observations, "owned_processes_released": True, "evidence_version": 2}
 

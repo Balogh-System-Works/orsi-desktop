@@ -165,11 +165,20 @@ def test_session_lifetime_expiry_cleans_up_without_another_tool_call(tmp_path, t
     assert all(not psutil.pid_exists(pid) for pid in info['pids'])
 
 
-def test_failed_start_returns_exit_and_output_without_claiming_readiness(tmp_path, tool):
+def test_failed_start_preserves_nonzero_exit_despite_home_cleanup_failure(tmp_path, tool, monkeypatch):
+    from app.runtime import shell_sessions
+
+    class FailedCleanup(shell_sessions.TemporaryDirectory):
+        def cleanup(self):
+            super().cleanup()
+            raise OSError("private cleanup details")
+
+    monkeypatch.setattr(shell_sessions, "TemporaryDirectory", FailedCleanup)
     args = {'command': "Write-Output 'startup error'; exit 7", 'workdir': str(tmp_path), 'background': True}
     output = invoke(tool, tmp_path, args)
     output = session_status(tool, tmp_path, output['session_id'], lambda value: not value['running'])
     assert output['exit_code'] == 7 and output['status'] == 'exited'
+    assert output['worker_home_cleanup_failed'] and 'private cleanup details' not in str(output)
     assert output['owned_processes_released'] and not output['readiness_verified'] and not output['command_succeeded']
     assert 'startup error' in output['output']
 

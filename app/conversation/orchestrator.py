@@ -1255,6 +1255,11 @@ class ConversationService:
             self._question_projection_allowed = False  # Literal source display is never an interview.
         if result.run_receipt_unavailable:
             answer += "\n\nThe separate run receipt could not be saved."
+        if any(item.call.capability in {"shell.run", "project.verify", "project.inspect"}
+               and (item.result.output or {}).get("worker_home_cleanup_failed") is True
+               for item in result.settled_calls):
+            answer += ("\n\nA command finished, but O.R.S.I. could not remove its temporary worker folder. "
+                       "Temporary files may remain. Do not rerun the command for cleanup.")
         return CompletionText(answer, result.completion, result.completion_history)
 
     def set_approval_requester(self, requester) -> None:
