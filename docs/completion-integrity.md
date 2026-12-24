@@ -147,12 +147,15 @@ directory after checking results.
 | Focused regression | 139/139 passed during implementation across gate, artifact, Office, thread, Portable frozen source, inspection delivery and selected checkpoint suites. Six live Office conversions took 25.14 seconds. Three existing Qt deprecation warnings concerned setActiveWindow. |
 | Final checks | 16/16 passed across the gate, outage and two encrypted storage cases. The extended group ran 92 cases across the new tests, scoped completion, T3 orchestration and visual hardening. 91 passed immediately. The old furniture test exhausted a scripted model after an unreviewed mobile capture. Updated it to exercise two corrections and assert an unfinished handoff, retaining its visual assertions. It passed on rerun. Three additional multi-window/encrypted checkpoint cases passed. A privacy fixture originally triggered deterministic text projection instead of a checkpoint. Keeping its input inside the soft-pressure range exercised a real checkpoint and the pixel-exclusion assertions passed. |
 
-297 pytest case executions including baseline probes, intermediate failures,
-parameterized cases and reruns. 199 preceded the extension and 98 followed.
+299 pytest case executions including baseline probes, intermediate failures,
+parameterized cases and reruns. 199 preceded the extension and 100 followed.
 The initial focused collection including test_project_verification.py could
-not import psutil in the managed runtime. Those legacy cases did not run.
-No dependency was installed. Live browser, permission, cancellation, project
-command and listener cases in the other modules ran. No paid model calls or
+not import psutil in the managed runtime. A compatible local psutil 7.2.2
+was subsequently available on the test process search path. Exact command
+approval and timeout cleanup of parent and child processes passed. No
+dependency was installed. The legacy missing-preview test expects a different
+browser installation path and was not run. Live preview recovery was exercised
+with the bundled browser in test_completion_integrity.py. No paid model calls or
 full-repository test run. These figures measure the fixtures and do not
 estimate a production failure rate.
 
