@@ -363,6 +363,7 @@ def _describe(report, label, history):
         return
     if last.kind == "document" and not last.changed:
         _formulas(report, label, last.output)
+        _excel(report, label, last.output)
     defects = _defects(settled)
     if defects:
         pages = sorted({image["page"] for image in defects if type(image["page"]) is int}) if last.kind == "document" else ()
@@ -402,6 +403,28 @@ def _formulas(report, label, output):
     if count := errors.get("ambiguous"):
         verb = "1 formula shows" if count == 1 else f"{count} formulas show"
         report.notes.append(f"{label}: {verb} #N/A or #NAME?. This can be intended or a function that only Excel has.")
+
+
+_EXCEL_FAULTS = {
+    "axis_labels": ("1 chart has", "{} charts have", "no axis labels in Excel"),
+    "title_overlap": ("1 chart has", "{} charts have", "overlapping titles in Excel"),
+    "print_cut": ("1 chart is", "{} charts are", "cut off when printed"),
+}
+
+
+def _excel(report, label, output):
+    """State faults that desktop Excel shows. The locations stay with the model."""
+    problems = output.get("excel_problems")
+    if output.get("excel_check") == "unavailable":
+        report.notes.append(f"{label}: could not be checked for problems that only Excel shows.")
+    if not isinstance(problems, dict):
+        return
+    if problems.get("repair"):
+        report.failures.append(f"{label}: Excel will report a problem with this file and repair it when it opens.")
+    for kind, (one, many, fault) in _EXCEL_FAULTS.items():
+        if count := problems.get(kind):
+            report.failures.append(f"{label}: {one if count == 1 else many.format(count)} {fault}.")
+    report.causes.add("finding")
 
 
 def _requested(report, check, recorded, calls, advertised, vision):

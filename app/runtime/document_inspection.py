@@ -130,6 +130,23 @@ def _convert(data, suffix, directory, engine, *, metadata=None):
     return _export(data, suffix, directory, engine, "pdf")
 
 
+def _excel_check(data):
+    """Report faults that Calc hides. A failed check never blocks the page preview."""
+    from app.conversation.attachment_processing import _OfficePackage
+    from app.runtime.cancellation import CancellationToken
+    from app.runtime.spreadsheet_compatibility import excel_problems
+
+    try:
+        package = _OfficePackage(BytesIO(data), CancellationToken())
+        with package.zip:
+            problems = excel_problems(package)
+    except Exception:
+        return {"excel_check": "unavailable"}
+    if not problems["items"]:
+        return {"excel_check": "no_problems_found"}
+    return {"excel_check": "problems_found", "excel_problems": problems}
+
+
 def _formula_check(original, recalculated):
     """Report errors and results after recalculation. A failed check never blocks the page preview."""
     from app.runtime.spreadsheet_formulas import formula_results, has_formulas, numbers_stored_as_text
@@ -212,6 +229,8 @@ def inspect_document(spec, directory):
                 slides = units
         except Exception:
             return {**metadata, **_failure("office_open_failed", "Could not reopen the Office package. Layout is unverified.")}
+        if suffix == ".xlsx":
+            metadata.update(_excel_check(data))
         if not spec.get("office_engine"):
             return {**metadata, **_failure("office_renderer_unavailable",
                 "No supported isolated Office renderer is available. Structure only. Layout is unverified.", unavailable=True)}
@@ -266,6 +285,9 @@ def inspect_document(spec, directory):
                                 "formula_results_verified stays false because this check does not know the expected values.")
         if metadata.get("formula_check") == "errors_found":
             result["scope"] += " Formulas show errors after recalculation. Correct the workbook, then inspect it again."
+        if metadata.get("excel_check") == "problems_found":
+            result["scope"] += (" excel_problems lists faults in desktop Excel that these page images may not show. "
+                                "Correct or report them.")
         if metadata.get("numbers_stored_as_text"):
             result["scope"] += (" Some numbers are stored as text. SUM and AVERAGE ignore them without an error. "
                                 "Store numbers as numeric values unless they are codes.")

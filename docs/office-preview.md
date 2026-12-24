@@ -46,6 +46,19 @@ Supported charts include ordinary and stacked columns and bars, lines, areas, sc
 
 Chart data comes from literal points or bounded local rows or columns. When a referenced cell contains a formula, a separate protected Calc export provides recalculated values for the chart. The print pass copies the profile setup of that export to start faster, but writes its own protection settings. The final print pass recalculates the workbook again. Volatile values can change between passes. Allow the full 60-second timeout for concurrent inspections.
 
+## Problems that only Excel shows
+
+Calc opens some workbooks that desktop Excel reports as damaged. The chart previews also draw axis labels that Excel may leave out. `excel_check` reads the workbook definition for these faults without starting Excel. It does not need the renderer.
+
+`excel_problems` counts four kinds and lists up to 12 locations. The completion report shows them as failed checks.
+
+- `repair`: a table that Excel removes when it opens the file. Causes are a sheet filter on the same cells, merged cells, an overlapping table, a repeated name, a name such as `Q1` that looks like a cell address, repeated headers, and headers that are empty, numeric or different from the column names.
+- `axis_labels`: a chart file without the setting that keeps an axis visible. openpyxl 3.1 leaves it out by default. Excel shows these axes only when the file identifies itself as Excel 2007 output, as XlsxWriter files do. Axes that the author hid on purpose are not reported.
+- `title_overlap`: a chart or axis title without the setting that reserves space for it.
+- `print_cut`: a chart that is partly outside the print area. A chart completely outside is not reported. Positions are estimated from column widths and row heights with a tolerance of 8 pixels.
+
+The rules were compared with desktop Excel on synthetic files. They do not cover every reason for a repair or every chart difference, so `no_problems_found` does not prove that Excel accepts the file. The list contains sheet names, chart numbers and table ranges. It leaves out names of hidden sheets, tables, headers and titles.
+
 ## Formula errors
 
 For a workbook with formulas, `formula_check` reports the result of a protected recalculation. `formula_errors` counts cells that show an error across all worksheets and lists up to 12 addresses. The completion report shows these as failed checks. `#N/A` and `#NAME?` are counted separately as notes, because they can be deliberate or come from a function that Calc does not have. `numbers_stored_as_text` counts text cells that look like numbers. SUM and AVERAGE skip those without an error, so a total can be zero. This check finds errors. It does not prove that a result is correct, and `formula_results_verified` stays false.

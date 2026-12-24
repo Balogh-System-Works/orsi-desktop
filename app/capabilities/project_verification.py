@@ -642,7 +642,7 @@ class ProjectInspectCapability(_ProjectCapability):
             conversion, values = "", ""
             if suffix == ".xlsx":
                 conversion = "LibreOffice may recalculate formulas and export print pages on a temporary copy. "
-                values = " and numeric formula results from visible cells on any sheet"
+                values = ", sheet names and numeric formula results from visible cells on any sheet"
             elif suffix in {".docx", ".pptx"}:
                 conversion = "LibreOffice may convert a temporary copy. "
             return ("Render selected pages locally. " + conversion
