@@ -39,10 +39,11 @@ An unfinished reply lists recorded file operations and outstanding checks.
 Structured writes to verification or test reports in TXT or Markdown preserve
 code checks. General shell commands can invalidate earlier evidence, so the
 runtime warns at that point. Explicit user skips apply to their requested scope.
-Unavailable tools, denied approvals and supported renderer limitations are
-reported separately. An executed test can fail and an inspection can find
-defects. The gate checks execution and coverage, without certifying the quality
-of a test, a visual judgment or the delivered work.
+A mandatory check that is blocked or records a failure produces an unfinished
+handoff from local receipts. The proposed answer is withheld. A successful
+gate allows a response with unknown fulfillment. It cannot certify semantic
+correctness. The [Desktop completion investigation](docs/completion-integrity.md)
+covers the decision rules, checkpoint state, diagnostics and reproduction.
 
 Scope recognition uses English request patterns and observed operations. Opaque
 scripts can hide output paths, and an unnamed format cannot distinguish multiple

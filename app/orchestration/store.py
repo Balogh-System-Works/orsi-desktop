@@ -8,6 +8,7 @@ import json, os, re
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
+from time import time_ns
 from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_serializer
 from app.agent.contracts import AgentRunResult, SettledCall
@@ -36,6 +37,9 @@ class Node(BaseModel):
     execution_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     capability: str
     state: Literal["pending", "running", "completed", "failed", "uncertain", "stopped"] = "running"
+    # Local run diagnostics only, never appended to a model message.
+    proposed_ms: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    resolved_ms: int | None = Field(default=None, exclude_if=lambda value: value is None)
     settled: SettledCall | None = None
     settled_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
@@ -303,6 +307,8 @@ class RunStore:
     @staticmethod
     def _tool_node(capability, call_digest, execution_digest=None):
         return Node(node_id=uuid4().hex, capability=capability, call_digest=call_digest,
+                    proposed_ms=time_ns() // 1_000_000 if capability in {
+                        "project.inspect", "project.assess", "project.verify"} else None,
                     execution_digest=execution_digest)
 
     def start_tool(self, capability, call_digest, execution_digest=None):
@@ -363,6 +369,7 @@ class RunStore:
             if item is not None and item.result != result:
                 raise RunStateUnavailable("The retained receipt did not match the execution result.")
             nodes[position] = nodes[position].model_copy(update={"state": state, "settled": item,
+                "resolved_ms": time_ns() // 1_000_000 if nodes[position].proposed_ms else None,
                 "settled_digest": nodes[position].receipt_digest(item)})
             positions.append(position)
         if positions:
@@ -379,6 +386,7 @@ class RunStore:
                     raise RunStateUnavailable("The tool receipt was already resolved or had not been dispatched.")
                 nodes = self.record.nodes
                 updated = (*nodes[:position], node.model_copy(update={"state": state, "settled": evidence,
+                    "resolved_ms": time_ns() // 1_000_000 if node.proposed_ms and state == "stopped" else None,
                     "settled_digest": node.receipt_digest(evidence)}), *nodes[position + 1:])
                 self._save(self.record.model_copy(update={"nodes": updated}), stage="settling a tool result",
                            node_position=position, save_summary=False)

@@ -183,7 +183,9 @@ def test_inspection_pixels_never_enter_durable_compaction_or_recovery(setup):
     screenshot = inspection_image_message(tool, SimpleNamespace(call_id="synthetic", output={
         "screenshot_path": image_id, "screenshot_sha256": sha256(pixels).hexdigest()}), model)
     assert screenshot["role"] == "user"
-    result = runtime.run([*pressured_messages(), screenshot], **args)
+    # Stay above the soft threshold but below the hard input limit. Hard
+    # pressure excerpts the older assistant text before a checkpoint is needed.
+    result = runtime.run([*pressured_messages(11500), screenshot], **args)
     assert result.status == AgentRunStatus.COMPLETED and result.context_compactions == 1
     identity = command_identity(args["session_id"], args["turn_id"])
     store = runtime._run_store_factory(identity)

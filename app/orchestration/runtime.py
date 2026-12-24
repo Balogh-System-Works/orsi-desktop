@@ -40,7 +40,8 @@ from app.orchestration.provider_turn import ProviderTurn, ProviderTurnFailure
 from app.orchestration.inspection import (DOCUMENT_GUIDANCE, INSPECTION_REPAIR_GUIDANCE,
                                           document_followup, needs_inspection_repair)
 from app.orchestration.task_outcome import unresolved_denied_reversal
-from app.orchestration.verification_gate import shell_after_checks, verification_gate, verification_handoff
+from app.orchestration.verification_gate import (VerificationProgress, shell_after_checks,
+                                                 verification_gate, verification_handoff)
 from app.inference.openai_replay import REPLAY_KEY
 from app.inference.openai_context import InputUsageBoundary, reported_input_tokens
 from app.inference.reply_retries import ReplyAttempts
@@ -248,9 +249,7 @@ class AgentRuntime(ToolHost):
         bounded_level = 0
         settled, completions = [], []
         document_signals = set()
-        verification_retries = 0
-        verification_best = {}
-        verification_corrections = 0
+        verification = VerificationProgress()
         delivered_visuals, pending_visuals, inspection_deliveries = [], {}, {}
         completion = CompletionMetadata()
         definitions = tuple(d for d in self.registry.model_definitions()
@@ -371,6 +370,9 @@ class AgentRuntime(ToolHost):
                 tool_paths.retire_prior_recall(transcript)
             source_messages = deepcopy(continuation.source_messages)
             p = continuation.progress
+            if p.get("verification_request", context_digest(current_request)) != context_digest(current_request):
+                return self._unavailable("The verification request changed. No operations were replayed.")
+            verification = VerificationProgress(p.get("verification_progress"))
             if coverage is not None:
                 coverage.restore(p.get("delivered_references", {}))
             compaction_failures = p.get("compaction_failures", 0)
@@ -435,6 +437,7 @@ class AgentRuntime(ToolHost):
 
         def progress():
             return dict(requests=requests, protocols=protocols, output_repairs=output_repairs,
+                verification_progress=verification.snapshot(), verification_request=context_digest(current_request),
                 stream_repair_boundary=stream_repair_boundary,
                 consecutive_format_failures=consecutive_format_failures,
                 catalog_corrections=catalog_corrections,
@@ -485,7 +488,7 @@ class AgentRuntime(ToolHost):
                 capability_calls=calls_count, protocol_failures=protocols, output_repairs=output_repairs,
                 consecutive_format_failures=consecutive_format_failures,
                 semantic_corrections=semantic_corrections + catalog_corrections,
-                settled_calls=tuple(settled),
+                settled_calls=tuple(settled), verification_decisions=tuple(verification.decisions),
                 delivered_references=coverage.changes if coverage is not None else {},
                 delivered_visuals=tuple(delivered_visuals),
                 inspection_deliveries=inspection_deliveries,
@@ -614,6 +617,10 @@ class AgentRuntime(ToolHost):
                             return stop_transcript(size_error)
                         if not forced and not size_error:
                             reason = trigger_reason(budget, self.auto_compaction, model_changed=identity != previous_window)
+                    # A checkpoint intentionally strips pixels. Give fresh captures
+                    # their first delivery while the exact request still fits.
+                    if reason == "soft_threshold" and pending_visuals and budget.fits and not size_error:
+                        reason = None
                     # A soft failure should not suppress the first attempt
                     # needed for admission at the hard limit.
                     compaction_scope = context_digest([
@@ -953,41 +960,32 @@ class AgentRuntime(ToolHost):
                     if unresolved_denied_reversal(evidence):
                         return result(AgentRunStatus.INCOMPLETE, "Approval to restore the prior file revision was denied.",
                             partial_text=answer, fulfillment="unfinished", receipts=evidence)
-                    remaining_checks = {}
+                    from app.capabilities.project_verification import document_still_current
+                    remaining_checks, causes = {}, set()
                     missing, notes = verification_gate(current_request, evidence, advertised, inspection_deliveries,
-                        progress=remaining_checks,
+                        progress=remaining_checks, causes=causes,
+                        current=lambda output: document_still_current(output, host_access_policy,
+                                                                      portable_root, allowed_read_roots),
                         vision=any(getattr(self.model, attr, False) is True for attr in
                                    ("supports_local_image_inputs", "supports_native_attachment_tools")))
-                    if missing:
+                    stopped = check()
+                    if stopped is not None:
+                        return stopped
+                    decision = verification.decide(remaining_checks, causes, notes, len(evidence))
+                    if decision in {"exhausted", "blocked"}:
+                        handoff = verification_handoff(evidence, inspection_deliveries, notes)
+                        if missing:
+                            handoff += "\n\n**Remaining checks**\n" + "\n".join("- " + hint for hint in missing)
+                        return result(AgentRunStatus.INCOMPLETE, "Some checks failed or remain unverified.",
+                                      partial_text=handoff, fulfillment="unfinished", receipts=evidence)
+                    if decision == "retry":
                         reason = "Required verification is incomplete. " + " ".join(missing)
-                        if any(need not in remaining_checks or remaining_checks[need] > count
-                               for need, count in verification_best.items() if count is not None):
-                            verification_retries = 0
-                        for need in verification_best.keys() - remaining_checks.keys():
-                            verification_best[need] = None
-                        for need, count in remaining_checks.items():
-                            best = verification_best.get(need, 0)
-                            if best is not None:
-                                verification_best[need] = max(best, count)
-                        if verification_retries >= 2 or verification_corrections >= 6:
-                            return result(AgentRunStatus.INCOMPLETE, "Some checks are still outstanding.",
-                                partial_text=verification_handoff(evidence, inspection_deliveries, notes)
-                                + "\n\n**Remaining checks**\n" + "\n".join("- " + hint for hint in missing),
-                                fulfillment="unfinished", receipts=evidence)
-                        verification_retries += 1
-                        verification_corrections += 1
                         transcript.append({"role": "system", "content": reason +
                             " Continue only the missing checks within the user's scope. Keep normal approvals. "
                             "Do not replay writes or override a denial. Finish all shell work first, then run "
                             "project checks and inspect final files. Do not use the shell to log results afterward."})
                         report_activity(activity_observer, "Checking the remaining verification requirements…")
                         continue
-                    if notes:
-                        qualification = "\n\nVerification limits. " + " ".join(notes)
-                        answer = answer[:1_000_000 - len(qualification)] + qualification
-                    stopped = check()
-                    if stopped is not None:
-                        return stopped
                     if response_observer is not None and response.openai_response is not None:
                         response_observer(message_id, response.openai_response)
                     return result(AgentRunStatus.COMPLETED, text=answer, fulfillment="unknown", receipts=evidence)

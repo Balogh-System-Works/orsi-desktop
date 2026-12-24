@@ -96,6 +96,18 @@ class CompactionReading(BaseModel):
     after_tokens: int = Field(ge=0)
 
 
+class VerificationDecision(BaseModel):
+    """The enclosing run owns the ordered receipt prefix. No duplicate paths or pixels."""
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    timestamp_ms: int = Field(ge=0)
+    receipt_count: int = Field(ge=0)
+    pending: int = Field(ge=0)
+    causes: tuple[Literal["cancelled", "denied", "missing_capability", "infrastructure_blocked",
+                          "inaccessible", "preview_unreachable", "preview_not_found", "invalid_request",
+                          "inconsistent", "document_unreadable", "interrupted", "timeout", "finding"], ...] = ()
+    decision: Literal["retry", "exhausted", "blocked", "accepted"]
+
+
 class AgentRunResult(BaseModel):
     """One bounded terminal outcome from an AgentRuntime invocation."""
 
@@ -133,6 +145,8 @@ class AgentRunResult(BaseModel):
     proposed_answer: str | None = Field(default=None, min_length=1, max_length=1_000_000)
     blocked_attempt: BlockedCallAttempt | None = None
     settled_calls: tuple[SettledCall, ...] = Field(default=())
+    verification_decisions: tuple[VerificationDecision, ...] = Field(
+        default=(), max_length=7, exclude_if=lambda value: not value)
     goal: TaskGoal | None = None
     completion_review: CompletionReview | None = None  # Historical records only.
     # None preserves the meaning of outcomes saved before evidence anchoring.

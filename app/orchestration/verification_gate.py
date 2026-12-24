@@ -6,7 +6,10 @@ checks. Shell output is neither an instruction nor evidence of inspection.
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 import re
+from time import time_ns
+from urllib.parse import unquote, urlsplit
 
+from app.agent.contracts import VerificationDecision
 from app.agent.goals import TaskGoal, replay_goal
 from app.agent.progress import _target_name
 from app.agent.source_evidence import shell_may_mutate
@@ -22,8 +25,6 @@ _DOCUMENTS = {
 }
 _CODE = frozenset(".py .pyw .js .mjs .cjs .ts .jsx .tsx .vue .svelte .rs .go .java .kt .cs .c .cpp .h .hpp .rb .php .swift .ps1 .sh .sql .dart .lua".split())
 _UI = frozenset(".html .htm .css .scss .jsx .tsx .vue .svelte".split())
-_BLOCKED = {Code.PERMISSION_DENIED, Code.INACCESSIBLE, Code.EXECUTOR_UNAVAILABLE,
-            Code.DISABLED_CAPABILITY, Code.ISOLATION_REQUIRED}
 _SKIP = re.compile(
     r"(?:^|[.!?,;\n]\s*|\band\s+|(?=\bwithout\b))(?:please\s+)?(?:skip|omit|do not|don't|no|without)"
     r"\s+(?:(?:run|running|perform|do|use|the|any|all)\s+)*"
@@ -218,6 +219,10 @@ def verification_handoff(calls, deliveries, notes):
         view = views.get(check.call_id)
         name = _target_name(check.project_path) or "target"
         status = "passed" if check.passed else "did not pass"
+        if view and view.automated == "unavailable":
+            status = "did not finish"
+        elif view and check.passed:
+            status = "automated checks passed"
         if view and view.kind == "document" and view.page_count:
             if check.stale and check.passed:
                 status = "rendered earlier"
@@ -232,13 +237,127 @@ def verification_handoff(calls, deliveries, notes):
     return "\n".join(["**Work recorded so far**", *lines[-20:], *notes])
 
 
-def verification_gate(request, calls, advertised, deliveries, *, vision, progress=None):
-    """Return fixed missing-check instructions and qualifications, without private paths."""
+def failure_class(result):
+    """Classify only structured host facts. Never parse tool text or URLs."""
+    output = result.output or {}
+    code = result.error.code if result.error else None
+    kind = output.get("failure_kind")
+    if code == Code.TIMED_OUT or kind in {"office_busy", "timeout", "timed_out"} or output.get("stop_reason") in {
+            "timeout", "timed_out"}:
+        return "timeout"
+    if code == Code.CANCELLED or kind == "cancelled":
+        return "cancelled"
+    if code in {Code.PERMISSION_DENIED, Code.ISOLATION_REQUIRED} or kind == "office_content_blocked":
+        return "denied"
+    if code in {Code.UNKNOWN_CAPABILITY, Code.DISABLED_CAPABILITY, Code.EXECUTOR_UNAVAILABLE} or kind in {
+            "browser_driver_missing", "browser_executable_missing", "office_renderer_unavailable",
+            "pdf_renderer_unavailable"}:
+        return "missing_capability"
+    if kind in {"office_runtime_invalid", "preview_ownership_unavailable", "browser_launch_failed"}:
+        return "infrastructure_blocked"
+    if code == Code.INACCESSIBLE:
+        return "inaccessible"
+    if kind == "preview_navigation_failed":
+        return "preview_unreachable"
+    if kind == "preview_http_error" and output.get("http_status") == 404:
+        return "preview_not_found"
+    if code in {Code.INVALID_ARGUMENTS, Code.NOT_FOUND} or kind in {
+            "page_out_of_range", "image_limit", "preview_port_in_use", "pdf_viewer_unavailable"}:
+        return "invalid_request"
+    if code in {Code.INVALID_OUTPUT, Code.CALL_REPLAYED, Code.OUTCOME_UNKNOWN} or kind == "artifact_changed":
+        return "inconsistent"
+    if kind in {"pdf_unreadable", "office_open_failed", "slide_count_mismatch"}:
+        return "document_unreadable"
+    if (not result.success or output.get("stop_reason") or kind
+            or output.get("inspection_complete") is False):
+        return "interrupted"
+    if output.get("passed") is False or output.get("model_assessment") == "defect":
+        return "finding"
+    return None
+
+
+_BLOCKERS = {
+    "cancelled": "the check was cancelled",
+    "denied": "the operation was denied by policy or approval",
+    "missing_capability": "the required tool or renderer was unavailable",
+    "infrastructure_blocked": "the runtime could not start or confirm the verification resource",
+    "inaccessible": "the target was inaccessible",
+}
+_REPAIR = {
+    "preview_not_found": "Preview HTTP 404. Check the served root and URL-encoded relative path before retrying.",
+    "preview_unreachable": "Preview unreachable. Confirm the URL and start an approved owned server in the inspection if needed.",
+    "invalid_request": "Correct the check arguments or prerequisites before retrying.",
+    "inconsistent": "The revision or evidence changed. Confirm the final target and obtain fresh evidence.",
+    "document_unreadable": "Check the document format, protection and readability before retrying.",
+    "timeout": "The check timed out. Check worker availability and narrow the batch without dropping required coverage.",
+    "interrupted": "The check did not finish. Check availability, locks and worker limits before retrying.",
+}
+
+
+def _static_preview(arguments):
+    args = arguments.get("server_arguments")
+    return isinstance(args, list) and "http.server" in args
+
+
+def _matches_entry(need, check, arguments):
+    if (check.kind != "browser" or not need.target or need.target.suffix.lower() not in {".htm", ".html"}
+            or not _static_preview(arguments)):
+        return True
+    # Distinguish multiple static deliverables served from one folder.
+    try:
+        path = unquote(urlsplit(arguments.get("url") or "").path)
+    except (TypeError, AttributeError, ValueError):
+        return True  # Let the invalid-arguments receipt drive correction.
+    root = PureWindowsPath(check.project_path)
+    entry = root / path.lstrip("/")
+    if not path or path.endswith("/"):
+        return need.target.parent == entry and need.target.name.lower() in {"index.html", "index.htm"}
+    return entry == need.target
+
+
+def _visual_coverage(need, check, view, output, request, goal, current, arguments):
+    """Return whether the inspection applies, whether review is complete and any invalidation."""
+    if not view.inspection_complete:
+        return False, False, "interrupted"
+    path = PureWindowsPath(check.project_path)
+    if need.kind == "document":
+        if current and check.passed and not current(output):
+            return False, False, "inconsistent"
+        if path.suffix.lower() == ".xlsx" and output.get("spreadsheet_recalculation") != "forced_on_load":
+            return False, False, "inconsistent"
+        if not check.artifact_sha256 or not view.page_count:
+            return False, False, "inconsistent"
+        return True, view.assessed_pages == view.page_count, None
+    if (check.kind == "browser" and need.target and need.target.suffix.lower() in {".htm", ".html"}
+            and _static_preview(arguments)):
+        # A listener can serve a different file under the same project root.
+        # Compare the approved static entry bytes when a structured save exists.
+        saved = next((a for a in goal.artifacts if PureWindowsPath(a.path) == need.target), None)
+        if saved and check.artifact_sha256 != saved.saved_sha256:
+            return False, False, "inconsistent"
+    captures = [r for r in view.regions if r.captured]
+    if not captures and (not check.interaction_assertions or re.search(r"\bvisual(?:ly)?\b", request, re.I)):
+        return False, False, None
+    return True, all(r.delivered and r.model_assessment in {"defect", "no_defect_seen"} for r in captures), None
+
+
+def _visual_finding(check, matches, views, goal):
+    # Page coverage is cumulative. Findings must be cumulative too.
+    return not check.passed or any(
+        region.model_assessment == "defect"
+        for other in matches
+        if not other.stale and other.call_id not in goal.superseded_verification
+        and other.kind == check.kind and PureWindowsPath(other.project_path) == PureWindowsPath(check.project_path)
+        for region in views[other.call_id].regions)
+
+
+def verification_gate(request, calls, advertised, deliveries, *, vision, progress=None, current=None, causes=None):
+    """Decide from the newest relevant attempt. Never search past a failure for a pass."""
     needs = _requirements(request, calls)
     if not needs:
         return (), ()
     goal = _gate_goal(calls)
-    receipts = {item.result.call_id: item.result for item in calls}
+    receipts = {item.result.call_id: item for item in calls}
     views = {}
     if any(n.kind in {"ui", "document"} for n in needs):
         views = {v.call_id: v for v in inspection_records(goal, calls, deliveries)}
@@ -246,72 +365,110 @@ def verification_gate(request, calls, advertised, deliveries, *, vision, progres
     for need in needs:
         visual = need.kind in {"ui", "document"}
         capability = "project.inspect" if visual else "project.verify"
-        if capability not in advertised:
-            notes.add(f"{capability} was unavailable for the {need.kind} check.")
-            continue
-        issue, blocker, view = need.kind, None, None
-        stale = False
-        for check in reversed(goal.verification):
-            if not need.matches(check):
-                continue
-            if check.stale:
-                stale = True
-                continue
-            result = receipts[check.call_id]
+        # A missing browser/driver blocks sibling entries too. Do not send
+        # the model back to that backend just because their URLs differ.
+        matches = [c for c in goal.verification if need.matches(c)
+                   and (_matches_entry(need, c, receipts[c.call_id].call.arguments)
+                        or failure_class(receipts[c.call_id].result) in {
+                            "missing_capability", "infrastructure_blocked"})]
+        check = matches[-1] if matches else None
+        issue, view, cause = need.kind, None, None
+        if check and (not check.stale or failure_class(receipts[check.call_id].result) in _BLOCKERS):
+            item = receipts[check.call_id]
+            result = item.result
             output = result.output or {}
-            if result.error and result.error.code in _BLOCKED:
-                blocker = f"The {need.kind} check was blocked ({result.error.code.value})."
-                break
-            if not result.success:
-                continue
-            if not visual:
+            cause = failure_class(result)
+            if cause in _BLOCKERS:
+                detail = f" ({result.error.code.value})" if result.error else ""
+                notes.add(f"The {need.kind} check remains unverified because {_BLOCKERS[cause]}{detail}.")
+                issue = None
+            elif cause in _REPAIR:
+                pass  # Only a new approved attempt can settle this requirement.
+            elif not visual:
                 if type(output.get("exit_code")) is int and output.get("stop_reason") is None:
-                    if not check.passed:
+                    if not check.passed or output["exit_code"] != 0:
                         notes.add(f"The {check.kind} command failed.")
+                        cause = "finding"
                     issue = None
-                    break
-                continue
-            if output.get("failure_kind") in {"office_renderer_unavailable", "office_runtime_invalid",
-                                              "pdf_renderer_unavailable", "office_content_blocked"}:
-                blocker = f"The {need.kind} inspection was unavailable or blocked."
-                break
-            view = views[check.call_id]
-            if not view.inspection_complete:
-                continue
-            if need.kind == "document":
-                if not check.artifact_sha256 or not view.page_count:
-                    continue
-                if PureWindowsPath(check.project_path).suffix.lower() == ".xlsx" and (
-                        output.get("spreadsheet_recalculation") != "forced_on_load"):
-                    continue
-                reviewed = view.assessed_pages == view.page_count
             else:
-                if not any(r.captured for r in view.regions) and (
-                        not check.interaction_assertions or re.search(r"\bvisual(?:ly)?\b", request, re.I)):
-                    continue
-                reviewed = all(r.delivered and r.model_assessment in {"defect", "no_defect_seen"}
-                               for r in view.regions if r.captured)
-            if not reviewed:
-                if not vision or "project.assess" not in advertised:
-                    blocker = "Visual assessment was unavailable for the selected model or tool set."
-                else:
-                    issue = "assessment"
-                break
-            if not check.passed or any(r.model_assessment == "defect" for r in view.regions):
-                notes.add(f"The {need.kind} inspection recorded a failure or defect.")
-            issue = None
-            break
-        if blocker:
-            notes.add(blocker)
-        elif issue:
+                view = views[check.call_id]
+                eligible, reviewed, invalid = _visual_coverage(
+                    need, check, view, output, request, goal, current, item.call.arguments)
+                if invalid:
+                    cause = invalid
+                if eligible:
+                    if _visual_finding(check, matches, views, goal):
+                        notes.add(f"The {need.kind} inspection recorded a failure or defect.")
+                        cause = "finding"
+                    if reviewed:
+                        issue = None
+                    elif not vision or "project.assess" not in advertised:
+                        notes.add("Visual assessment was unavailable for the selected model or tool set.")
+                        issue, cause = None, "missing_capability"
+                    elif any(r.captured and not r.delivered for r in view.regions):
+                        cause = "interrupted"
+                    else:
+                        issue = "assessment"
+        elif check:
+            cause = "inconsistent"
+        if issue and capability not in advertised:
+            notes.add(f"{capability} was unavailable for the {need.kind} check.")
+            issue, cause = None, "missing_capability"
+        if (issue == "document" or issue == "ui" and re.search(r"\bvisual(?:ly)?\b", request, re.I)) and (
+                not vision or "project.assess" not in advertised):
+            notes.add("Visual assessment was unavailable for the selected model or tool set.")
+            issue, cause = None, "missing_capability"
+        if causes is not None and cause:
+            causes.add(cause)
+        if issue:
             if progress is not None:
-                # Count distinct verified pages, not attempts or model claims.
                 progress[need] = (1 + (view.assessed_pages or 0)
                                   if issue == "assessment" and view else 0)
             hint = _HINTS[issue]
             if need.kind == "document":
                 hint = _document_hint(need, view if issue == "assessment" else None)
-            if stale and issue != "assessment":
+            if check and check.stale:
                 hint = "Earlier evidence became stale after later operations. " + hint
+            elif cause in _REPAIR:
+                hint = _REPAIR[cause] + " " + hint
             missing.add(hint)
     return tuple(sorted(missing)), tuple(sorted(notes))
+
+
+class VerificationProgress:
+    """Bounded correction accounting, scoped to one RunStore command."""
+
+    def __init__(self, saved=None):
+        saved = saved or {}
+        self.decisions = [VerificationDecision.model_validate_json(value) for value in saved.get("decisions", ())]
+        self.retries = saved.get("retries", 0)
+        self.best = dict(saved.get("best", {}))
+
+    def snapshot(self):
+        return dict(decisions=[event.model_dump_json() for event in self.decisions],
+                    retries=self.retries, best=dict(self.best))
+
+    def decide(self, remaining, causes, notes, receipt_count):
+        # Use opaque keys in the private checkpoint. Recompute needs on every proposal.
+        from app.conversation.compaction import digest
+        pending = {digest([n.kind, str(n.target).casefold(), n.suffix]): count for n, count in remaining.items()}
+        if not pending:
+            decision = "blocked" if notes else "accepted"
+        else:
+            if any(key not in pending or pending[key] > value
+                   for key, value in self.best.items() if value is not None):
+                self.retries = 0
+            for key in self.best.keys() - pending.keys():
+                self.best[key] = None
+            for key, count in pending.items():
+                best = self.best.get(key, 0)
+                if best is not None:
+                    self.best[key] = max(best, count)
+            if self.retries >= 2 or len(self.decisions) >= 6:
+                decision = "exhausted"
+            else:
+                decision = "retry"
+                self.retries += 1
+        self.decisions.append(VerificationDecision(timestamp_ms=time_ns() // 1_000_000,
+            receipt_count=receipt_count, pending=len(pending), causes=tuple(sorted(causes)), decision=decision))
+        return decision

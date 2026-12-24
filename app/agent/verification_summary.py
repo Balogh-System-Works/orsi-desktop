@@ -196,12 +196,20 @@ def inspection_records(goal, calls, deliveries):
     images = inspection_evidence(calls, deliveries)
     checks = {entry.call_id: entry for entry in goal.verification}
     assessed = {}
+    totals = {}
+    for item in calls:
+        check = checks.get(item.result.call_id)
+        if check and check.kind == "document" and check.passed and not check.stale:
+            key = path_key(check.project_path), check.artifact_sha256
+            totals.setdefault(key, set()).add((item.result.output or {}).get("page_count"))
     for image in images.values():
         check = checks.get(image["call_id"])
         if (check and check.kind == "document" and check.passed and not check.stale
                 and image["assessment"] in {"no_defect_seen", "defect"}):
             key = path_key(check.project_path), check.artifact_sha256
-            assessed.setdefault(key, set()).add(image["page"])
+            count = (next(iter(totals[key])) if len(totals[key]) == 1 else None)
+            if type(count) is int and type(image["page"]) is int and 1 <= image["page"] <= count:
+                assessed.setdefault(key, set()).add(image["page"])
     for item in calls:
         if item.call.capability != "project.inspect":
             continue

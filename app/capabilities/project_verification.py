@@ -273,6 +273,22 @@ def _office_engine(path):
     return None
 
 
+def _revision_stamp(revision):
+    return hashlib.sha256(json.dumps(revision).encode()).hexdigest()
+
+
+def document_still_current(output, policy, portable_root, allowed_roots):
+    """Revalidate only metadata of the exact approved file under current policy."""
+    path = output["project_path"]
+    try:
+        resolved = (policy.resolve_read(path) if policy is not None else
+                    resolve_read_path(path, portable_root=portable_root, allowed_roots=allowed_roots)).resolved
+        return (str(resolved) == path and
+                _revision_stamp(file_revision(resolved.stat())) == output.get("document_stamp"))
+    except (Error, OSError, ValueError):
+        return False
+
+
 def _document_target(path):
     engine = _office_engine(path)
     return {"document_revision": file_revision(path.stat()),
@@ -753,6 +769,9 @@ class ProjectInspectCapability(_ProjectCapability):
         if images:
             with self._image_lock:
                 self._inspection_images[context.call_id] = images
+        if document and observations.get("passed"):
+            observations["document_stamp"] = _revision_stamp(target["document_revision"])
+            observations["project_path"] = str(project)
         observations.pop("worker_home_cleanup_failed", None)
         if result.get("worker_home_cleanup_failed"):
             observations["worker_home_cleanup_failed"] = True
