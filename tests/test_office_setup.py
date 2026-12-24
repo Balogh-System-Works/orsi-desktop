@@ -150,6 +150,53 @@ def test_unsafe_office_content_cannot_start_converter(tmp_path, monkeypatch, par
         documents._convert(path.read_bytes(), ".docx", tmp_path, Path("synthetic"))
 
 
+def aliased(folder, kind):
+    """Return another spelling of an existing folder."""
+    if kind == "junction":
+        import _winapi
+        alias = folder.with_name("alias")
+        _winapi.CreateJunction(str(folder), str(alias))
+        return alias
+    import ctypes
+    buffer = ctypes.create_unicode_buffer(32768)
+    assert ctypes.windll.kernel32.GetShortPathNameW(str(folder), buffer, len(buffer))
+    if Path(buffer.value) == folder:
+        pytest.skip("This volume does not create 8.3 names")
+    return Path(buffer.value)
+
+
+@pytest.mark.parametrize("kind", ["short_name", "junction"])
+def test_export_accepts_an_alias_of_the_scratch_folder(tmp_path, monkeypatch, kind):
+    # Hosted runners set TEMP to C:\\Users\\RUNNER~1\\AppData\\Local\\Temp.
+    folder = tmp_path / "runneradmin-scratch"
+    folder.mkdir()
+    alias = aliased(folder, kind)
+    assert alias != alias.resolve()
+    monkeypatch.setattr(documents.subprocess, "run",
+                        lambda command, *, cwd, **kwargs: (cwd / "source.pdf").write_bytes(b"synthetic"))
+    assert documents._export(b"input", ".docx", alias, Path("synthetic"), "pdf") == b"synthetic"
+
+
+@pytest.mark.parametrize("change", ["hardlink", "redirected_folder"])
+def test_export_still_refuses_a_redirected_result(tmp_path, monkeypatch, change):
+    import _winapi
+    folder, outside = tmp_path / "scratch", tmp_path / "outside"
+    folder.mkdir()
+    outside.mkdir()
+    (outside / "source.pdf").write_bytes(b"foreign")
+
+    def export(command, *, cwd, **kwargs):
+        if change == "hardlink":
+            (cwd / "source.pdf").hardlink_to(outside / "source.pdf")
+        else:
+            cwd.rename(tmp_path / "moved")
+            _winapi.CreateJunction(str(outside), str(cwd))
+
+    monkeypatch.setattr(documents.subprocess, "run", export)
+    with pytest.raises(ValueError, match="Unexpected Office export"):
+        documents._export(b"input", ".docx", folder, Path("synthetic"), "pdf")
+
+
 def test_pin_and_compatibility_entry_point():
     pin = json.loads((ROOT / "packaging/public-office.lock.json").read_bytes())
     assert pin["version"] == image.VERSION and len(pin["sha256"]) == 64

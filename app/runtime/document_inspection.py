@@ -129,6 +129,9 @@ def _export(data, suffix, directory, engine, target):
     output = directory / ("source." + target)
     if os.path.lexists(output):
         raise ValueError("The export directory is not empty.")
+    # TEMP can be an 8.3 alias (RUNNER~1). Pin its real location before launch,
+    # so another spelling is accepted but a later redirect is not.
+    expected = directory.resolve(strict=True) / output.name
     env = prepare_worker(directory, engine, spreadsheet=suffix == ".xlsx")
     with source.open("xb") as stream:
         stream.write(data)
@@ -137,7 +140,7 @@ def _export(data, suffix, directory, engine, target):
                     "--headless", "--norestore", "--convert-to", target, "--outdir", str(directory), str(source)],
                    cwd=directory, env=env, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
-    if output.resolve(strict=True) != output or output.stat().st_nlink != 1:
+    if output.resolve(strict=True) != expected or output.stat().st_nlink != 1:
         raise ValueError("Unexpected Office export.")
     return _read(output)
 
