@@ -1,5 +1,8 @@
 """The deliberately small, text-only O.R.S.I conversation stack."""
 
+THREAD_TITLE_MAX_CHARS = 24
+
+
 def __getattr__(name):
     # Context/persistence contracts are also used by the shared runtime. Import
     # the UI-facing service only when requested, avoiding a runtime/store cycle.

@@ -46,10 +46,10 @@ def desktop(model, path):
 
 
 @pytest.mark.parametrize("text,title", [
-    ("Investigate why the application startup animation stutters", "Startup Animation Fix"),
-    ("Help me understand how Git branches work", "Understanding Git Branches"),
-    ("Segíts megérteni, hogyan működik a mesterséges intelligencia", "A mesterséges intelligencia"),
-    ("Írj egy verset az elmúlásról", "Vers az elmúlásról"),
+    ("Investigate why the application startup animation stutters", "Fix startup stutter"),
+    ("Help me understand how Git branches work", "Explain Git branches"),
+    ("Segíts megérteni, hogyan működik a mesterséges intelligencia", "Magyarázd el az MI-t"),
+    ("Írj egy verset az elmúlásról", "Írj verset az elmúlásról"),
 ])
 def test_title_uses_only_saved_first_message_and_survives_restart(tmp_path, text, title):
     model = Titles(json.dumps({"title": title}))
@@ -157,8 +157,8 @@ def test_local_title_starts_after_admission_without_reentering_model(tmp_path):
             if saved.wait(3):
                 observed.append(service.list_sessions()[0]["title"])
         service.run("Help me understand how Git branches work", admission_observer=admitted)
-        assert observed == ["Understanding Git branches"] and len(model.calls) == 1
-        assert service.list_sessions()[0]["title"] == "Understanding Git branches"
+        assert observed == ["Explain Git branches"] and len(model.calls) == 1
+        assert service.list_sessions()[0]["title"] == "Explain Git branches"
     finally:
         service.shutdown()
 
@@ -205,7 +205,7 @@ def test_failed_title_write_cannot_replace_the_saved_reply(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("invalid", [
     "", None, "{}", '{"title":"New chat"}', '{"title":"Line\\nbreak"}',
-    '{"title":"a","title":"b"}', json.dumps({"title": "ő" * 29}), "x" * 2000, TimeoutError(),
+    '{"title":"a","title":"b"}', json.dumps({"title": "ő" * 257}), "x" * 2000, TimeoutError(),
 ])
 def test_failed_projection_keeps_a_readable_local_title(tmp_path, invalid):
     model = Titles(invalid)
@@ -214,24 +214,25 @@ def test_failed_projection_keeps_a_readable_local_title(tmp_path, invalid):
     try:
         service.run("Írj egy verset az elmúlásról")
         service.titles.drain()
-        assert service.list_sessions()[0]["title"] == "Vers az elmúlásról"
+        assert service.list_sessions()[0]["title"] == "Írj verset az elmúlásról"
         assert len(model.requests) == 1
     finally:
         service.shutdown()
 
 
-def test_context_at_end_survives_long_preamble_and_echo_is_rejected(tmp_path):
+def test_context_at_end_survives_long_preamble(tmp_path):
     from app.conversation.titles import navigation_title
     text = "Could you please help me? " + "Some background. " * 120 + "I need help with payroll reconciliation."
-    model = Titles('{"title":"Could you please help me"}')
+    model = Titles('{"title":"Reconcile payroll"}')
     model.release.set()
     service = desktop(model, tmp_path / "chat.json")
     try:
         service.run(text)
         service.titles.drain()
         sent = model.requests[0][-1]["content"]
-        assert len(sent) <= 1200 and sent.endswith("payroll reconciliation.")
-        assert service.store.thread_summary()["title"] == "Payroll reconciliation"
+        assert sum(len(m["content"].encode()) for m in model.requests[0]) <= 960
+        assert sent.endswith("payroll reconciliation.")
+        assert service.store.thread_summary()["title"] == "Reconcile payroll"
         assert not navigation_title({"title": text[:90]}).startswith("Could you")
     finally:
         service.shutdown()
@@ -320,21 +321,79 @@ def test_suggestion_checks_credentials_before_shortening_the_request(tmp_path):
         service.shutdown()
 
 
+@pytest.mark.parametrize("prompt", [
+    "Fix login redirect", "Fix login redirect after logout", "Please fix login redirect after logout",
+])
+def test_action_title_can_match_the_first_words(tmp_path, prompt):
+    model = Titles('{"title":"Fix login redirect"}')
+    model.release.set()
+    service = desktop(model, tmp_path / "chat.json")
+    try:
+        service.run(prompt)
+        service.titles.drain()
+        assert service.store.thread_summary()["title"] == "Fix login redirect"
+        policy = model.requests[0][0]["content"]
+        assert "imperative verb" in policy and "24 characters" in policy
+    finally:
+        service.shutdown()
+
+
+def test_overlong_title_is_capped_before_saving_and_reopening(tmp_path):
+    model = Titles('{"title":"Fix login redirect behavior"}')
+    model.release.set()
+    path = tmp_path / "chat.json"
+    service = desktop(model, path)
+    try:
+        service.run("Users are redirected incorrectly after signing out.")
+        service.titles.drain()
+        assert service.store.thread_summary()["title"] == "Fix login redirect"
+    finally:
+        service.shutdown()
+    assert ConversationStore(path).thread_summary()["title"] == "Fix login redirect"
+
+
+def test_title_limit_preserves_legacy_records(tmp_path):
+    from app.conversation.titles import navigation_title
+    path = tmp_path / "chat.json"
+    store = ConversationStore(path)
+    assert store.rename_session(store.session_id, "a" * 24)
+    with pytest.raises(ValueError):
+        store.rename_session(store.session_id, "b" * 25)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["title"] = "x" * 28
+    path.write_text(json.dumps(document), encoding="utf-8")
+    reopened = ConversationStore(path)
+    assert navigation_title(reopened.thread_summary()) == "x" * 23 + "…"
+    assert reopened.thread_summary()["title"] == "x" * 28
+
+
+def test_title_screening_precedes_clipping():
+    from app.conversation.titles import _POLICY, _excerpt
+    assert _parse(json.dumps({"title": "Fix issue in the login flow password=synthetic-fixture"})) == ""
+    assert _parse(json.dumps({"title": "Review " + "x" * 30}), sensitive=lambda t: "x" * 30 in t) == ""
+    assert _parse('{"title":"Could you please help me"}') == ""
+    assert _parse('{"title":"Fix ABC-123 login!"}') == "Fix ABC-123 login"
+    assert _fallback("Debug C:/private/report.py startup") == "Debug startup"
+    assert _fallback('Debug "C:/private/secret project file" startup') == "Debug startup"
+    excerpt = _excerpt("🚀" * 1200 + "修复登录")
+    assert len((_POLICY + excerpt).encode()) <= 960 and excerpt.endswith("修复登录")
+
+
 def test_markdown_subjects_keep_words_without_links_or_code_blocks():
     from app.conversation.titles import navigation_title
-    assert _fallback("Explain `merge` conflicts") == "Merge conflicts"
+    assert _fallback("Explain `merge` conflicts") == "Explain merge conflicts"
     assert _fallback("/goal Review [expenses](https://example.test/expenses)") == "Review expenses"
     assert _fallback("Debug `C:\\private\\report.py` startup") == "Debug startup"
     assert _fallback("Fix the parser ```python\nprivate_value = 10") == "Fix the parser"
-    assert navigation_title({"title": "Explain `merge` conflicts"}) == "Merge conflicts"
+    assert navigation_title({"title": "Explain `merge` conflicts"}) == "Explain merge conflicts"
     assert navigation_title({"title": "My own name", "named": True}) == "My own name"
 
 
 def test_unicode_length_and_formatting():
-    assert _parse(json.dumps({"title": "“🚂 " + "o\u030b" * 28 + "!”"})) == "ő" * 28
-    assert _parse(json.dumps({"title": "会" * 27 + " 名"})) == ""
+    assert _parse(json.dumps({"title": "“🚂 " + "o\u030b" * 28 + "!”"})) == "ő" * 24
+    assert _parse(json.dumps({"title": "会" * 27 + " 名"})) == "会" * 24
     assert _parse('{"title":"Title: Budapest by Rail..."}') == "Budapest by Rail"
-    assert _fallback("Segíts megérteni, hogyan működik a mesterséges intelligencia") == "A mesterséges intelligencia"
+    assert _fallback("Segíts megérteni, hogyan működik a mesterséges intelligencia") == "Segíts megérteni, hogya…"
 
 
 WAREHOUSE_REQUEST = (
@@ -349,11 +408,11 @@ WAREHOUSE_REQUEST = (
 
 
 def test_title_prioritizes_deliverable_over_setup_and_prohibitions():
-    assert _fallback(WAREHOUSE_REQUEST) == "Warehouse Simulation"
-    assert _fallback("Build a weather app") == "Weather App"
-    assert _fallback("Create a budget tracker") == "Budget Tracker"
+    assert _fallback(WAREHOUSE_REQUEST) == "Build warehouse simulat…"
+    assert _fallback("Build a weather app") == "Build a weather app"
+    assert _fallback("Create a budget tracker") == "Create a budget tracker"
     assert _fallback("Create a folder for my project. Build a local train schedule dashboard using Python. "
-                     "Do not touch existing data.") == "Train Schedule Dashboard"
+                     "Do not touch existing data.") == "Build train schedule da…"
 
 
 def test_cloud_title_during_blocked_first_reply(tmp_path, make_engine):
@@ -382,7 +441,7 @@ def test_cloud_title_during_blocked_first_reply(tmp_path, make_engine):
             reply = pool.submit(service.run, WAREHOUSE_REQUEST)
             assert started.wait(5) and saved.wait(5)
             assert not reply.done() and service.store.pending_turn()
-            assert service.store.thread_summary()["title"] == "Warehouse Simulation"
+            assert service.store.thread_summary()["title"] == "Build warehouse simulat…"
             assert service.store.visible_messages()[0].content == WAREHOUSE_REQUEST
             assert len(requests) == 2
             title_request = next(body for body in requests if "text" in body)
@@ -390,7 +449,7 @@ def test_cloud_title_during_blocked_first_reply(tmp_path, make_engine):
             assert "warehouse simulation" in prompt and "existing personal files" not in prompt
             release.set()
             assert reply.result(timeout=5) == "Finished"
-            assert service.store.thread_summary()["title"] == "Warehouse Simulation"
+            assert service.store.thread_summary()["title"] == "Build warehouse simulat…"
         finally:
             release.set()
             service.shutdown()
@@ -442,7 +501,7 @@ def test_recipient_change_stops_inflight_title_without_resending(tmp_path, make_
         assert stopped.wait(3)
         service.titles.drain()
         assert len(requests) == 2 and not engine._title_runners
-        assert service.store.thread_summary()["title"] == "Budget Tracker"
+        assert service.store.thread_summary()["title"] == "Build a budget tracker"
     finally:
         service.shutdown()
 
@@ -465,6 +524,8 @@ def test_next_reply_preempts_slow_tool_free_title_projection(tmp_path, make_engi
         assert entered.wait(3)
         title = next(body for body in requests if "text" in body)
         assert title["text"]["format"]["name"] == "conversation_title"
+        assert title["text"]["format"]["schema"]["properties"]["title"] == {
+            "type": "string", "minLength": 1, "maxLength": 24}
         assert title["max_output_tokens"] <= 128 and "tools" not in title and not title["store"]
         assert service.run("Show a branch example") == "Synthetic reply"
         assert len(requests) == 3

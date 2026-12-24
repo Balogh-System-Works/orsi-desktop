@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, model
 
 from app.state.storage import JsonStore
 from app.security.confidentiality import scope_accepts
+from app.conversation import THREAD_TITLE_MAX_CHARS
 from app.conversation.attachments import AttachmentStore
 from app.inference.attachments import AttachmentError, AttachmentReference, attachment_references
 from app.inference.completion import CompletionMetadata, CompletionText
@@ -199,6 +200,7 @@ class Conversation(BaseModel):
                                 pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
     created_at: str = Field(default_factory=_now)
     updated_at: str = Field(default_factory=_now)
+    # Existing profiles may contain 25–28 character names. New writes are capped in rename_session.
     title: str | None = Field(default=None, min_length=1, max_length=28)
     messages: list[ChatMessage] = Field(default_factory=list)
     session_status: Literal["active", "closed"] = "active"
@@ -1563,7 +1565,7 @@ class ConversationStore:
         """Apply a manual name or compare and set a generated name on its original record."""
         from app.vault.session import PersonalPath
 
-        if not isinstance(title, str) or not title.strip() or len(title) > 28:
+        if not isinstance(title, str) or not title.strip() or len(title) > THREAD_TITLE_MAX_CHARS:
             raise ValueError("Invalid conversation title.")
         # Keep a protected archive read and update in one session operation.
         operation = self.path.session.operation() if isinstance(self.path, PersonalPath) else nullcontext()
@@ -1613,6 +1615,7 @@ class ConversationStore:
     def _thread_summary(cls, document):
         last = document.turns[-1] if document.turns else None
         return {**cls._session_summary(document), "named": bool(document.title), "directory": document.working_directory,
+                "empty": not (document.messages or document.turns or document.title),
                 "activity_at": document.messages[-1].timestamp if document.messages else document.created_at,
                 "status": str(last.outcome.status) if last and last.outcome else ("interrupted" if last else "idle")}
 
@@ -1675,6 +1678,7 @@ class ConversationStore:
         directory = value.get("working_directory")
         summary["directory"] = directory if isinstance(directory, str) else None
         turns = value.get("turns")
+        summary["empty"] = not (messages or turns or header.title)
         last = turns[-1] if isinstance(turns, list) and turns else None
         outcome = last.get("outcome") if isinstance(last, dict) else None
         status = outcome.get("status") if isinstance(outcome, dict) else ("interrupted" if last else "idle")

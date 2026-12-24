@@ -19,6 +19,7 @@ from threading import RLock
 from typing import Any, Iterable
 from uuid import uuid4
 
+from app.conversation import THREAD_TITLE_MAX_CHARS
 from app.inference.cloud_errors import CLOUD_ACCESS_DENIED, CLOUD_INPUT_BLOCKED, CloudErrorCode, CloudInferenceError
 from app.inference.completion import CompletionMetadata, CompletionText, IncompleteResponseError, TokenUsage, ResponseFailureReason
 from app.inference.engine import InferenceEngine, InferenceUnavailable
@@ -807,10 +808,12 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             body["max_output_tokens"] = min(limit, profile.max_output_tokens)
             field = "title" if title else "suggestion"
             if not title or contract.structured_output:
+                field_schema = ({"type": "string", "minLength": 1, "maxLength": THREAD_TITLE_MAX_CHARS}
+                                if title else {"type": ["string", "null"]})
                 body["text"] = {"format": {
                     "type": "json_schema", "name": "conversation_title" if title else "follow_up", "strict": True,
                     "schema": {"type": "object", "additionalProperties": False,
-                               "properties": {field: {"type": ["string", "null"]}},
+                               "properties": {field: field_schema},
                                "required": [field]},
                 }}
         if contract.efforts != ("none",):

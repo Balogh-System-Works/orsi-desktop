@@ -2,12 +2,14 @@
 import logging
 
 from PySide6.QtCore import QObject, QEvent, QTimer, QSignalBlocker, QRunnable, QThreadPool, Signal, Qt
-from PySide6.QtWidgets import QInputDialog, QStackedWidget, QToolTip
+from PySide6.QtWidgets import QStackedWidget, QToolTip, QLabel
 
+from app.security.confidentiality import inference_scope
 from app.state.storage import JsonStore
 from app.conversation.titles import navigation_title
 from app.ui.observability import HostSampler, UNKNOWN, git_summary, health, usage
 from app.ui.thread_panels import Inspector, Navigation, button, inspector_icon
+from app.ui.theme_runtime import apply_theme_style
 from app.ui.workstation import WorkstationRuntime
 
 log = logging.getLogger(__name__)
@@ -29,6 +31,19 @@ class GitRead(QRunnable):
 
 def is_active(view):
     return view is not None and (view.runtime.turn is not None or view._visualization_band is not None)
+
+
+def has_draft(view):
+    return bool(not view.input.document().isEmpty() or view.attachment_tray.count
+                or view.attachment_tray.is_processing or view.skill_picker.selected_name
+                or view._dictation or view._voice_view_active)
+
+
+def blank_composer(view):
+    if (view._closing or view.thread or view._settings_busy or is_active(view)
+            or has_draft(view) or view.service.pending_task or view.service.store.has_processing_history):
+        return False
+    return view.service.store.thread_summary()["empty"]
 
 
 def status(view, saved):
@@ -88,14 +103,11 @@ class ThreadCoordinator(QObject):
         self.unread = {key for key in settings.get("unread", []) if isinstance(key, str) and key in self.records}
         self.visible = [settings.get(key, True) is True for key in ("threads", "inspector")]
         self.preferred = 0
-        self.left = Navigation(owner.window, lambda: self.toggle(0, False),
-                               self.new_thread, self.rename)
+        self.left = Navigation(owner.window)
         self.left.picked.connect(self.select)
-        self.left.suggest.clicked.connect(lambda: owner.window.suggest_thread_title())
-        self.left.release.clicked.connect(self.release_current)
         self.resume = button("Resume checkpoint", "Continue this verified checkpoint")
         self.resume.clicked.connect(lambda: owner.window._resume_checkpoint_task())
-        self.left.layout_box.insertWidget(2, self.resume)
+        self.left.layout_box.insertWidget(1, self.resume)
         self.right = Inspector(owner.window, lambda: self.toggle(1, False), self.inspect)
         self.sampler = HostSampler(owner.manager.application_root)
         self.clock = QTimer(self)
@@ -128,6 +140,7 @@ class ThreadCoordinator(QObject):
         view.inspect_button = button("", "Show or hide inspector")
         inspector_icon(view)
         view.theme_controller.changed.connect(lambda: inspector_icon(view))
+        view.input.textChanged.connect(lambda: self._draft_changed(view))
         view.attachment_tray.changed.connect(lambda: self._sources_changed(view))
         view.notification_toggle.toggled.connect(self.sync_notifications)
         view.gui_language_changed.connect(self.sync_language)
@@ -135,8 +148,16 @@ class ThreadCoordinator(QObject):
         view.inspect_button.setFixedSize(view.history_button.size())
         view.inspect_button.setCheckable(True)
         view.inspect_button.toggled.connect(lambda checked: self.toggle(1, checked))
-        view.app_controls.layout().addWidget(view.inspect_button)
-        view.app_controls.setFixedWidth(view.app_controls.width() + 38)
+        controls = view.app_controls.layout()
+        view.app_controls_separator.hide()
+        view.history_controls_separator.hide()
+        controls.setSpacing(0)
+        view.thread_brand = QLabel("O.R.S.I.")
+        controls.insertWidget(0, view.thread_brand, 1)
+        apply_theme_style(view.thread_brand, "QLabel {background:transparent; color:#c6cbd5; font-family:Saira; font-size:23px;}")
+        controls.addWidget(view.inspect_button)
+        view.new_session_button.setAccessibleName("New thread")
+        view.new_session_button.setToolTip("New thread in this workspace")
         view.installEventFilter(self)
 
     def _receive_title(self, identity, title):
@@ -150,7 +171,15 @@ class ThreadCoordinator(QObject):
             self.records[identity] = dict(record, title=title, named=True)
         self.refresh()
 
+    def _draft_changed(self, view):
+        if self.closed or view._closing or self.switching:
+            return
+        record = self.records.get(view.service.store.session_id)
+        if record and record["empty"] and has_draft(view) != view._listed_draft:
+            self.refresh()
+
     def _sources_changed(self, view):
+        self._draft_changed(view)
         if not self.closed and self.owner.window is view and not view._closing:
             self.metrics()
 
@@ -183,6 +212,9 @@ class ThreadCoordinator(QObject):
         shown = self.visible.copy()
         if all(shown) and view.width() < 1150:
             shown[1 - self.preferred] = False
+        view.thread_brand.setVisible(shown[0])
+        view.app_controls.setFixedHeight(42 if shown[0] else view.history_button.height())
+        view.app_controls.setFixedWidth(self.left.width() - 16 if shown[0] else 4 * view.history_button.width())
         for rail, control, enabled in zip((self.left, self.right),
                 (view.history_button, view.inspect_button), shown):
             with QSignalBlocker(control):
@@ -245,20 +277,6 @@ class ThreadCoordinator(QObject):
                 view.web_search_toggle.setChecked(enabled)
             view._update_context_window()
 
-    def rename(self, *, suggestion=None):
-        view = self.owner.window
-        store = view.service.store
-        identity = store.session_id
-        text, ok = QInputDialog.getText(view, "Rename thread", "Title (up to 28 characters)",
-                                       text=suggestion or navigation_title(self.records[identity]))
-        if ok and not self.closed and view is self.owner.window and store.session_id == identity:
-            try:
-                if not store.rename_session(identity, text.strip()):
-                    raise ValueError
-                self.refresh()
-            except (ValueError, RuntimeError, OSError):
-                view._attachment_notice("Use a short title and try again after the turn finishes.")
-
     def new_thread(self):
         self.left.search.clear()
         self.select(None)
@@ -306,6 +324,18 @@ class ThreadCoordinator(QObject):
             return
         if identity == old.service.store.session_id:
             return
+        if identity is None:
+            if blank_composer(old):
+                old.input.setFocus()
+                return
+            # Reuse a hidden blank only within the same workspace and recipient.
+            for candidate in self.views:
+                if (candidate is not old and blank_composer(candidate)
+                        and candidate.service.selected_directory == old.service.selected_directory
+                        and candidate.composer_model_selector.currentData() == old.composer_model_selector.currentData()
+                        and inference_scope(candidate.inference) == inference_scope(old.inference)):
+                    identity = candidate.service.store.session_id
+                    break
         self.switching = True
         try:
             view = self._live().get(identity)
@@ -394,22 +424,21 @@ class ThreadCoordinator(QObject):
             if previous and previous != item["session_id"]:
                 view.runtime.failed = False
             view._listed_thread = item["session_id"]
+            view._listed_draft = item["empty"] and has_draft(view)
             self.records[item["session_id"]] = item
-        groups = {"Active": [], "Inactive": []}
+        groups = {"Active": [], "Finished": []}
         for record in sorted(self.records.values(), key=lambda row: (row["activity_at"], row["session_id"]), reverse=True):
             key = record["session_id"]
             view = live.get(key)
-            rows = groups["Active" if is_active(view) else "Inactive"]
-            rows.append((key, navigation_title(record), status(view, record["status"]),
-                         key in self.unread, record["directory"]))
+            state = status(view, record["status"])
+            if state == "Idle" and record["empty"]:
+                if not view or not view._listed_draft:
+                    continue
+                state = "Draft"
+            section = "Active" if is_active(view) else "Finished"
+            groups[section].append((key, navigation_title(record), state, key in self.unread, record["directory"]))
         self.left.populate(list(groups.items()), selected)
         self.resume.setVisible(current.service.pending_task is not None)
-        self.left.rename.setEnabled(current.thread is None)
-        self.left.suggest.setEnabled(current.thread is None and not current._settings_busy
-                                     and current.service.pending_task is None and bool(current.chat._messages)
-                                     and not current.service.store.history_only)
-        self.left.release.setVisible(current is not self.views[0])
-        self.left.release.setEnabled(current.thread is None)
         self.right.show_values({"Active": str(len(groups["Active"])), "Runtime": health(self.views)})
         self.progress(current)
         if current.service.selected_directory != self.directory:
@@ -484,9 +513,7 @@ class ThreadCoordinator(QObject):
         self.clock.stop()
         self.pool.clear()
         self.pool.waitForDone()
-        self.left.items.clear()
-        self.left.search.clear()
-        self.left.signature = None
+        self.left.clear()
         self.right.show_values(dict.fromkeys(self.right.fields, ""))
         self.records.clear()
         self.unread.clear()

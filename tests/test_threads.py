@@ -114,6 +114,40 @@ def send(owner, prompt):
     return view
 
 
+def test_thread_sidebar_groups_timer_and_finished_toggle(tmp_path):
+    with desktop(tmp_path) as owner:
+        nav = owner.threads.left
+        project = str(tmp_path / "Field notes")
+        rows = [("a", "One", "Running", False, project), ("b", "Two", "Running", False, project)]
+        groups = [("Active", rows), ("Finished", [("c", "Three", "Completed", False, None)])]
+        nav.populate(groups, "a")
+        assert nav.items.count() == 5
+        assert nav.items.item(0).data(Qt.ItemDataRole.AccessibleDescriptionRole) == "Field notes"
+        assert nav.items.item(4).data(Qt.ItemDataRole.AccessibleTextRole) == "Three, Finished"
+        assert nav.timer.isActive() and set(nav.running) == {"a", "b"}
+        started = nav.running["a"]
+        nav.populate(groups, "b")
+        toggle = nav.items.itemWidget(nav.finished_header)
+        assert toggle.isChecked() and toggle.text() == "Finished threads  (1)"
+        QTest.mouseClick(toggle, Qt.MouseButton.LeftButton)
+        assert nav.items.item(4).isHidden() and not nav.items.item(1).isHidden()
+        assert not nav.finished_header.isHidden()
+        nav.search.setText("Three")
+        assert nav.items.item(0).isHidden() and nav.items.item(4).isHidden()
+        nav.search.clear()
+        nav.populate([("Active", rows[:1]), groups[1]], "c")
+        assert nav.running == {"a": started} and nav.items.currentItem().isHidden()
+        toggle = nav.items.itemWidget(nav.finished_header)
+        assert not toggle.isChecked()
+        QTest.mouseClick(toggle, Qt.MouseButton.LeftButton)
+        assert not nav.items.currentItem().isHidden()
+        nav.search.setText("One")
+        assert nav.finished_header.isHidden()
+        nav.search.clear()
+        nav.populate(groups[1:], "c")
+        assert not nav.timer.isActive() and not nav.running
+
+
 def test_thread_navigation_keeps_native_window(tmp_path):
     from PySide6.QtCore import QEvent, QObject
 
@@ -145,7 +179,7 @@ def test_thread_navigation_keeps_native_window(tmp_path):
             assert owner.window.input.isVisible()
             assert [v for v in host.views if v._root.isVisible()] == [owner.window]
 
-        QTest.mouseClick(host.left.create, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(owner.window.new_session_button, Qt.MouseButton.LeftButton)
         second = owner.window
         assert second is not first
         stable()
@@ -184,10 +218,85 @@ def thread_groups(host):
         key = item.data(Qt.ItemDataRole.UserRole)
         if not key:
             section = item.data(Qt.ItemDataRole.AccessibleTextRole)
-            groups[section] = []
+            groups.setdefault(section, [])
         else:
             groups[section].append(key)
     return groups
+
+
+def test_new_thread_reuses_blank_composer_and_ignores_empty_archives(tmp_path):
+    with desktop(tmp_path) as owner:
+        host = owner.threads
+        first = owner.window
+        store = first.service.store
+        empty = store.open_thread()
+        host.reload_catalog()
+        host.refresh()
+        assert empty.session_id in host.records
+        for _ in range(10):
+            owner.window.new_session_button.click()
+        assert host.views == [first] and not thread_groups(host)
+        assert [row["session_id"] for row in store.thread_catalog()] == [empty.session_id]
+
+        first.input.setPlainText("Keep my unsent draft")
+        assert thread_groups(host) == {"Finished": [store.session_id]}
+        for _ in range(10):
+            owner.window.new_session_button.click()
+        blank = owner.window
+        assert blank is not first and len(host.views) == 2
+        assert len(store.thread_catalog()) == 2 and host.left.items.currentItem() is None
+        host.select(store.session_id)
+        assert owner.window is first and first.input.toPlainText() == "Keep my unsent draft"
+        host.new_thread()
+        assert owner.window is blank and len(host.views) == 2
+        workspace = tmp_path / "Other workspace"
+        workspace.mkdir()
+        blank._select_directory(workspace)
+        host.select(store.session_id)
+        host.new_thread()
+        assert owner.window is not blank and owner.window.service.selected_directory is None
+        host.select(store.session_id)
+        first.input.clear()
+        assert not thread_groups(host)
+
+
+def test_attachment_only_draft_is_preserved_when_opening_new_thread(tmp_path):
+    with desktop(tmp_path) as owner:
+        host = owner.threads
+        first = owner.window
+        source = tmp_path / "draft.txt"
+        source.write_text("Synthetic notes")
+        first.attachment_tray.add_paths([source])
+        until(lambda: not first.attachment_tray.is_processing)
+        assert first.attachment_tray.count == 1
+        host.new_thread()
+        assert owner.window is not first and not owner.window.attachment_tray.count
+        assert thread_groups(host) == {"Finished": [first.service.store.session_id]}
+        host.select(first.service.store.session_id)
+        assert owner.window is first and first.attachment_tray.count == 1
+
+
+def test_finished_toggle_includes_all_inactive_outcomes(tmp_path):
+    with desktop(tmp_path) as owner:
+        host = owner.threads
+        owner.window.input.setPlainText("Unsent draft")
+        draft = owner.window.service.store.session_id
+        outcomes = ["failed", "cancelled", "interrupted", "incomplete", "completed"]
+        for index, outcome in enumerate(outcomes):
+            host.records[outcome] = dict(host.records[draft], session_id=outcome, status=outcome,
+                                         title=outcome, named=True, activity_at=f"2000-01-0{index + 1}")
+        host.refresh()
+        assert thread_groups(host) == {"Finished": [draft, *reversed(outcomes)]}
+        nav = host.left
+        toggle = nav.items.itemWidget(nav.finished_header)
+        assert toggle.text() == "Finished threads  (6)"
+        toggle.click()
+        assert all(nav.items.item(i).isHidden() for i in range(1, nav.items.count()))
+        nav.search.setText("failed")
+        assert toggle.text() == "Finished threads  (1)"
+        toggle.click()
+        assert thread_groups(host) == {"Finished": ["failed"]}
+        assert nav.items.item(nav.items.count() - 1).data(Qt.ItemDataRole.AccessibleTextRole) == "failed, Failed"
 
 
 def test_switch_concurrent_streams_detach_and_cancel(tmp_path):
@@ -198,7 +307,7 @@ def test_switch_concurrent_streams_detach_and_cancel(tmp_path):
         owner.window._select_directory(project)
         first = send(owner, "Review the release notes")
         key = first.service.store.session_id
-        host.left.create.click()
+        owner.window.new_session_button.click()
         assert owner.window is not first
         second = send(owner, "Check the installation guide")
         other = second.service.store.session_id
@@ -223,13 +332,13 @@ def test_switch_concurrent_streams_detach_and_cancel(tmp_path):
         assert host.active == 3 and host.right.fields["Active"].text() == "3"
         assert len({view.worker.run_id for view in (first, second, third)}) == 3
         until(lambda: host.records[latest]["named"])
-        assert host.records[latest]["title"] == "Merge conflicts"
+        assert host.records[latest]["title"] == "Explain merge conflicts"
         assert thread_groups(host) == {"Active": [latest, other, key]}
         host.new_thread()
         fourth = owner.window
         draft = fourth.service.store.session_id
         fourth.input.setPlainText("Keep this draft")
-        assert thread_groups(host) == {"Active": [latest, other, key], "Inactive": [draft]}
+        assert thread_groups(host) == {"Active": [latest, other, key], "Finished": [draft]}
         shot(owner, "grouped")
         sampler = host.sampler
         before = monotonic()
@@ -247,12 +356,12 @@ def test_switch_concurrent_streams_detach_and_cancel(tmp_path):
         first.cancel_current_task()
         until(lambda: first.thread is None)
         assert first.inference.local.stopped.is_set() and not second.inference.local.stopped.is_set()
-        assert thread_groups(host) == {"Active": [latest, other], "Inactive": [key, draft]}
+        assert thread_groups(host) == {"Active": [latest, other], "Finished": [key, draft]}
         third.inference.local.release.set()
         until(lambda: third.thread is None)
         second.inference.local.release.set()
         until(lambda: second.thread is None)
-        assert thread_groups(host) == {"Inactive": [other, latest, key, draft]}
+        assert thread_groups(host) == {"Finished": [other, latest, key, draft]}
         assert other in host.unread
         shot(owner, "unread")
         host.select(other)
@@ -261,7 +370,7 @@ def test_switch_concurrent_streams_detach_and_cancel(tmp_path):
         assert "Draft 2" not in str(first.service.store.messages())
         host.select(draft)
         assert fourth.input.toPlainText() == "Keep this draft"
-        assert thread_groups(host) == {"Inactive": [other, latest, key, draft]}
+        assert thread_groups(host) == {"Finished": [other, latest, key, draft]}
 
 
 @pytest.mark.parametrize("switch", [True, False])
@@ -382,6 +491,7 @@ def test_git_workspace_and_selected_usage(tmp_path):
         first = owner.window
         first._select_directory(project)
         first_id = first.service.store.session_id
+        first.input.setPlainText("Keep the original workspace draft")
         host.new_thread()
         second = owner.window
         assert second.service.selected_directory == project
@@ -617,21 +727,20 @@ def test_warehouse_subject_visible_while_local_title_and_reply_are_pending(tmp_p
         view.submit()
         key = view.service.store.session_id
         try:
-            until(lambda: started.is_set() and host.records[key].get("preview") == "Warehouse Simulation")
+            until(lambda: started.is_set() and host.records[key].get("preview") == "Build warehouse simulat…")
             current = host.left.items.currentItem()
-            assert "Warehouse Simulation" in current.data(Qt.ItemDataRole.AccessibleTextRole)
+            assert "Build warehouse simulat…" in current.data(Qt.ItemDataRole.AccessibleTextRole)
             assert not view.inference.local.inputs
         finally:
             release.set()
         until(lambda: host.records[key]["named"] and view.runtime.partial_text)
-        assert host.records[key]["title"] == "Warehouse Simulation"
+        assert host.records[key]["title"] == "Build warehouse simulat…"
         view.inference.local.release.set()
         until(lambda: view.thread is None)
 
 
-def test_contextual_local_name_and_explicit_preview_preserve_history(tmp_path, monkeypatch):
+def test_contextual_local_name_preserves_history(tmp_path, monkeypatch):
     from app.inference.summary_request import summary_token_limit
-    from app.ui.threads import QInputDialog
 
     calls = []
     reply = Independent.respond
@@ -639,7 +748,7 @@ def test_contextual_local_name_and_explicit_preview_preserve_history(tmp_path, m
         if summary_token_limit() is None:
             return reply(self, messages)
         calls.append((summary_token_limit(), messages))
-        return '{"title":"Missing calendar entries"}' if len(calls) == 1 else '{"title":"Calendar sync repair"}'
+        return '{"title":"Missing calendar entries"}'
 
     monkeypatch.setattr(Independent, "supports_local_titles", True, raising=False)
     monkeypatch.setattr(Independent, "respond", respond)
@@ -649,7 +758,7 @@ def test_contextual_local_name_and_explicit_preview_preserve_history(tmp_path, m
         prompt = "I have a question for you. Why are my calendar events disappearing after sync?"
         view = send(owner, prompt)
         key = view.service.store.session_id
-        assert len(calls) == 1 and not host.left.suggest.isEnabled()
+        assert len(calls) == 1
         until(lambda: host.records[key]["named"])
         assert view.thread.isRunning() and host.records[key]["title"] == "Missing calendar entries"
         view.inference.local.release.set()
@@ -660,16 +769,7 @@ def test_contextual_local_name_and_explicit_preview_preserve_history(tmp_path, m
         messages = view.service.store.messages()
         assert view.service.store.rename_session(key, "My custom name")
         host.refresh()
-        previews = []
-        def preview(*args, text):
-            previews.append(text)
-            return text, len(previews) == 2
-        monkeypatch.setattr(QInputDialog, "getText", preview)
-        for expected in ("My custom name", "Calendar sync repair"):
-            host.left.suggest.click()
-            until(lambda: view.thread is None)
-            assert host.records[key]["title"] == expected
-        assert previews == ["Calendar sync repair"] * 2
+        assert host.records[key]["title"] == "My custom name"
         assert view.service.store.messages() == messages
         assert len(view.inference.local.inputs) == 1
 
@@ -688,6 +788,7 @@ def test_archived_title_arrives_after_workspace_change_without_reordering(tmp_pa
     monkeypatch.setattr(ConversationTitles, "_generate", delayed)
     with desktop(tmp_path, encrypted=True) as owner:
         host = owner.threads
+        owner.window.input.setPlainText("Keep the first draft")
         host.new_thread()
         view = send(owner, "Explain [cloud costs](https://example.test/guide)")
         key = view.service.store.session_id
@@ -701,14 +802,14 @@ def test_archived_title_arrives_after_workspace_change_without_reordering(tmp_pa
             view._show_new_scope()
             new = view.service.store.session_id
             order = thread_groups(host)
-            assert order["Inactive"][:2] == [new, key]
+            assert new not in order["Finished"] and key in order["Finished"]
         finally:
             release.set()
         until(lambda: host.records[key]["named"], 5)
-        assert host.records[key]["title"] == "Cloud costs"
+        assert host.records[key]["title"] == "Explain cloud costs"
         assert not host.records[new]["named"] and thread_groups(host) == order
         host.left.search.setText("research")
-        assert thread_groups(host) == {"Inactive": [new]}
+        assert not thread_groups(host)
         host.left.search.clear()
         before = host.records[key]["updated_at"]
         host.select(key)
@@ -722,6 +823,7 @@ def test_archived_title_arrives_after_workspace_change_without_reordering(tmp_pa
 def test_search_release_and_continue_encrypted_thread(tmp_path):
     with desktop(tmp_path, encrypted=True) as owner:
         host = owner.threads
+        owner.window.input.setPlainText("Keep the first draft")
         host.new_thread()
         original = send(owner, "Review field manual")
         key = original.service.store.session_id
@@ -731,7 +833,12 @@ def test_search_release_and_continue_encrypted_thread(tmp_path):
         host.refresh()
         host.left.search.setText("manual")
         assert sum(not host.left.items.item(i).isHidden() for i in range(host.left.items.count())) == 2
-        host.left.release.click()
+        toggle = host.left.items.itemWidget(host.left.finished_header)
+        toggle.click()
+        assert owner.window is original and host.left.items.currentItem().isHidden()
+        toggle.click()
+        assert host.left.items.currentItem().isSelected()
+        host.release_current()
         until(lambda: len(host.views) == 1)
         assert key in host.records
         host.select(key)
