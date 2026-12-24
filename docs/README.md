@@ -2,6 +2,7 @@
 
 - [Start O.R.S.I. and configure a profile](getting-started.md)
 - [Application architecture](../ARCHITECTURE.md)
+- [How a Desktop run ends](completion-architecture.md)
 - [Portable maintenance policy](portable-maintenance.md)
 - [Privacy, network access, and deletion](privacy.md)
 - [Security and trust boundaries](security-architecture.md)

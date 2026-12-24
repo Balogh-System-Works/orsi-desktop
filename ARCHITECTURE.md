@@ -24,34 +24,26 @@ use asynchronous shutdown while Qt continues delivering worker completions.
 The installation lock is released after profile shutdown. See
 [background operation](docs/getting-started.md#use-desktop-in-the-background).
 
-## Verification before an agent reply
+## Verification and the final reply
 
-The [completion check](app/orchestration/verification_gate.py) runs before the
-agent runtime accepts a final reply. It derives requirements from the current
-request, structured file operations and recognizable shell saves. It matches
-project checks to changed paths and counts document assessments by file and
-revision. Later changes can invalidate receipts. Shell output and assistant
-claims cannot waive a check.
+The model decides when a run is finished. Verification never withholds its
+final reply. The [completion report](app/orchestration/completion_report.py)
+compares the request with the settled tool receipts. It puts failed checks
+above the reply and gaps below it. It cannot reject or replace a reply, and
+execution status stays separate from verification.
 
-Only an explicitly requested check or evidence of a concrete problem can
-hold up delivery. A check inferred from a file type, save or creation request
-can be missing, incomplete, unavailable or stale. In that case the runtime
-keeps the first answer, places the limitations above it, and records a
-`qualified` decision with unknown fulfillment. No further model request is
-made for those gaps. Qualification never upgrades a receipt to a pass.
+If the user asked for a check in plain words and no current result exists, the
+runtime sends one reminder per run. The checkpoint records it, so a restart or
+a later tool call cannot repeat it. Checks that nobody requested, denials and
+missing tools never cause another model request.
 
-Explicit checks retain up to two corrections without progress and six in
-total. A denial, cancellation or recorded defect cannot be bypassed with a
-qualified answer. A blocked or exhausted mandatory check produces an unfinished
-handoff. Structured report writes preserve code checks. General shell commands
-can invalidate earlier evidence. Explicit skips apply only to their scope.
-See [Desktop completion policy](docs/balanced-completion.md) for examples and
-the [earlier investigation](docs/completion-integrity.md) for the architecture
-map, checkpoint state and diagnostics.
+Structured file edits show which code and UI checks are out of date. Documents
+are compared with the inspected file. A shell command alone proves neither.
+Request recognition uses English phrases.
 
-Scope recognition uses English request patterns and observed operations. Opaque
-scripts can hide output paths, and an unnamed format cannot distinguish multiple
-files of that format. Ordinary chat does not use this agent completion check.
+See [How a run ends](docs/completion-architecture.md) for the component map,
+decision tables, measurements and maintenance rules. Ordinary chat does not use
+this report.
 
 ## Document support
 

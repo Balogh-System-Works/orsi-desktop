@@ -2,6 +2,7 @@
 import base64
 import hashlib
 
+from app.agent.source_evidence import changed_since
 from app.capabilities.project_verification import (ProjectInspectCapability,
     MAX_INSPECTION_IMAGES, MAX_INSPECTION_IMAGE_BYTES)
 
@@ -112,6 +113,7 @@ def inspection_guidance(calls, deliveries):
     if not deliveries:
         return ""
     images = inspection_evidence(calls, deliveries)
+    positions = {item.result.call_id: index for index, item in enumerate(calls)}
     hints = []
     for key, image in images.items():
         if image["delivered"]:
@@ -121,7 +123,12 @@ def inspection_guidance(calls, deliveries):
             categories = [name for name in ("narrow_text_layout", "text_overlap", "text_clipping",
                           "heading_obstruction", "control_obstruction")
                           if any(f.get("category") == name for f in findings)]
-            history = " stale" if image["stale"] else " earlier" if image.get("reinspected_by") else ""
+            # Only a known edit makes a capture stale here. Calling it stale after
+            # every shell command prompted paid inspections of unchanged pages.
+            index = positions[image["call_id"]]
+            arguments = calls[index].call.arguments
+            edited = changed_since(calls, index, arguments.get("project_path"), arguments.get("kind"))
+            history = " stale" if edited else " earlier" if image.get("reinspected_by") else ""
             note = f" ({len(findings)} layout advisories, {', '.join(categories)})" if findings else ""
             hints.append(f"{key} {status}{history}{note}")
     return ("\nRecent acknowledged screenshots (image ID, model report). requires_review is the capture-time flag. "

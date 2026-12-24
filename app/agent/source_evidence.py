@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import hashlib
 import os
 
+from app.capabilities.contracts import CapabilityErrorCode
+
 
 def path_key(value):
     return os.path.normcase(os.path.normpath(value)) if isinstance(value, str) else None
@@ -11,6 +13,38 @@ def path_key(value):
 
 def shell_may_mutate(call):
     return call.capability == 'shell.run' and call.arguments.get('action', 'run') not in {'status', 'list'}
+
+
+STRUCTURED_CHANGES = {'filesystem.copy', 'filesystem.move', 'filesystem.trash', 'filesystem.edit_text', 'filesystem.write_text'}
+# Documentation and deliverables next to the code. Saving one cannot change
+# what a test, build or browser check of the project observed.
+_ANCILLARY = {'.md', '.markdown', '.rst', '.log', '.pdf', '.docx', '.xlsx', '.pptx'}
+
+
+def changed_since(calls, index, path, kind):
+    """Whether a structured file operation after calls[index] changed what that check covered.
+
+    Shell text cannot show which files a command changed. A later command is an
+    unknown, not a confirmed change, and callers must not report it as one.
+    """
+    checked = path_key(path)
+    if checked is None:
+        return False
+    for item in calls[index + 1:]:
+        name, error = item.call.capability, item.result.error
+        if name not in STRUCTURED_CHANGES or not (item.result.success
+                or error is not None and error.code == CapabilityErrorCode.OUTCOME_UNKNOWN):
+            continue
+        output = item.result.output or {}
+        keys = ('destination_path',) if name == 'filesystem.copy' else ('path', 'source_path', 'destination_path')
+        for value in {path_key(source.get(key)) for source in (output, item.call.arguments) for key in keys} - {None}:
+            if value == checked:
+                return True
+            if kind != 'document' and value.startswith(checked.rstrip('\\/') + os.sep) and not (
+                    os.path.splitext(value)[1] in _ANCILLARY
+                    or os.path.basename(value) in {'test_report.txt', 'verification_report.txt'}):
+                return True
+    return False
 
 
 def invalidate_read_cache(reads, call, result):

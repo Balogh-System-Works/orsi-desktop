@@ -1,4 +1,7 @@
-"""Terminal decisions use actual settled receipts, never the proposed answer."""
+"""Completion under faults, concurrency, compaction and restarts, with real tools where possible.
+
+Failures, gaps and page coverage as pure receipts are tested in test_completion_report.py.
+"""
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from threading import Barrier
@@ -13,51 +16,6 @@ from tests.test_artifact_verification import pdf, preview
 from tests.test_inspection_assessment import assess
 from tests.test_t3_orchestration import call
 from tests.test_t3_inspection_followthrough import SnapshotReplay, inspector
-from tests.test_verification_gate import gate, page, receipt, report
-
-
-def test_earlier_page_defect_survives_clean_last_page():
-    first = report(1)
-    first.result.output["model_assessment"] = "defect"
-    _, notes = gate(page(1), first, page(2), report(2), request="Verify forecast.xlsx",
-                    deliveries={"image1": "1"*64, "image2": "2"*64})
-    assert any("defect" in note for note in notes)
-
-
-def browser(key, **output):
-    args = {"kind": "browser", "project_path": "C:/app", "url": "http://127.0.0.1:8000/"}
-    return receipt(key, "project.inspect", args, {"project_path": "C:/app", **output})
-
-
-def test_new_404_cannot_reuse_old_browser_success():
-    good = browser("good", passed=True, inspection_complete=True, evidence_version=2,
-                   checks=[{"action": "visible", "passed": True}])
-    failed = browser("bad", passed=False, inspection_complete=False,
-                     failure_kind="preview_http_error", http_status=404)
-    missing, _ = gate(good, failed, request="Check the website")
-    assert missing and "404" in missing[0]
-    assert gate(failed, good, request="Check the website") == ((), ())
-
-
-def test_disabled_inspection_cannot_publish_claim(inspector):
-    _, model, _, _, run, *_ = inspector()
-    model.responses = iter([ModelResponse.text("Verified everything.")])
-    result = run(goal_request="Verify report.pdf", capability_names={"filesystem.stat"})
-    assert result.status == AgentRunStatus.INCOMPLETE
-    assert result.assistant_text is None and "unavailable" in result.partial_text
-
-
-def test_missing_browser_does_not_request_identical_retry():
-    failed = browser("bad", passed=False, inspection_complete=False, failure_kind="browser_driver_missing")
-    missing, notes = gate(failed, request="Check the website")
-    assert notes and not missing
-
-
-def test_inconsistent_page_totals_do_not_certify_coverage():
-    first = page(1)
-    first.result.output["page_count"] = 3
-    assert gate(first, report(1), page(2), report(2), request="Verify forecast.xlsx",
-                deliveries={"image1": "1"*64, "image2": "2"*64}) != ((), ())
 
 
 def test_replacement_during_final_answer_requires_fresh_pdf(inspector):
@@ -76,7 +34,7 @@ def test_replacement_during_final_answer_requires_fresh_pdf(inspector):
     result = run(goal_request="Verify final.pdf")
     assert result.assistant_text == "Rechecked." and len(approvals) == 2
     assert [event.decision for event in result.verification_decisions] == ["retry", "accepted"]
-    assert result.verification_decisions[0].causes == ("inconsistent",)
+    assert result.verification_decisions[0].causes == ("stale",)
     assert run(goal_request="Verify final.pdf") == result and len(approvals) == 2
 
 
@@ -162,7 +120,7 @@ def test_concurrent_review_after_simulated_research(tmp_path, workers, minutes):
             session.shutdown()
 
 
-def test_checkpoint_retains_remaining_corrections(inspector, monkeypatch):
+def test_checkpoint_retains_the_spent_reminder(inspector, monkeypatch):
     import json
     from app.orchestration.store import RunStore
     from app.settings.compaction import CompactionConfig
@@ -180,7 +138,7 @@ def test_checkpoint_retains_remaining_corrections(inspector, monkeypatch):
 
     def interrupt(store, value, **kw):
         save(store, value, **kw)
-        if value.progress["verification_progress"]["retries"]:
+        if value.progress["verification_progress"]["reminded"]:
             raise Crash()
 
     with monkeypatch.context() as patch:
@@ -190,8 +148,10 @@ def test_checkpoint_retains_remaining_corrections(inspector, monkeypatch):
     model.count_image_message_tokens = lambda messages: 2000
     model.responses = iter([ModelResponse.text("Still early."), ModelResponse.text("False pass.")])
     result = run(goal_request="Verify report.pdf")
-    assert result.fulfillment == "unfinished" and "PDF" in result.partial_text
-    assert [x.decision for x in result.verification_decisions] == ["retry", "retry", "exhausted"]
+    # The reminder was spent before the crash. The next answer is published with its gap.
+    assert result.status == AgentRunStatus.COMPLETED and result.assistant_text.startswith("Still early.")
+    assert "report.pdf: no check result was recorded." in result.assistant_text
+    assert [x.decision for x in result.verification_decisions] == ["retry", "qualified"]
 
 
 def test_soft_pressure_preserves_first_delivery(inspector):
@@ -237,53 +197,7 @@ def test_mid_run_outage_preserves_file_without_replaying_write(inspector, monkey
                             call("project.inspect", args), ModelResponse.text("Verified.")])
     result = run(goal_request="Create a web page.")
     assert result.status == AgentRunStatus.COMPLETED and result.fulfillment == "unknown"
-    assert result.assistant_text.startswith("**Verification limits**") and "unavailable" in result.assistant_text
+    assert result.assistant_text.startswith("Verified.\n\n**Verification notes**") and "unavailable" in result.assistant_text
     assert result.completion.verification.has_limitations and len(model.requests) == 3
     assert result.verification_decisions[-1].causes == ("missing_capability",)
     assert path.read_text() == "Saved." and len(approvals) == 2
-
-
-def test_foreign_image_cannot_cover_a_page():
-    foreign = report(1)
-    foreign.result.output["image_id"] = "other-thread"
-    assert gate(page(1), foreign, page(2), report(2), request="Verify forecast.xlsx",
-                deliveries={"image1": "1"*64, "image2": "2"*64, "other-thread": "1"*64})[0]
-
-
-def test_timeout_never_reuses_previous_pass():
-    from app.capabilities.contracts import CapabilityErrorCode
-    from tests.test_verification_gate import command
-
-    timeout = receipt("later", "project.verify", {"kind": "test", "project_path": "C:/app"},
-                      error=CapabilityErrorCode.TIMED_OUT)
-    assert gate(command(), timeout, request="Run pytest.")[0]
-    assert gate(timeout, command(), request="Run pytest.") == ((), ())
-
-
-def test_static_siblings_require_their_own_entry_bytes():
-    from tests.test_verification_gate import edit
-
-    def checked(name, digest):
-        return receipt(name.replace("%", "-"), "project.inspect", {"kind": "browser", "project_path": "C:/app",
-            "url": "http://127.0.0.1:8000/" + name, "server_arguments": ["-m", "http.server", "8000"]},
-            {"project_path": "C:/app", "entry_sha256": digest, "preview_ownership": "inspection",
-             "passed": True, "inspection_complete": True, "evidence_version": 2,
-             "checks": [{"action": "visible", "passed": True}]})
-
-    first, second = edit("C:/app/index.html"), edit("C:/app/a b.html")
-    second.result.call_id = "second"
-    second.result.output["sha256"] = "2"*64
-    calls = first, second, checked("index.html", "1"*64)
-    assert gate(*calls)[0]
-    assert gate(*calls, checked("a%20b.html", "1"*64))[0]
-    assert gate(*calls, checked("a%20b.html", "2"*64)) == ((), ())
-
-
-def test_defect_blocks_unqualified_reply(inspector):
-    _, model, _, args, run, *_ = inspector()
-    model.responses = iter([call("project.inspect", args), assess("defect", "Clipped heading."),
-                            ModelResponse.text("All verified.")])
-    result = run(goal_request="Check this page visually.")
-    assert result.fulfillment == "unfinished" and result.assistant_text is None
-    assert "defect" in result.partial_text and "All verified" not in result.partial_text
-    assert result.verification_decisions[-1].causes == ("finding",)

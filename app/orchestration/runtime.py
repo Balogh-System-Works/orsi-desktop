@@ -40,8 +40,7 @@ from app.orchestration.provider_turn import ProviderTurn, ProviderTurnFailure
 from app.orchestration.inspection import (DOCUMENT_GUIDANCE, INSPECTION_REPAIR_GUIDANCE,
                                           document_followup, needs_inspection_repair)
 from app.orchestration.task_outcome import unresolved_denied_reversal
-from app.orchestration.verification_gate import (VerificationProgress, shell_after_checks,
-                                                 verification_gate, verification_handoff)
+from app.orchestration.completion_report import CompletionLog, CompletionReport, completion_report
 from app.inference.openai_replay import REPLAY_KEY
 from app.inference.openai_context import InputUsageBoundary, reported_input_tokens
 from app.inference.reply_retries import ReplyAttempts
@@ -73,6 +72,9 @@ _NATIVE_MESSAGE_PREFIX = "response-native-"
 _SEMANTIC_TOOL_FAILURES = {CapabilityErrorCode.INVALID_ARGUMENTS, CapabilityErrorCode.UNKNOWN_CAPABILITY}
 _REPLY_TRANSPORT_LOSSES = {"stream_connection", "stream_timeout", "stream_ended"}
 _REPLY_CONTEXT_REJECTIONS = {"context_overflow", "provider_context_overflow"}
+_CHECK_CAPABILITIES = PARALLEL_READ_CAPABILITIES | {"project.verify", "project.inspect", "project.assess"}
+_LOST_FOLLOW_UPS = {AgentRunStatus.MODEL_UNAVAILABLE, AgentRunStatus.TIMED_OUT, AgentRunStatus.CONTEXT_LIMIT,
+                    AgentRunStatus.TRANSCRIPT_LIMIT, AgentRunStatus.PROTOCOL_FAILURE_LIMIT}
 
 
 class AgentRuntime(ToolHost):
@@ -249,7 +251,9 @@ class AgentRuntime(ToolHost):
         bounded_level = 0
         settled, completions = [], []
         document_signals = set()
-        verification = VerificationProgress()
+        verification = CompletionLog()
+        report, evidence = CompletionReport(), ()
+        proposal = None  # A settled answer waiting on its one reminder
         delivered_visuals, pending_visuals, inspection_deliveries = [], {}, {}
         completion = CompletionMetadata()
         definitions = tuple(d for d in self.registry.model_definitions()
@@ -262,11 +266,12 @@ class AgentRuntime(ToolHost):
         guidance = GUIDANCE
         if advertised.intersection({"project.verify", "project.inspect"}):
             guidance += (
-                "\nBefore finishing, run relevant checks on the final revision. Use the advertised verification "
-                "tools for focused tests or builds, UI behavior and document review. Respect explicit skips and "
-                "denials. Report failures and unverified scope. A claim of tool unavailability is not a receipt."
-                " Prioritize checks the user requested. Keep other checks proportionate to the changes. "
-                "Do not repeat checks solely for bookkeeping. Disclose scope and uncertainty."
+                "\nRun the checks the user requested, and others in proportion to the change and its risk. Use the "
+                "advertised verification tools for focused tests or builds, UI behavior and document review. "
+                "Once a check passes, repeat it only if the content it covers changed or a concern is open. "
+                "Commits, listings, logs and documentation updates do not require another check. "
+                "Respect explicit skips and denials. If a check fails or cannot run, finish the remaining work, then "
+                "say so plainly in the final answer. Never claim a check or visual review that has no result."
             )
         if "shell.run" in advertised:
             guidance += (
@@ -372,7 +377,7 @@ class AgentRuntime(ToolHost):
             p = continuation.progress
             if p.get("verification_request", context_digest(current_request)) != context_digest(current_request):
                 return self._unavailable("The verification request changed. No operations were replayed.")
-            verification = VerificationProgress(p.get("verification_progress"))
+            verification = CompletionLog(p.get("verification_progress"))
             if coverage is not None:
                 coverage.restore(p.get("delivered_references", {}))
             compaction_failures = p.get("compaction_failures", 0)
@@ -463,17 +468,39 @@ class AgentRuntime(ToolHost):
             value = RunContinuation(**values, boundary_revision="pending")
             return value.model_copy(update={"boundary_revision": context_digest(value.model_dump(mode="json", exclude={"boundary_revision"}))})
 
+        def review_evidence():
+            nonlocal evidence, report
+            from app.capabilities.project_verification import document_still_current
+            evidence = tuple(item.model_copy(update={"call": execution_call(item.call)}) for item in settled)
+            report = completion_report(current_request, evidence, advertised, inspection_deliveries,
+                current=lambda output: document_still_current(output, host_access_policy, portable_root, allowed_read_roots),
+                vision=any(getattr(self.model, attr, False) is True for attr in
+                           ("supports_local_image_inputs", "supports_native_attachment_tools")))
+
         def result(status, message=None, text=None, *, partial_text=None, fulfillment=None, receipts=None, tool_stop=None):
             from app.agent.contracts import CompactionReading
             final = completion
+            if proposal is not None and status != AgentRunStatus.COMPLETED and fulfillment is None:
+                answer, accepted, count = proposal
+                if (tool_stop is None and all(item.call.capability in _CHECK_CAPABILITIES for item in settled[count:])
+                        and (status in _LOST_FOLLOW_UPS
+                             or status == AgentRunStatus.INCOMPLETE and completion.incomplete)):
+                    # The model had already finished, and only checks ran since.
+                    # Losing the follow-up must not lose that answer.
+                    status, message, partial_text = AgentRunStatus.COMPLETED, None, None
+                    review_evidence()
+                    verification.decide(report, len(settled), final=True)
+                    text, fulfillment, receipts, final = report.present(answer), "unknown", evidence, accepted
+                else:
+                    partial_text = f"{answer}\n\n{partial_text}"[:1_000_000] if partial_text else answer
             if receipts is not None:
                 # Qualify the accepted reply only. No new transcript item,
                 # provider request, stream event or fulfillment decision.
                 summary = verification_summary(receipts, evidence_messages, coverage, admitted, inspection_deliveries,
-                    qualified=bool(verification.decisions and verification.decisions[-1].decision == "qualified"))
-                final = completion.model_copy(update={"verification": summary})
+                    qualified=verification.qualified, unchanged=report.unchanged)
+                final = final.model_copy(update={"verification": summary})
             if status != AgentRunStatus.COMPLETED and fulfillment != "unfinished" and not completion.failure_reason:
-                final = completion.model_copy(update={"local_stop_reason": status.value})
+                final = final.model_copy(update={"local_stop_reason": status.value})
             if status == AgentRunStatus.ACTION_OUTCOME_UNKNOWN and settled:
                 tool_stop = ToolStop.uncertain(settled[-1].result)
             if tool_stop is not None:
@@ -956,43 +983,26 @@ class AgentRuntime(ToolHost):
                     consecutive_format_failures = 0
                     if bounded_level:
                         set_generation_bounds(0)
-                    evidence = tuple(item.model_copy(update={"call": execution_call(item.call)}) for item in settled)
                     answer = response.assistant_text
+                    review_evidence()
                     if unresolved_denied_reversal(evidence):
                         return result(AgentRunStatus.INCOMPLETE, "Approval to restore the prior file revision was denied.",
                             partial_text=answer, fulfillment="unfinished", receipts=evidence)
-                    from app.capabilities.project_verification import document_still_current
-                    plan = verification_gate(current_request, evidence, advertised, inspection_deliveries,
-                        current=lambda output: document_still_current(output, host_access_policy,
-                                                                      portable_root, allowed_read_roots),
-                        vision=any(getattr(self.model, attr, False) is True for attr in
-                                   ("supports_local_image_inputs", "supports_native_attachment_tools")))
                     stopped = check()
                     if stopped is not None:
                         return stopped
-                    decision = verification.decide(plan, len(evidence))
-                    missing = sorted(plan.corrections)
-                    if decision in {"exhausted", "blocked"}:
-                        handoff = verification_handoff(evidence, inspection_deliveries, sorted(plan.blockers | plan.limits))
-                        if missing:
-                            handoff += "\n\n**Remaining checks**\n" + "\n".join("- " + hint for hint in missing)
-                        return result(AgentRunStatus.INCOMPLETE, "Some checks failed or remain unverified.",
-                                      partial_text=handoff, fulfillment="unfinished", receipts=evidence)
-                    if decision == "retry":
-                        reason = "Required verification is incomplete. " + " ".join(missing)
-                        transcript.append({"role": "system", "content": reason +
-                            " Continue only the missing checks within the user's scope. Keep normal approvals. "
-                            "Do not replay writes or override a denial. Finish all shell work first, then run "
-                            "project checks and inspect final files. Do not use the shell to log results afterward."})
-                        report_activity(activity_observer, "Checking the remaining verification requirements…")
+                    if verification.decide(report, len(evidence)):
+                        proposal = answer, completion, len(settled)
+                        transcript.append({"role": "assistant", "content": answer})
+                        transcript.append({"role": "system", "content": report.reminder()})
+                        report_activity(activity_observer, "Running a check you asked for…")
                         continue
-                    if decision == "qualified":
-                        # Only replay the qualified answer in later turns. A native
-                        # replay of the unqualified text would duplicate it.
-                        answer = plan.qualify(answer)
-                    elif response_observer is not None and response.openai_response is not None:
+                    published = report.present(answer)
+                    if published == answer and response_observer is not None and response.openai_response is not None:
+                        # Later turns replay either the native reply or the
+                        # published text. Replaying both would duplicate it.
                         response_observer(message_id, response.openai_response)
-                    return result(AgentRunStatus.COMPLETED, text=answer, fulfillment="unknown", receipts=evidence)
+                    return result(AgentRunStatus.COMPLETED, text=published, fulfillment="unknown", receipts=evidence)
                 accepted_bounded_generation = bounded_level > 0
                 call_ids=[c.provider_call_id for c in response.capability_calls]
                 if len(set(call_ids))!=len(call_ids):
@@ -1257,11 +1267,6 @@ class AgentRuntime(ToolHost):
                 reminder = document_followup(settled[batch_start:], advertised, document_signals)
                 if reminder:
                     supplements.append({"role": "system", "content": reminder})
-                if shell_after_checks(settled, batch_start):
-                    supplements.append({"role": "system", "content":
-                        "Earlier checks describe the pre-command state. Recheck affected work as requested. "
-                        "For other checks, disclose uncertainty instead of repeating an entire verification pass. "
-                        "Preserve approvals, denials and explicit skips."})
                 # Image messages must follow every result in the tool batch.
                 transcript.extend(supplements)
                 if accepted_bounded_generation:

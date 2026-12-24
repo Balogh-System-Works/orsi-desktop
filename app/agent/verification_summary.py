@@ -180,13 +180,18 @@ def _region(shot, images):
         advisory_count=len(hints["findings"]) if "findings" in hints else None)
 
 
-def _inspections(calls, deliveries):
+def _inspections(calls, deliveries, unchanged=frozenset()):
     if not any(item.call.capability == "project.inspect" for item in calls):
         return
     from app.agent.goals import TaskGoal, replay_goal
     # The image join omits screenshot-free calls. Use the same versioned goal
     # rules for their assertions, supersession and observed mutations too.
     goal = replay_goal(TaskGoal(goal_id="turn-1", objective="", evidence_version=2), calls)
+    # The goal marks everything stale after a shell command. The host has since
+    # compared these documents with their receipts and found the same files.
+    goal = goal.model_copy(update={"verification": tuple(
+        check.model_copy(update={"stale": False}) if check.call_id in unchanged else check
+        for check in goal.verification)})
     yield from inspection_records(goal, calls, deliveries)
 
 
@@ -235,7 +240,7 @@ def inspection_records(goal, calls, deliveries):
             regions=tuple(_region(shot, images) for shot in [*output.get("checkpoints", []), output]) if ran else ())
 
 
-def verification_summary(calls, messages, coverage, admitted, deliveries, *, qualified=False):
+def verification_summary(calls, messages, coverage, admitted, deliveries, *, qualified=False, unchanged=frozenset()):
     """Best-effort snapshot for an accepted response, outside execution policy."""
     if not calls and coverage is None and not qualified:
         return None
@@ -243,7 +248,7 @@ def verification_summary(calls, messages, coverage, admitted, deliveries, *, qua
     for name, project, args in (
         ("web", _web, (calls, messages)),
         ("references", _references, (coverage, admitted, calls)),
-        ("inspections", _inspections, (calls, deliveries)),
+        ("inspections", _inspections, (calls, deliveries, unchanged)),
     ):
         try:
             entries = tuple(project(*args))

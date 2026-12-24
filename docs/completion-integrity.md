@@ -1,8 +1,8 @@
 # Desktop completion integrity
 
-This is the historical investigation through 3c8608c. The subsequent
-[Desktop completion policy](balanced-completion.md) changes which gaps block
-delivery and adds a qualified terminal decision.
+> Historical investigation through 3c8608c. Its decision rules were replaced by
+> [How a Desktop run ends](completion-architecture.md). The notes on execution,
+> workers, recovery and diagnostics still apply.
 
 This investigation covers Desktop Workstation at 5bde742 and the changes on
 `codex/completion-integrity-investigation`. Portable v1.0.0 still uses the frozen

@@ -749,7 +749,7 @@ def compact_agent_system_prompt(
                 "Tell the user what you found in settled results, what you changed, and what you will do next. "
                 "Make it specific to their task; distinguish planned work from verified outcomes. "
                 "Do not narrate every tool call, repeat generic working messages, expose internal reasoning, "
-                "or claim task completion before the completion check. Keep progress out of tool arguments. "
+                "or claim task completion while work remains. Keep progress out of tool arguments. "
             )
         call_guidance += "A JSON fallback must still follow its exact schema without surrounding prose. "
     edit_read_guidance = (

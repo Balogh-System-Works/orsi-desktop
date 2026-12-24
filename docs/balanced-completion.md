@@ -1,5 +1,9 @@
 # Desktop completion policy
 
+> Historical. This policy was replaced by
+> [How a Desktop run ends](completion-architecture.md). The gate and the test
+> module described below no longer exist.
+
 ## Why the AtlasDB-style task stopped
 
 At 3c8608c, a file extension or a phrase such as "create a web app" could
@@ -21,14 +25,14 @@ Two independent rules can produce the reported pattern.
 The supplied handoff showed stale receipts and passing commands. It did
 not identify the exact invalidating call. The original task was not replayed.
 A fresh, synthetic scenario in
-[the regression tests](../tests/test_balanced_completion.py) reproduced the
+the former `tests/test_balanced_completion.py` reproduced the
 outcome with real Chromium, PDF rendering, a file listing, two approved
 commands and a final report. The broader receipt fixture also includes an
 XLSX inspection. No AtlasDB code was executed or modified.
 
 ## Decision contract
 
-[verification_gate.py](../app/orchestration/verification_gate.py) produces one
+`verification_gate.py` produced one
 VerificationPlan from the current user request and ordered run receipts.
 Only required gaps enter the correction budget. A blocked check takes
 precedence over another pending check. The runtime keeps the evidence and
