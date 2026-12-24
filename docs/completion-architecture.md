@@ -42,6 +42,11 @@ request, the settled receipts and the acknowledged screenshots.
 | The provider fails during the reminder and only checks or reads ran since | The reply that was already finished is published |
 | The provider fails during the reminder after a file changed or a command ran | The stop status stands and the earlier reply is kept as partial text |
 
+Installations can have two interpreters. In `project.verify`, `python` runs
+project code and pytest. `app_python` has the document libraries. A check that
+fails because `python` lacks one of them stays failed, and its result names
+`app_python`. A repeated check replaces the failure only when it passes.
+
 The reminder is recorded in the checkpoint. A restart, compaction or later tool
 call does not grant a second one.
 

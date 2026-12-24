@@ -36,6 +36,10 @@ MAX_INSPECTION_WIRE_BYTES = MAX_INSPECTION_IMAGE_BYTES * 4 // 3 + 256 * 1024
 _APPLICATION_ROOT = Path(__file__).resolve().parents[2]
 # One workstation process can host several capability instances and sessions.
 _OFFICE_SLOTS = BoundedSemaphore(6)
+# Portable installations keep two interpreters. Plain python is for projects and
+# has pytest. app_python runs the application and has the document libraries.
+_DOCUMENT_MODULES = frozenset({"openpyxl", "docx", "pptx", "pypdf", "reportlab"})
+_MISSING_MODULE = re.compile(r"^ModuleNotFoundError: No module named '(\w+)", re.MULTILINE)
 
 
 def _bundled_python(*, desktop=False) -> Path | None:
@@ -68,7 +72,8 @@ class ProjectVerificationArguments(BaseModel):
     project_path: str = Field(min_length=1, max_length=32767)
     kind: Literal["build", "test"]
     executable: str = Field(min_length=1, max_length=32767,
-        description="Use an exact absolute executable, the managed python alias, or npm/npm.cmd. Put run/build/test in arguments, not executable. No shell command strings.")
+        description="Use an exact absolute executable, a managed alias (python for project code and pytest, app_python for scripts that import "
+        "openpyxl, docx, pptx, pypdf or reportlab), or npm/npm.cmd. Put run/build/test in arguments, not executable. No shell command strings.")
     arguments: list[str] = Field(default_factory=list, max_length=64)
     timeout_seconds: int = Field(default=60, ge=1, le=120)
 
@@ -326,6 +331,11 @@ def project_command(raw: str, arguments: list[str]) -> tuple[list[str], tuple[Pa
     """Resolve approved executable aliases and bind the actual binary to approval."""
     if raw.casefold() in {"python", "python.exe"}:
         raw = str(_bundled_python() or Path(sys.executable).with_name("python.exe"))
+    elif raw.casefold() == "app_python":
+        python = _bundled_python(desktop=True)
+        if python is None:
+            raise Error(Code.NOT_FOUND, "The application Python is not installed here. Use executable='python' or an exact path.")
+        raw = str(python)
     path = Path(raw)
     if path.name.lower() not in {"npm", "npm.cmd", "npm.exe"}:
         executable = _executable(raw)
@@ -366,11 +376,24 @@ def project_command(raw: str, arguments: list[str]) -> tuple[list[str], tuple[Pa
     return [str(executable), str(cli), *arguments], (wrapper, executable, cli)
 
 
+def _missing_library_hint(arguments, result) -> dict:
+    """Point the model to the interpreter that has the library. The check stays failed."""
+    if (result["exit_code"] in {0, None} or arguments.executable.casefold() not in {"python", "python.exe"}
+            or _bundled_python() == _bundled_python(desktop=True)):
+        return {}
+    if not _DOCUMENT_MODULES.intersection(_MISSING_MODULE.findall(result["output"])):
+        return {}
+    return {"hint": "This python has no document libraries. If the script does not need pytest, repeat the check "
+                    "with executable='app_python' to record its result."}
+
+
 def worker_environment() -> dict[str, str]:
     # Do not inherit provider keys or arbitrary project hooks from the host environment.
     from app.runtime.process_environment import process_environment
     values = process_environment()
-    values.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    # Windows PowerShell cannot resolve LocalAppData in an isolated home. It would
+    # write its module cache into the project folder. NUL turns that cache off.
+    values.update(PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PSMODULEANALYSISCACHEPATH="NUL")
     python = _bundled_python()
     git = bundled_git_executable()
     directories = [str(executable.parent) for executable in (python, git) if executable is not None]
@@ -552,7 +575,7 @@ class ProjectVerifyCapability(_ProjectCapability):
                if workspace is not None and workspace.contains(project) else {}))
         return {"project_path": str(project), "kind": arguments.kind, "evidence_version": 2,
             "passed": result["exit_code"] == 0 and result["stop_reason"] is None,
-            "command": command, "content_is_untrusted": True, **result}
+            "command": command, "content_is_untrusted": True, **result, **_missing_library_hint(arguments, result)}
 
 
 class AssessmentArguments(BaseModel):

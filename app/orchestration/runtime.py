@@ -294,6 +294,8 @@ class AgentRuntime(ToolHost):
                 'To check availability run & $env:ORSI_APP_PYTHON -I -B -c "import openpyxl, docx, pptx, pypdf, reportlab". '
                 'Use the same interpreter for scripts. Plain python and py may select other environments.'
             )
+            if "project.verify" in advertised:
+                guidance += " In project.verify the same interpreter is executable='app_python'."
         if "project.inspect" in advertised:
             guidance += "\n" + DOCUMENT_GUIDANCE
             if "project.assess" in advertised:

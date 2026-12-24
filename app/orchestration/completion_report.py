@@ -374,7 +374,10 @@ def _describe(report, label, history):
         if total and not _assessed(settled):
             report.notes.append(f"{label}: opened and rendered, but no visual review was recorded.")
         elif total and reviewed < total:
-            report.notes.append(f"{label}: {reviewed} of {total} pages were visually reviewed.")
+            # Say why the model may truthfully report more pages than this count.
+            earlier = any(image["assessment"] for seen in settled if not _same_revision(seen, last) for image in seen.images)
+            report.notes.append(f"{label}: {reviewed} of {total} pages were visually reviewed"
+                                + (" in the final version. Other reviews cover earlier versions." if earlier else "."))
     elif any(image["assessment"] in {"uncertain", "incomplete"} and not image.get("reinspected_by")
              for seen in settled if not seen.changed for image in seen.images):
         report.notes.append(f"{label}: the visual review is incomplete.")
