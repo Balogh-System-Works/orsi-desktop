@@ -65,12 +65,13 @@ class PDFTextUnavailable(AttachmentError):
             'This PDF has no selectable text. Attach a text version; local visual reading is not enabled yet.')
 
 
-def _bounded_text(parts, token):
+def _bounded_text(parts, token, limit=None):
     result, size = [], 0
+    limit = limit or MAX_TEXT_CHARACTERS
     for part in parts:
         token.raise_if_cancelled()
         size += len(part) + 1
-        if size > MAX_TEXT_CHARACTERS:
+        if size > limit:
             raise AttachmentError("The extracted text is too large. Attach a smaller document or split it.")
         result.append(part)
     return "\n".join(result)
@@ -158,7 +159,7 @@ def _paragraphs(root, paragraph_suffix, text_suffix):
             yield "".join(pieces)
 
 
-def _office(stream, suffix, token):
+def _office(stream, suffix, token, *, sheet_text_limit=None):
     package = _OfficePackage(stream, token)
     try:
         if suffix == ".docx":
@@ -214,9 +215,9 @@ def _office(stream, suffix, token):
                 if formula is not None:
                     value = "=" + formula + " [stored value: " + (value or "unavailable") + "]"
                 parts.append((cell.get("r") or "Cell") + "\t" + value)
-            if sum(len(p) + 1 for p in parts) > MAX_TEXT_CHARACTERS:
+            if sum(len(p) + 1 for p in parts) > (sheet_text_limit or MAX_TEXT_CHARACTERS):
                 raise AttachmentError("The spreadsheet text is too large. Split the workbook.")
-        return _bounded_text(parts, token), count, ("Stored cell values and formulas only; formulas are not recalculated. Formatting, charts and images are not read.",)
+        return _bounded_text(parts, token, sheet_text_limit), count, ("Stored cell values and formulas only; formulas are not recalculated. Formatting, charts and images are not read.",)
     finally:
         package.zip.close()
 

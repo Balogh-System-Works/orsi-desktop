@@ -15,6 +15,10 @@ from time import monotonic, sleep
 from urllib.parse import urlsplit, urljoin
 
 
+# Loading openpyxl imports NumPy, whose OpenBLAS reserves memory for every CPU
+# thread. On 20 threads that took 600 MiB of this job's 1 GiB. Nothing here needs it.
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+
 BUNDLED_BROWSER_MSVC = Path("Lib/site-packages/PySide6/msvcp140.dll")
 
 

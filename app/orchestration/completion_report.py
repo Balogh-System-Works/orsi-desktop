@@ -170,6 +170,8 @@ def failure_class(result):
         return "invalid_request"
     if code in {Code.INVALID_OUTPUT, Code.CALL_REPLAYED, Code.OUTCOME_UNKNOWN} or kind == "artifact_changed":
         return "inconsistent"
+    if kind == "document_size_limit":
+        return "too_large"
     if kind in {"pdf_unreadable", "office_open_failed", "slide_count_mismatch"}:
         return "document_unreadable"
     if (not result.success or output.get("stop_reason") or kind
@@ -191,6 +193,7 @@ _UNFINISHED = {
     "invalid_request": "the check could not start with the given arguments",
     "inconsistent": "the check did not return a consistent result",
     "timeout": "the check timed out",
+    "too_large": "the file is too large for this check",
     "interrupted": "the check did not finish",
 }
 # The model can fix these with a different call. Repeating the same call
@@ -358,6 +361,8 @@ def _describe(report, label, history):
         report.failures.append(f"{label}: the last recorded check failed{detail}.{later}")
         report.causes.add("finding")
         return
+    if last.kind == "document" and not last.changed:
+        _formulas(report, label, last.output)
     defects = _defects(settled)
     if defects:
         pages = sorted({image["page"] for image in defects if type(image["page"]) is int}) if last.kind == "document" else ()
@@ -381,6 +386,22 @@ def _describe(report, label, history):
     elif any(image["assessment"] in {"uncertain", "incomplete"} and not image.get("reinspected_by")
              for seen in settled if not seen.changed for image in seen.images):
         report.notes.append(f"{label}: the visual review is incomplete.")
+
+
+def _formulas(report, label, output):
+    """State what recalculation showed. The cell list stays with the model."""
+    errors = output.get("formula_errors")
+    if output.get("formula_check") == "unavailable":
+        report.notes.append(f"{label}: the formulas could not be recalculated for this check.")
+    if not isinstance(errors, dict):
+        return
+    if count := errors.get("count"):
+        verb = "1 formula shows an error" if count == 1 else f"{count} formulas show errors"
+        report.failures.append(f"{label}: {verb} after recalculation.")
+        report.causes.add("finding")
+    if count := errors.get("ambiguous"):
+        verb = "1 formula shows" if count == 1 else f"{count} formulas show"
+        report.notes.append(f"{label}: {verb} #N/A or #NAME?. This can be intended or a function that only Excel has.")
 
 
 def _requested(report, check, recorded, calls, advertised, vision):

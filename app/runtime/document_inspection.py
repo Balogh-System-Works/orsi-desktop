@@ -5,12 +5,17 @@ from hashlib import sha256
 from io import BytesIO
 import os
 from pathlib import Path
+import shutil
 import subprocess
+from zipfile import BadZipFile, ZipFile
 
 from app.runtime.office_preview import UnsupportedContent, check_package, engine_path, local_engine, prepare_worker
 from app.runtime.office_image import VERSION, InvalidImage, inventory_path, verify_image
 
 MAX_DOCUMENT_BYTES = 64 * 1024**2
+# Only page images are used. Accessibility tags for every cell made a 5,000-row
+# export 17 MB instead of 0.4 MB, so larger workbooks passed the size limit.
+_SHEET_PDF = 'pdf:calc_pdf_Export:{"UseTaggedPDF":{"type":"boolean","value":"false"}}'
 
 
 def _failure(kind, message, *, unavailable=False):
@@ -107,18 +112,48 @@ def _convert(data, suffix, directory, engine, *, metadata=None):
             from app.runtime.spreadsheet_charts import print_copy
 
             def recalculate():
-                # Only when a chart references a formula. Never read a saved series cache.
+                # For formula errors and charts that reference a formula. Never read a saved series cache.
                 folder = directory / "calc"
                 folder.mkdir()
-                return checked(_export(data, suffix, folder, engine, "xlsx"))
+                results.append(checked(_export(source, suffix, folder, engine, "xlsx")))
+                return results[0]
 
+            source, results = data, []
             preview, charts = print_copy(original, recalculate)
             if preview is not None:
                 checked(preview)
                 data = preview
             if charts and metadata is not None:
                 metadata["spreadsheet_charts"] = charts
+            if metadata is not None:
+                metadata.update(_formula_check(original, lambda: results[0] if results else recalculate()))
     return _export(data, suffix, directory, engine, "pdf")
+
+
+def _formula_check(original, recalculated):
+    """Report errors after recalculation. A failed check never blocks the page preview."""
+    from app.runtime.spreadsheet_formulas import formula_errors, has_formulas, numbers_stored_as_text
+
+    try:
+        if not has_formulas(original):
+            return {"formula_check": "no_formulas"}
+        errors, text = formula_errors(recalculated()), numbers_stored_as_text(original)
+    except Exception:
+        return {"formula_check": "unavailable"}
+    found = {"formula_check": "errors_found" if errors["count"] else "no_errors_found", "formula_errors": errors}
+    if text:
+        found["numbers_stored_as_text"] = text
+    return found
+
+
+def _too_large(data):
+    from app.conversation.attachment_processing import MAX_PACKAGE_BYTES, MAX_XML_BYTES
+    try:
+        with ZipFile(BytesIO(data)) as package:
+            sizes = [item.file_size for item in package.infolist()]
+    except (BadZipFile, ValueError, NotImplementedError):
+        return False  # The structure check reports the damage.
+    return max(sizes, default=0) > MAX_XML_BYTES or sum(sizes) > MAX_PACKAGE_BYTES
 
 
 def _export(data, suffix, directory, engine, target):
@@ -133,11 +168,18 @@ def _export(data, suffix, directory, engine, target):
     # so another spelling is accepted but a later redirect is not.
     expected = directory.resolve(strict=True) / output.name
     env = prepare_worker(directory, engine, spreadsheet=suffix == ".xlsx")
+    first = directory / "calc" / "profile"
+    if first.is_dir():
+        # The recalculation of this same file already set up a profile. Reusing that
+        # state halves the start time. The protections written above are never replaced.
+        shutil.copytree(first, directory / "profile", dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("registrymodifications*", "basic", "crash"))
     with source.open("xb") as stream:
         stream.write(data)
     subprocess.run([str(engine), "-env:UserInstallation=" + (directory / "profile").as_uri(),
                     "-env:CrashDumpEnable=false", "-env:CrashDirectory=" + (directory / "home").as_uri(),
-                    "--headless", "--norestore", "--convert-to", target, "--outdir", str(directory), str(source)],
+                    "--headless", "--norestore", "--convert-to",
+                    _SHEET_PDF if suffix == ".xlsx" and target == "pdf" else target, "--outdir", str(directory), str(source)],
                    cwd=directory, env=env, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
     if output.resolve(strict=True) != expected or output.stat().st_nlink != 1:
@@ -156,10 +198,14 @@ def inspect_document(spec, directory):
     slides = None
     suffix = path.suffix.lower()
     if suffix != ".pdf":
+        if _too_large(data):
+            return {**metadata, **_failure("document_size_limit",
+                "The file exceeds this check's size limit. That does not indicate damage. Layout is unverified.",
+                unavailable=True)}
         try:
-            from app.conversation.attachment_processing import _office
+            from app.conversation.attachment_processing import MAX_PACKAGE_BYTES, _office
             from app.runtime.cancellation import CancellationToken
-            _, units, _ = _office(BytesIO(data), suffix, CancellationToken())
+            _, units, _ = _office(BytesIO(data), suffix, CancellationToken(), sheet_text_limit=MAX_PACKAGE_BYTES)
             metadata["structure_reopened"] = True
             if suffix == ".pptx":
                 slides = units
@@ -213,6 +259,11 @@ def inspect_document(spec, directory):
     if suffix == ".xlsx" and result.get("passed"):
         result["scope"] = ("Selected Calc print pages only. Forced recalculation was requested. "
                            "Check expected values independently. Hidden or unprinted cells may be absent.")
+        if metadata.get("formula_check") == "errors_found":
+            result["scope"] += " Formulas show errors after recalculation. Correct the workbook, then inspect it again."
+        if metadata.get("numbers_stored_as_text"):
+            result["scope"] += (" Some numbers are stored as text. SUM and AVERAGE ignore them without an error. "
+                                "Store numbers as numeric values unless they are codes.")
         if charts := metadata.get("spreadsheet_charts"):
             result["scope"] += (" Supported native charts use static previews with approximate styling. "
                                 "Chart values and layout require review.")

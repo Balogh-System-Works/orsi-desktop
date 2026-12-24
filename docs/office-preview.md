@@ -44,7 +44,11 @@ The [chart renderer](../app/runtime/spreadsheet_charts.py) reads native chart de
 
 Supported charts include ordinary and stacked columns and bars, lines, areas, scatter points with shared X values, and single-series pies and doughnuts. Styling is approximate. Colours, units, axis scales, number formats, data labels and text wrapping can differ from Excel. Long text may be shortened and dense axis labels may be sampled. Verify the source separately for exact formatting.
 
-Chart data comes from literal points or bounded local rows or columns. When a referenced cell contains a formula, a separate protected Calc export provides recalculated values for the chart. The final print pass recalculates the workbook again. Volatile values can change between passes. Allow the full 60-second timeout for concurrent inspections.
+Chart data comes from literal points or bounded local rows or columns. When a referenced cell contains a formula, a separate protected Calc export provides recalculated values for the chart. The print pass copies the profile setup of that export to start faster, but writes its own protection settings. The final print pass recalculates the workbook again. Volatile values can change between passes. Allow the full 60-second timeout for concurrent inspections.
+
+## Formula errors
+
+For a workbook with formulas, `formula_check` reports the result of a protected recalculation. `formula_errors` counts cells that show an error across all worksheets and lists up to 12 addresses. The completion report shows these as failed checks. `#N/A` and `#NAME?` are counted separately as notes, because they can be deliberate or come from a function that Calc does not have. `numbers_stored_as_text` counts text cells that look like numbers. SUM and AVERAGE skip those without an error, so a total can be zero. This check finds errors. It does not prove that a result is correct, and `formula_results_verified` stays false.
 
 The `spreadsheet_charts` receipt reports static previews prepared and unsupported chart parts across the workbook. Inspect the selected print pages to establish which charts actually appeared. The renderer attempts up to 16 chart objects with at most 12 series and 512 points per series. Pie and doughnut previews support up to 12 slices. Missing or hidden data, named ranges, combination charts, pivot charts, logarithmic scales and unsupported chart types may leave placeholders. Report these as unverified. Never enable active content to make a chart appear.
 
@@ -52,7 +56,7 @@ See the [concurrent verification results](office-workflow-verification.md) for t
 
 ## Limits
 
-The six slots are shared across sessions in a single workstation process. Waiting counts against the request timeout. Use a 60-second timeout for a cold start or concurrent work. Each local inspection job has a 1 GiB memory limit and a separate temporary home, profile, source copy and output. OpenCL is disabled in the converter environment. For long Windows temporary paths, Desktop can use a shorter disposable directory under local application state. Canceling a job releases its descendants and slot.
+The six slots are shared across sessions in a single workstation process. Waiting counts against the request timeout. Use a 60-second timeout for a cold start or concurrent work. Each local inspection job has a 1 GiB memory limit. The worker limits OpenBLAS to one thread, because it otherwise reserves memory for every CPU thread. Each job has a separate temporary home, profile, source copy and output. OpenCL is disabled in the converter environment. A package part over 32 MiB is reported as too large, not as damaged. For long Windows temporary paths, Desktop can use a shorter disposable directory under local application state. Canceling a job releases its descendants and slot.
 
 Use trusted files. Profiles and job limits do not provide a filesystem or network sandbox. External relationships, embedded objects (including some PowerPoint charts), marked downloads, active content and some spreadsheet formulas are refused. The spreadsheet filter conservatively excludes bracketed references, including some local table formulas. Complex layouts, unsupported functions and font substitutions can change results.
 
