@@ -9,7 +9,7 @@ DOCUMENT_GUIDANCE = (
     "kind=document, project_path=<exact file>, pages=[1], timeout_seconds=60. "
     "Desktop can use application-local LibreOffice independently of shell PATH. "
     "XLSX requests Calc recalculation on a disposable copy. Original caches stay unchanged. "
-    "Check expected results independently. Review returned images for clipping, overlaps and readability. "
+    "Compare the returned formula_values with figures computed from the source data. Review returned images for clipping, overlaps and readability. "
     "Compare titles, signs, units and labels with the source data. A tidy chart can still state the opposite. "
     "For full review use batches of up to five print pages. Otherwise sample relevant pages and disclose gaps. "
     "Respect skipped checks, screenshot restrictions and denied approvals."

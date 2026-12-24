@@ -11,7 +11,7 @@ from app.capabilities import project_verification as verification
 from app.conversation.attachment_processing import MAX_XML_BYTES, _OfficePackage
 from app.runtime import document_inspection as documents, office_preview as office
 from app.runtime.cancellation import CancellationToken
-from app.runtime.spreadsheet_formulas import formula_errors, has_formulas, numbers_stored_as_text
+from app.runtime.spreadsheet_formulas import formula_results, has_formulas, numbers_stored_as_text
 from tests.support.receipts import page, review
 from tests.test_artifact_verification import invoke
 
@@ -73,10 +73,65 @@ def test_errors_and_text_numbers_are_counted_by_cell():
     with ZipFile(stream, "w") as target:
         for key, data in parts.items():
             target.writestr(key, data)
-    errors = formula_errors(_OfficePackage(stream, CancellationToken()))
+    errors, _ = formula_results(_OfficePackage(stream, CancellationToken()))
     # The typed #N/A in A7 is not a formula. Unknown file text never reaches the receipt.
     assert errors == {"count": 2, "ambiguous": 1, "types": {"#DIV/0!": 1, "#N/A": 1, "error": 1},
                       "cells": ["Sheet!B1 #DIV/0!", "Sheet!B2 #N/A", "Sheet!B4 error"]}
+
+
+def recalculated(**sheets):
+    """A package as Calc saves it: every formula has a stored result."""
+    main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    kinds = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    book, links, stream = "", "", BytesIO()
+    with ZipFile(stream, "w") as target:
+        for i, (name, (state, body)) in enumerate(sheets.items()):
+            book += f'<sheet name="{name}" sheetId="{i + 1}" state="{state}" r:id="r{i}"/>'
+            links += f'<Relationship Id="r{i}" Type="{kinds}/worksheet" Target="s{i}.xml"/>'
+            target.writestr(f"xl/s{i}.xml", f'<worksheet xmlns="{main}">{body}</worksheet>')
+        target.writestr("xl/workbook.xml", f'<workbook xmlns="{main}" xmlns:r="{kinds}"><sheets>{book}</sheets></workbook>')
+        target.writestr("xl/_rels/workbook.xml.rels", "<Relationships xmlns="
+            f'"http://schemas.openxmlformats.org/package/2006/relationships">{links}</Relationships>')
+    return _OfficePackage(stream, CancellationToken())
+
+
+def cell(address, value, kind="n"):
+    return f'<c r="{address}" t="{kind}"><f>X</f><v>{value}</v></c>'
+
+
+def test_model_gets_totals_before_filled_columns():
+    rows = "".join(f'<row r="{i}">{cell(f"C{i}", i / 4)}</row>' for i in range(1, 5001))
+    _, values = formula_results(recalculated(
+        Data=("visible", f"<sheetData>{rows}</sheetData>"),
+        Summary=("visible", f'<sheetData><row r="1">{cell("B1", 5000)}{cell("C1", 1, "b")}</row></sheetData>')))
+    assert values == {"formulas": 5002, "shown": 8, "cells": {"Summary!B1": 5000, "Summary!C1": True,
+        "Data!C1": .25, "Data!C2": .5, "Data!C3": .75, "Data!C4998": 1249.5, "Data!C4999": 1249.75, "Data!C5000": 1250}}
+    wide = "".join(cell(f"{column}1", 1) for column in map("A{}".format, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+    many = {f"S{i}": ("visible", f'<sheetData><row r="1">{wide}</row></sheetData>') for i in range(4)}
+    assert formula_results(recalculated(**many))[1]["shown"] == 60
+
+
+def test_hidden_cells_and_text_never_reach_the_model():
+    body = ('<cols><col min="3" max="4" hidden="1"/><col min="5" max="5" width="0"/></cols><sheetData><row r="1">'
+            + cell("A1", 1) + cell("B1", "private text", "str") + cell("C1", 91) + cell("D1", 92) + cell("E1", 93)
+            + cell("F1", "NaN") + cell("G1", "", "str") + '<c r="H1"><v>94</v></c></row>'
+            + f'<row r="2" hidden="true">{cell("A2", 95)}</row><row r="3" ht="0">{cell("A3", 96)}</row></sheetData>')
+    secret = f'<sheetData><row r="1">{cell("A1", 97)}</row></sheetData>'
+    _, values = formula_results(recalculated(Shown=("visible", body), Pay=("hidden", secret), Keys=("veryHidden", secret)))
+    assert values == {"formulas": 11, "shown": 1, "cells": {"Shown!A1": 1}}
+
+
+def test_approval_states_that_formula_results_may_leave(tmp_path):
+    from types import SimpleNamespace
+
+    tool = verification.ProjectInspectCapability(None)
+    def preview(name):
+        arguments = tool.arguments_model(kind="document", project_path=str(tmp_path / name))
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(verification._ProjectCapability, "approval_preview", lambda *_: "")
+            return tool.approval_preview(arguments, SimpleNamespace())
+    assert "numeric formula results from visible cells on any sheet" in preview("a.xlsx")
+    assert "formula results" not in preview("a.docx")
 
 
 def test_user_sees_formula_errors_until_a_clean_version_is_checked():
@@ -167,3 +222,9 @@ def test_live_large_workbook_finishes_and_reports_its_errors(tmp_path, rows, tex
     assert output["formula_errors"]["cells"] == (["Summary!B5 #DIV/0!"] if text else [])
     assert output.get("numbers_stored_as_text", 0) == (rows * 7 if text else 0)
     assert output["formula_results_verified"] is False
+    values = output["formula_values"]
+    assert values["formulas"] == rows + 5 and values["cells"]["Shipments!N1"] == .25
+    # Independent of the workbook: road shipments are every fourth row.
+    expected = 0 if text else sum(i % 997 + .25 for i in range(0, rows, 4))
+    assert values["cells"]["Summary!B1"] == pytest.approx(expected)
+    assert "formula_values lists recalculated numbers" in output["scope"]

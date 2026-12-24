@@ -131,16 +131,17 @@ def _convert(data, suffix, directory, engine, *, metadata=None):
 
 
 def _formula_check(original, recalculated):
-    """Report errors after recalculation. A failed check never blocks the page preview."""
-    from app.runtime.spreadsheet_formulas import formula_errors, has_formulas, numbers_stored_as_text
+    """Report errors and results after recalculation. A failed check never blocks the page preview."""
+    from app.runtime.spreadsheet_formulas import formula_results, has_formulas, numbers_stored_as_text
 
     try:
         if not has_formulas(original):
             return {"formula_check": "no_formulas"}
-        errors, text = formula_errors(recalculated()), numbers_stored_as_text(original)
+        (errors, values), text = formula_results(recalculated()), numbers_stored_as_text(original)
     except Exception:
         return {"formula_check": "unavailable"}
-    found = {"formula_check": "errors_found" if errors["count"] else "no_errors_found", "formula_errors": errors}
+    found = {"formula_check": "errors_found" if errors["count"] else "no_errors_found",
+             "formula_errors": errors, "formula_values": values}
     if text:
         found["numbers_stored_as_text"] = text
     return found
@@ -259,6 +260,10 @@ def inspect_document(spec, directory):
     if suffix == ".xlsx" and result.get("passed"):
         result["scope"] = ("Selected Calc print pages only. Forced recalculation was requested. "
                            "Check expected values independently. Hidden or unprinted cells may be absent.")
+        if metadata.get("formula_values", {}).get("shown"):
+            result["scope"] += (" formula_values lists recalculated numbers from visible cells, unformatted. "
+                                "Compare them with figures computed from the source data and report which match. "
+                                "formula_results_verified stays false because this check does not know the expected values.")
         if metadata.get("formula_check") == "errors_found":
             result["scope"] += " Formulas show errors after recalculation. Correct the workbook, then inspect it again."
         if metadata.get("numbers_stored_as_text"):

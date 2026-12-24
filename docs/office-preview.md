@@ -35,7 +35,7 @@ With project inspection enabled, request a visual check of a specific DOCX, PPTX
 
 - Writer exports pages and Impress exports static slides. Calc exports print pages, which may omit hidden or unprinted cells. A page number is not a sheet index.
 - Calc forces recalculation on loading the disposable copy. The original workbook and its cached values stay unchanged. Compare expected values independently. A successful export cannot establish formula correctness or Microsoft Office parity.
-- The usual approval, screenshot delivery and revision checks apply. In Cloud mode selected images may go to the approved model. Rendering alone does not count as visual assessment.
+- The usual approval, screenshot delivery and revision checks apply. In Cloud mode selected images and, for XLSX, numeric formula results may go to the approved model. Rendering alone does not count as visual assessment.
 - When the local engine is absent or fails validation, DOCX and PPTX retain the installed LibreOffice fallback. XLSX requires the pinned engine. Without a suitable renderer, structural reopening alone leaves the layout unverified. PDF inspection still uses Qt PDF directly.
 
 ## Excel charts
@@ -49,6 +49,8 @@ Chart data comes from literal points or bounded local rows or columns. When a re
 ## Formula errors
 
 For a workbook with formulas, `formula_check` reports the result of a protected recalculation. `formula_errors` counts cells that show an error across all worksheets and lists up to 12 addresses. The completion report shows these as failed checks. `#N/A` and `#NAME?` are counted separately as notes, because they can be deliberate or come from a function that Calc does not have. `numbers_stored_as_text` counts text cells that look like numbers. SUM and AVERAGE skip those without an error, so a total can be zero. This check finds errors. It does not prove that a result is correct, and `formula_results_verified` stays false.
+
+`formula_values` gives the model up to 60 recalculated results so that it can compare them with figures computed from the source data. Sheets with the fewest formulas come first, because totals are usually there. A column with more than 20 formulas is represented by its first and last three. Values are raw numbers without the cell format, so a date is a serial number. Text results, hidden sheets, hidden rows and hidden columns are left out. Results can come from any visible sheet, not only the selected pages. The approval text states that a Cloud model may receive them.
 
 The `spreadsheet_charts` receipt reports static previews prepared and unsupported chart parts across the workbook. Inspect the selected print pages to establish which charts actually appeared. The renderer attempts up to 16 chart objects with at most 12 series and 512 points per series. Pie and doughnut previews support up to 12 slices. Missing or hidden data, named ranges, combination charts, pivot charts, logarithmic scales and unsupported chart types may leave placeholders. Report these as unverified. Never enable active content to make a chart appear.
 

@@ -610,7 +610,7 @@ class ProjectInspectCapability(_ProjectCapability):
     name = "project.inspect"
     description = ("Use project.inspect for local browser checks with managed Chromium, even if shell Playwright cannot find it. "
         "PDF/DOCX/PPTX/XLSX: kind=document, project_path=exact file, pages=[1]. "
-        "XLSX: Calc recalculates a print copy. Check results independently. "
+        "XLSX: Calc recalculates a print copy. formula_values lists results to compare with the source data. "
         "For canvas zoom use wheel on the canvas, then checkpoint pixels_changed against an earlier label, "
         "reverse and test reset with pixels_same. Check an app readout or inspect scale too. Animation can change pixels. "
         "For automated checks only or no screenshots, use kind=browser and capture_screenshots=false. "
@@ -639,13 +639,14 @@ class ProjectInspectCapability(_ProjectCapability):
     def approval_preview(self, arguments, context):
         if arguments.kind == "document":
             suffix = Path(arguments.project_path).suffix.lower()
-            conversion = ""
+            conversion, values = "", ""
             if suffix == ".xlsx":
                 conversion = "LibreOffice may recalculate formulas and export print pages on a temporary copy. "
+                values = " and numeric formula results from visible cells on any sheet"
             elif suffix in {".docx", ".pptx"}:
                 conversion = "LibreOffice may convert a temporary copy. "
             return ("Render selected pages locally. " + conversion
-                    + "In Cloud mode the selected model may receive the page images.\n"
+                    + f"In Cloud mode the selected model may receive the page images{values}.\n"
                     + super().approval_preview(arguments, context))
         if not arguments.capture_screenshots:
             return ("Automated browser checks and structural diagnostics only. No screenshots will be captured.\n"
