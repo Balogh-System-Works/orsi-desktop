@@ -236,8 +236,9 @@ def test_mid_run_outage_preserves_file_without_replaying_write(inspector, monkey
     model.responses = iter([call("filesystem.write_text", {"path": str(path), "text": "Saved."}, "save"),
                             call("project.inspect", args), ModelResponse.text("Verified.")])
     result = run(goal_request="Create a web page.")
-    assert result.fulfillment == "unfinished" and result.assistant_text is None
-    assert "new.html" in result.partial_text and "unavailable" in result.partial_text
+    assert result.status == AgentRunStatus.COMPLETED and result.fulfillment == "unknown"
+    assert result.assistant_text.startswith("**Verification limits**") and "unavailable" in result.assistant_text
+    assert result.completion.verification.has_limitations and len(model.requests) == 3
     assert result.verification_decisions[-1].causes == ("missing_capability",)
     assert path.read_text() == "Saved." and len(approvals) == 2
 

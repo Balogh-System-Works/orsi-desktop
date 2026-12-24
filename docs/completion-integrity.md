@@ -1,5 +1,9 @@
 # Desktop completion integrity
 
+This is the historical investigation through 3c8608c. The subsequent
+[Desktop completion policy](balanced-completion.md) changes which gaps block
+delivery and adds a qualified terminal decision.
+
 This investigation covers Desktop Workstation at 5bde742 and the changes on
 `codex/completion-integrity-investigation`. Portable v1.0.0 still uses the frozen
 source pin. No releases, new dependencies, global listeners, telemetry, database

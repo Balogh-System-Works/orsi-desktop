@@ -73,6 +73,7 @@ class VerificationSummary(_Evidence):
     web: tuple[WebEvidence, ...] = Field(default=(), max_length=MAX_AGENT_CAPABILITY_CALLS)
     references: tuple[ReferenceEvidence, ...] = Field(default=(), max_length=32)
     inspections: tuple[InspectionEvidence, ...] = Field(default=(), max_length=MAX_AGENT_CAPABILITY_CALLS)
+    qualified: bool = Field(default=False, exclude_if=lambda value: not value)
     unavailable: bool = False
 
     @property
@@ -84,7 +85,7 @@ class VerificationSummary(_Evidence):
 
     @property
     def has_limitations(self):
-        if self.unavailable:
+        if self.unavailable or self.qualified:
             return True
         for read in self.web:
             if read.retrieval == "search_results":
@@ -234,11 +235,11 @@ def inspection_records(goal, calls, deliveries):
             regions=tuple(_region(shot, images) for shot in [*output.get("checkpoints", []), output]) if ran else ())
 
 
-def verification_summary(calls, messages, coverage, admitted, deliveries):
+def verification_summary(calls, messages, coverage, admitted, deliveries, *, qualified=False):
     """Best-effort snapshot for an accepted response, outside execution policy."""
-    if not calls and coverage is None:
+    if not calls and coverage is None and not qualified:
         return None
-    sections = {}
+    sections = {"qualified": True} if qualified else {}
     for name, project, args in (
         ("web", _web, (calls, messages)),
         ("references", _references, (coverage, admitted, calls)),

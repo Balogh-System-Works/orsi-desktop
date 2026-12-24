@@ -208,13 +208,11 @@ def test_furniture_preview_edit_reinspect_and_mobile(inspector, monkeypatch):
         call("project.inspect", args, "after"),
         assess("uncertain", "Only the desktop viewport reviewed.", "second"),
         call("project.inspect", dict(args, width=360), "mobile"),
-        # A structured HTML edit obligates UI review. Exercise the full
-        # correction budget without inventing an assessment for mobile.
-        *[ModelResponse.text("Mobile captured without a model review.") for _ in range(3)]])
+        ModelResponse.text("Mobile captured without a model review.")])
     result = run()
-    assert result.status == AgentRunStatus.INCOMPLETE and len(model.requests) == 10
-    assert result.fulfillment == "unfinished" and "project.assess" in result.partial_text
-    assert [event.decision for event in result.verification_decisions] == ["retry", "retry", "exhausted"]
+    assert result.status == AgentRunStatus.COMPLETED and len(model.requests) == 8
+    assert result.fulfillment == "unknown" and "visual review is incomplete" in result.assistant_text
+    assert [event.decision for event in result.verification_decisions] == ["qualified"]
     assert all(item.result.success for item in result.settled_calls)
     before, after, mobile = result.inspection_evidence.values()
     old, fresh, narrow = result.completion.verification.inspections

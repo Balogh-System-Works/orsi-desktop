@@ -10,7 +10,7 @@ DOCUMENT_GUIDANCE = (
     "Desktop can use application-local LibreOffice independently of shell PATH. "
     "XLSX requests Calc recalculation on a disposable copy. Original caches stay unchanged. "
     "Check expected results independently. Review returned images for clipping, overlaps and readability. "
-    "Use page_count to continue in batches of up to five print pages, recheck after edits and report gaps. "
+    "For full review use batches of up to five print pages. Otherwise sample relevant pages and disclose gaps. "
     "Respect skipped checks, screenshot restrictions and denied approvals."
 )
 

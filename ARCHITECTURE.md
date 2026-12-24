@@ -33,17 +33,21 @@ project checks to changed paths and counts document assessments by file and
 revision. Later changes can invalidate receipts. Shell output and assistant
 claims cannot waive a check.
 
-The model gets two corrections without progress, up to six in total. Completing
-a missing check or increasing assessed page coverage renews the short allowance.
-An unfinished reply lists recorded file operations and outstanding checks.
-Structured writes to verification or test reports in TXT or Markdown preserve
-code checks. General shell commands can invalidate earlier evidence, so the
-runtime warns at that point. Explicit user skips apply to their requested scope.
-A mandatory check that is blocked or records a failure produces an unfinished
-handoff from local receipts. The proposed answer is withheld. A successful
-gate allows a response with unknown fulfillment. It cannot certify semantic
-correctness. The [Desktop completion investigation](docs/completion-integrity.md)
-covers the decision rules, checkpoint state, diagnostics and reproduction.
+Only an explicitly requested check or evidence of a concrete problem can
+hold up delivery. A check inferred from a file type, save or creation request
+can be missing, incomplete, unavailable or stale. In that case the runtime
+keeps the first answer, places the limitations above it, and records a
+`qualified` decision with unknown fulfillment. No further model request is
+made for those gaps. Qualification never upgrades a receipt to a pass.
+
+Explicit checks retain up to two corrections without progress and six in
+total. A denial, cancellation or recorded defect cannot be bypassed with a
+qualified answer. A blocked or exhausted mandatory check produces an unfinished
+handoff. Structured report writes preserve code checks. General shell commands
+can invalidate earlier evidence. Explicit skips apply only to their scope.
+See [Desktop completion policy](docs/balanced-completion.md) for examples and
+the [earlier investigation](docs/completion-integrity.md) for the architecture
+map, checkpoint state and diagnostics.
 
 Scope recognition uses English request patterns and observed operations. Opaque
 scripts can hide output paths, and an unnamed format cannot distinguish multiple

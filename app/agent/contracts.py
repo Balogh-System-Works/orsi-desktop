@@ -104,8 +104,8 @@ class VerificationDecision(BaseModel):
     pending: int = Field(ge=0)
     causes: tuple[Literal["cancelled", "denied", "missing_capability", "infrastructure_blocked",
                           "inaccessible", "preview_unreachable", "preview_not_found", "invalid_request",
-                          "inconsistent", "document_unreadable", "interrupted", "timeout", "finding"], ...] = ()
-    decision: Literal["retry", "exhausted", "blocked", "accepted"]
+                          "inconsistent", "stale", "document_unreadable", "interrupted", "timeout", "finding"], ...] = ()
+    decision: Literal["retry", "exhausted", "blocked", "accepted", "qualified"]
 
 
 class AgentRunResult(BaseModel):

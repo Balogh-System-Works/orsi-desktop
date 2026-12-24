@@ -265,8 +265,8 @@ class AgentRuntime(ToolHost):
                 "\nBefore finishing, run relevant checks on the final revision. Use the advertised verification "
                 "tools for focused tests or builds, UI behavior and document review. Respect explicit skips and "
                 "denials. Report failures and unverified scope. A claim of tool unavailability is not a receipt."
-                " Finish shell work before final checks. Any later shell command can invalidate them. "
-                "Use structured file tools for verification_report.txt or test_report.md updates."
+                " Prioritize checks the user requested. Keep other checks proportionate to the changes. "
+                "Do not repeat checks solely for bookkeeping. Disclose scope and uncertainty."
             )
         if "shell.run" in advertised:
             guidance += (
@@ -469,7 +469,8 @@ class AgentRuntime(ToolHost):
             if receipts is not None:
                 # Qualify the accepted reply only. No new transcript item,
                 # provider request, stream event or fulfillment decision.
-                summary = verification_summary(receipts, evidence_messages, coverage, admitted, inspection_deliveries)
+                summary = verification_summary(receipts, evidence_messages, coverage, admitted, inspection_deliveries,
+                    qualified=bool(verification.decisions and verification.decisions[-1].decision == "qualified"))
                 final = completion.model_copy(update={"verification": summary})
             if status != AgentRunStatus.COMPLETED and fulfillment != "unfinished" and not completion.failure_reason:
                 final = completion.model_copy(update={"local_stop_reason": status.value})
@@ -961,9 +962,7 @@ class AgentRuntime(ToolHost):
                         return result(AgentRunStatus.INCOMPLETE, "Approval to restore the prior file revision was denied.",
                             partial_text=answer, fulfillment="unfinished", receipts=evidence)
                     from app.capabilities.project_verification import document_still_current
-                    remaining_checks, causes = {}, set()
-                    missing, notes = verification_gate(current_request, evidence, advertised, inspection_deliveries,
-                        progress=remaining_checks, causes=causes,
+                    plan = verification_gate(current_request, evidence, advertised, inspection_deliveries,
                         current=lambda output: document_still_current(output, host_access_policy,
                                                                       portable_root, allowed_read_roots),
                         vision=any(getattr(self.model, attr, False) is True for attr in
@@ -971,9 +970,10 @@ class AgentRuntime(ToolHost):
                     stopped = check()
                     if stopped is not None:
                         return stopped
-                    decision = verification.decide(remaining_checks, causes, notes, len(evidence))
+                    decision = verification.decide(plan, len(evidence))
+                    missing = sorted(plan.corrections)
                     if decision in {"exhausted", "blocked"}:
-                        handoff = verification_handoff(evidence, inspection_deliveries, notes)
+                        handoff = verification_handoff(evidence, inspection_deliveries, sorted(plan.blockers | plan.limits))
                         if missing:
                             handoff += "\n\n**Remaining checks**\n" + "\n".join("- " + hint for hint in missing)
                         return result(AgentRunStatus.INCOMPLETE, "Some checks failed or remain unverified.",
@@ -986,7 +986,11 @@ class AgentRuntime(ToolHost):
                             "project checks and inspect final files. Do not use the shell to log results afterward."})
                         report_activity(activity_observer, "Checking the remaining verification requirements…")
                         continue
-                    if response_observer is not None and response.openai_response is not None:
+                    if decision == "qualified":
+                        # Only replay the qualified answer in later turns. A native
+                        # replay of the unqualified text would duplicate it.
+                        answer = plan.qualify(answer)
+                    elif response_observer is not None and response.openai_response is not None:
                         response_observer(message_id, response.openai_response)
                     return result(AgentRunStatus.COMPLETED, text=answer, fulfillment="unknown", receipts=evidence)
                 accepted_bounded_generation = bounded_level > 0
@@ -1255,9 +1259,9 @@ class AgentRuntime(ToolHost):
                     supplements.append({"role": "system", "content": reminder})
                 if shell_after_checks(settled, batch_start):
                     supplements.append({"role": "system", "content":
-                        "A later shell command invalidated earlier verification evidence. Finish shell work first. "
-                        "Refresh only the affected required checks after that command. Use structured file tools "
-                        "for verification logs. Preserve approvals, denials and explicit skips."})
+                        "Earlier checks describe the pre-command state. Recheck affected work as requested. "
+                        "For other checks, disclose uncertainty instead of repeating an entire verification pass. "
+                        "Preserve approvals, denials and explicit skips."})
                 # Image messages must follow every result in the tool batch.
                 transcript.extend(supplements)
                 if accepted_bounded_generation:
