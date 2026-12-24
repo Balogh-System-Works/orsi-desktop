@@ -182,11 +182,17 @@ def _region(shot, images):
 def _inspections(calls, deliveries):
     if not any(item.call.capability == "project.inspect" for item in calls):
         return
-    from app.agent.goals import TaskGoal, path_key, replay_goal
-    from app.agent.inspection_images import inspection_evidence
+    from app.agent.goals import TaskGoal, replay_goal
     # The image join omits screenshot-free calls. Use the same versioned goal
     # rules for their assertions, supersession and observed mutations too.
     goal = replay_goal(TaskGoal(goal_id="turn-1", objective="", evidence_version=2), calls)
+    yield from inspection_records(goal, calls, deliveries)
+
+
+def inspection_records(goal, calls, deliveries):
+    """Join acknowledged pages and assessments to current revision evidence."""
+    from app.agent.goals import path_key
+    from app.agent.inspection_images import inspection_evidence
     images = inspection_evidence(calls, deliveries)
     checks = {entry.call_id: entry for entry in goal.verification}
     assessed = {}

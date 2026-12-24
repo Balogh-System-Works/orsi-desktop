@@ -67,7 +67,8 @@ def inspector(tmp_path, monkeypatch):
         args = {"project_path": str(project), "kind": "browser", "url": "http://127.0.0.1:8000/",
                 "server_executable": runtime._host_environment["python_executable"],
                 "server_arguments": ["-m", "http.server", "8000", "--bind", "127.0.0.1"]}
-        run = lambda **kw: runtime.run([{"role": "user", "content": "Check this page visually."}],
+        # Transport tests request capture only. Verification tests pass an explicit goal_request.
+        run = lambda **kw: runtime.run([{"role": "user", "content": "Capture the requested preview."}],
             **run_arguments(app, project, policy), **kw)
         return runtime, model, tool, args, run, approvals, executions, data, app, project
     yield make

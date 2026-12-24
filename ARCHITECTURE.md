@@ -24,6 +24,30 @@ use asynchronous shutdown while Qt continues delivering worker completions.
 The installation lock is released after profile shutdown. See
 [background operation](docs/getting-started.md#use-desktop-in-the-background).
 
+## Verification before an agent reply
+
+The [completion check](app/orchestration/verification_gate.py) runs before the
+agent runtime accepts a final reply. It derives requirements from the current
+request, structured file operations and recognizable shell saves. It matches
+project checks to changed paths and counts document assessments by file and
+revision. Later changes can invalidate receipts. Shell output and assistant
+claims cannot waive a check.
+
+The model gets two corrections without progress, up to six in total. Completing
+a missing check or increasing assessed page coverage renews the short allowance.
+An unfinished reply lists recorded file operations and outstanding checks.
+Structured writes to verification or test reports in TXT or Markdown preserve
+code checks. General shell commands can invalidate earlier evidence, so the
+runtime warns at that point. Explicit user skips apply to their requested scope.
+Unavailable tools, denied approvals and supported renderer limitations are
+reported separately. An executed test can fail and an inspection can find
+defects. The gate checks execution and coverage, without certifying the quality
+of a test, a visual judgment or the delivered work.
+
+Scope recognition uses English request patterns and observed operations. Opaque
+scripts can hide output paths, and an unnamed format cannot distinguish multiple
+files of that format. Ordinary chat does not use this agent completion check.
+
 ## Document support
 
 The Windows source bootstrap provisions a pinned application-local LibreOffice

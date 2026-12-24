@@ -420,7 +420,8 @@ def agent_system_prompt(
                 "independently of filesystem roots, at the skill's lower priority."
             )
         for name, detail in (("project.verify", "runs a bounded project build or selected test command after exact approval"),
-                ("project.inspect", "inspects a local preview or project desktop window after exact approval"),
+                ("project.inspect", "inspects browser previews, desktop windows or PDF/DOCX/PPTX/XLSX pages "
+                 "after exact approval, including Calc recalculation on a workbook copy"),
                 ("project.assess", "records an optional visual assessment of a screenshot delivered this turn"),
                 ("shell.run", "runs an approved bounded PowerShell/cmd command in an absolute working directory; supports scripts and pipelines with account access, not an OS sandbox"),
                 ("conversation.read_turn", "recalls bounded original neutral evidence from this conversation")):

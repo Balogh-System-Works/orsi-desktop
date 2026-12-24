@@ -548,7 +548,7 @@ class AssessmentArguments(BaseModel):
 
 class ProjectAssessCapability(Capability[AssessmentArguments]):
     name = "project.assess"
-    description = ("Optionally report a visual assessment of one delivered project.inspect image. "
+    description = ("Record a visual assessment of one delivered project.inspect image. "
                    "no_defect_seen covers only the visible region, never other sections or viewports. "
                    "Consider advisory layout findings and explain intentional choices or uncertainty. Edits can invalidate reviews.")
     arguments_model = AssessmentArguments
@@ -570,8 +570,8 @@ class ProjectInspectCapability(_ProjectCapability):
 
     name = "project.inspect"
     description = ("Use project.inspect for local browser checks with managed Chromium, even if shell Playwright cannot find it. "
-        "For PDF, DOCX, PPTX or XLSX use kind=document with project_path set to the exact file and pages=[1] etc. "
-        "XLSX uses Calc print layout. Verify expected formula results independently. "
+        "PDF/DOCX/PPTX/XLSX: kind=document, project_path=exact file, pages=[1]. "
+        "XLSX: Calc recalculates a print copy. Check results independently. "
         "For canvas zoom use wheel on the canvas, then checkpoint pixels_changed against an earlier label, "
         "reverse and test reset with pixels_same. Check an app readout or inspect scale too. Animation can change pixels. "
         "For automated checks only or no screenshots, use kind=browser and capture_screenshots=false. "

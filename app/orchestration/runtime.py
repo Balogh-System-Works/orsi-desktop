@@ -37,8 +37,10 @@ from app.runtime.cancellation import CancellationSource, CancellationToken, Link
 from app.security.host_access import HostReadScope
 from app.orchestration.store import RunStore, RunStateUnavailable, UnresolvedToolWork, command_identity
 from app.orchestration.provider_turn import ProviderTurn, ProviderTurnFailure
-from app.orchestration.inspection import INSPECTION_REPAIR_GUIDANCE, needs_inspection_repair
+from app.orchestration.inspection import (DOCUMENT_GUIDANCE, INSPECTION_REPAIR_GUIDANCE,
+                                          document_followup, needs_inspection_repair)
 from app.orchestration.task_outcome import unresolved_denied_reversal
+from app.orchestration.verification_gate import shell_after_checks, verification_gate, verification_handoff
 from app.inference.openai_replay import REPLAY_KEY
 from app.inference.openai_context import InputUsageBoundary, reported_input_tokens
 from app.inference.reply_retries import ReplyAttempts
@@ -245,6 +247,10 @@ class AgentRuntime(ToolHost):
         stream_repair_boundary = 0
         bounded_level = 0
         settled, completions = [], []
+        document_signals = set()
+        verification_retries = 0
+        verification_best = {}
+        verification_corrections = 0
         delivered_visuals, pending_visuals, inspection_deliveries = [], {}, {}
         completion = CompletionMetadata()
         definitions = tuple(d for d in self.registry.model_definitions()
@@ -255,6 +261,14 @@ class AgentRuntime(ToolHost):
             if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
         advertised = {d.name for d in definitions}
         guidance = GUIDANCE
+        if advertised.intersection({"project.verify", "project.inspect"}):
+            guidance += (
+                "\nBefore finishing, run relevant checks on the final revision. Use the advertised verification "
+                "tools for focused tests or builds, UI behavior and document review. Respect explicit skips and "
+                "denials. Report failures and unverified scope. A claim of tool unavailability is not a receipt."
+                " Finish shell work before final checks. Any later shell command can invalidate them. "
+                "Use structured file tools for verification_report.txt or test_report.md updates."
+            )
         if "shell.run" in advertised:
             guidance += (
                 "\nShell HOME, USERPROFILE and Path.home() are disposable worker locations. "
@@ -277,12 +291,9 @@ class AgentRuntime(ToolHost):
                 'Use the same interpreter for scripts. Plain python and py may select other environments.'
             )
         if "project.inspect" in advertised:
-            guidance += (
-                '\nFor layout checks of approved PDF, DOCX, PPTX or XLSX files use project.inspect kind=document. '
-                'Desktop can run application-local LibreOffice even when no Office executable is on PATH. '
-                'Assess the returned pages before claiming visual review. Calc previews show print pages. '
-                'Verify expected formula results independently and report incomplete coverage.'
-            )
+            guidance += "\n" + DOCUMENT_GUIDANCE
+            if "project.assess" in advertised:
+                guidance += " Record each visual assessment with project.assess using the delivered image ID."
         locations = self._host_environment
         tool_paths = None
         if getattr(self.model, "mode", None) == "cloud":
@@ -942,6 +953,38 @@ class AgentRuntime(ToolHost):
                     if unresolved_denied_reversal(evidence):
                         return result(AgentRunStatus.INCOMPLETE, "Approval to restore the prior file revision was denied.",
                             partial_text=answer, fulfillment="unfinished", receipts=evidence)
+                    remaining_checks = {}
+                    missing, notes = verification_gate(current_request, evidence, advertised, inspection_deliveries,
+                        progress=remaining_checks,
+                        vision=any(getattr(self.model, attr, False) is True for attr in
+                                   ("supports_local_image_inputs", "supports_native_attachment_tools")))
+                    if missing:
+                        reason = "Required verification is incomplete. " + " ".join(missing)
+                        if any(need not in remaining_checks or remaining_checks[need] > count
+                               for need, count in verification_best.items() if count is not None):
+                            verification_retries = 0
+                        for need in verification_best.keys() - remaining_checks.keys():
+                            verification_best[need] = None
+                        for need, count in remaining_checks.items():
+                            best = verification_best.get(need, 0)
+                            if best is not None:
+                                verification_best[need] = max(best, count)
+                        if verification_retries >= 2 or verification_corrections >= 6:
+                            return result(AgentRunStatus.INCOMPLETE, "Some checks are still outstanding.",
+                                partial_text=verification_handoff(evidence, inspection_deliveries, notes)
+                                + "\n\n**Remaining checks**\n" + "\n".join("- " + hint for hint in missing),
+                                fulfillment="unfinished", receipts=evidence)
+                        verification_retries += 1
+                        verification_corrections += 1
+                        transcript.append({"role": "system", "content": reason +
+                            " Continue only the missing checks within the user's scope. Keep normal approvals. "
+                            "Do not replay writes or override a denial. Finish all shell work first, then run "
+                            "project checks and inspect final files. Do not use the shell to log results afterward."})
+                        report_activity(activity_observer, "Checking the remaining verification requirements…")
+                        continue
+                    if notes:
+                        qualification = "\n\nVerification limits. " + " ".join(notes)
+                        answer = answer[:1_000_000 - len(qualification)] + qualification
                     stopped = check()
                     if stopped is not None:
                         return stopped
@@ -1007,6 +1050,7 @@ class AgentRuntime(ToolHost):
                     report_activity(commentary_observer, NarrativeItem(
                         message_id, response.assistant_text, live_text=response.live_commentary))
                 supplements = [rejected_reads] if rejected_reads is not None else []
+                batch_start = len(settled)
                 parallel_web = self._can_parallelize_web(operations, advertised)
                 parallel_reads = parallel_web or self._can_parallelize_reads(operations, advertised, continuation_guard)
                 serial_batch = not parallel_reads and len(operations) > 1
@@ -1208,6 +1252,14 @@ class AgentRuntime(ToolHost):
                                 "Preserve successful edits and do not repeat them. Report any work that remains blocked."})
                             report_activity(activity_observer, "Refreshing source for the remaining edits…")
                         break
+                reminder = document_followup(settled[batch_start:], advertised, document_signals)
+                if reminder:
+                    supplements.append({"role": "system", "content": reminder})
+                if shell_after_checks(settled, batch_start):
+                    supplements.append({"role": "system", "content":
+                        "A later shell command invalidated earlier verification evidence. Finish shell work first. "
+                        "Refresh only the affected required checks after that command. Use structured file tools "
+                        "for verification logs. Preserve approvals, denials and explicit skips."})
                 # Image messages must follow every result in the tool batch.
                 transcript.extend(supplements)
                 if accepted_bounded_generation:

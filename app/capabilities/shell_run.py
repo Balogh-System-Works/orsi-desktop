@@ -125,7 +125,7 @@ class ShellRunCapability(Capability):
                 "docx (.docx), pptx (.pptx), reportlab (create PDFs, embed fonts covering the text) "
                 "or pypdf (extract text, edit pages/forms). Stay in scope. Save a new file unless "
                 "overwrite is explicit. Claim success only if reopening and content checks pass. "
-                "For layout use project.inspect kind=document if available. A null Word open fails. Never substitute "
+                "For layout or Calc use project.inspect kind=document if enabled. A null Word open fails. Never substitute "
                 "the active file. Distinguish XLSX structure, formula checks, engine recalculation and formatting. "
                 "openpyxl does not recalculate."
             )
