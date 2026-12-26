@@ -878,15 +878,7 @@ def test_compact_inspector_and_selected_usage(tmp_path):
         assert "guide.txt" not in fields["Sources"].text()
         host.select(second_id)
         assert fields["Cache hits"].text().startswith("20.0%")
-        # The sidebar shares the inspector's glass, edge to edge and without rounded corners.
-        sidebar = host.left
-        sidebar.grab()
-        assert sidebar.height() == second.workspace_layout.parentWidget().height()
-        assert sidebar.glass_shape() == (sidebar.rect().toRectF(), 0)
-        glass = sidebar._glass
-        assert glass[1].width() <= sidebar.width() // 4 + 1
-        sidebar.grab()
-        assert sidebar._glass is glass
+        assert host.left.height() == second.workspace_layout.parentWidget().height()
         shot(owner, "both-panels")
         owner.window.window().resize(860, 670)
         QTest.qWait(120)
@@ -937,23 +929,16 @@ def test_side_panels_follow_font_and_theme(tmp_path):
         until(lambda: first.thread is None, 5)
 
 
-@pytest.mark.parametrize("wallpaper", ["#000000", "#506080"])
-def test_sidebar_tint_never_darkens_the_wallpaper(tmp_path, monkeypatch, wallpaper):
+def test_sidebar_leaves_the_wallpaper_untouched(tmp_path):
     from PySide6.QtCore import QPoint
-    from PySide6.QtGui import QColor, QPixmap, QRegion
+    from PySide6.QtGui import QPixmap, QRegion
     from PySide6.QtWidgets import QWidget
     with desktop(tmp_path) as owner:
         sidebar = owner.threads.left
-        monkeypatch.setattr(sidebar.parentWidget(), "paint_background_region",
-                            lambda painter, target, source: painter.fillRect(target, QColor(wallpaper)))
-        sidebar.invalidate_background()
         image = QPixmap(sidebar.size())
+        image.fill(Qt.GlobalColor.transparent)
         sidebar.render(image, QPoint(), QRegion(), QWidget.RenderFlag(0))
-        shown, behind = image.toImage().pixelColor(sidebar.rect().center()), QColor(wallpaper)
-        if wallpaper == "#000000":
-            assert shown.lightness() > behind.lightness()
-        else:
-            assert max(abs(a - b) for a, b in zip(shown.getRgb(), behind.getRgb())) <= 1
+        assert image.toImage().pixelColor(sidebar.rect().center()).alpha() == 0
 
 
 def test_real_composition_credential_policy_and_reopen(tmp_path, monkeypatch):

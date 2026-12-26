@@ -153,8 +153,7 @@ class ThreadCoordinator(QObject):
         if access is not None:
             access.opener = lambda request: self.thread_requested.emit(view, request)
         view.runtime.turn_stopped.connect(lambda: self._turn_stopped(view))
-        for panel in (self.left, self.right):
-            view.theme_controller.changed.connect(panel.invalidate_background)
+        view.theme_controller.changed.connect(self.right.invalidate_background)
         view.new_session_button.clicked.disconnect(view.create_new_session)
         view.new_session_button.clicked.connect(self.new_thread)
         view.history_button.toggled.disconnect(view._toggle_history)
@@ -211,8 +210,7 @@ class ThreadCoordinator(QObject):
         view = self.owner.window
         view.workspace_layout.insertWidget(0, self.left)
         view.workspace_layout.addWidget(self.right, 0, Qt.AlignmentFlag.AlignTop)
-        for panel in (self.left, self.right):
-            panel.invalidate_background()
+        self.right.invalidate_background()
         self.fit()
         self.read_current()
 
