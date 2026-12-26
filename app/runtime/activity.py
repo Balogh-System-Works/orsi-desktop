@@ -22,6 +22,7 @@ _CAPABILITY_ACTIVITY = {
     "filesystem.trash": "Moving files to the Recycle Bin…",
     "application.launch": "Opening an application…",
     "shell.run": "Running a command…",
+    "thread.open": "Opening a new thread…",
     "deploy.preview": "Comparing website files…",
     "deploy.publish": "Publishing and verifying website files…",
     "deploy.verify": "Verifying website deployment…",

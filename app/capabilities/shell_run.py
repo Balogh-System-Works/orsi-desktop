@@ -130,6 +130,10 @@ class ShellRunCapability(Capability):
                 "openpyxl does not recalculate."
             )
 
+    @property
+    def holds_processes(self):
+        return self.sessions.active
+
     def shutdown(self):
         self.sessions.close()
 

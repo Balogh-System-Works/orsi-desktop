@@ -165,6 +165,7 @@ _SUPPORTED_CAPABILITIES = (
 _WEB_CAPABILITIES = frozenset({"web.search", "web.read"})
 _PROVIDER_CAPABILITIES = frozenset({"provider.models"})
 _DEPLOY_CAPABILITIES = frozenset({"deploy.preview", "deploy.publish", "deploy.verify", "deploy.rollback", "deploy.status"})
+_THREAD_CAPABILITIES = frozenset({"thread.open"})
 _COUNT_WORDS = {
     1: "one",
     2: "two",
@@ -666,7 +667,8 @@ def compact_agent_system_prompt(
         raise TypeError("Compact agent prompts require a non-empty capability tuple.")
     if len(set(capability_names)) != len(capability_names) or not set(
         capability_names
-    ).issubset(_SUPPORTED_CAPABILITIES | _WEB_CAPABILITIES | _PROVIDER_CAPABILITIES | _DEPLOY_CAPABILITIES):
+    ).issubset(_SUPPORTED_CAPABILITIES | _WEB_CAPABILITIES | _PROVIDER_CAPABILITIES | _DEPLOY_CAPABILITIES
+                 | _THREAD_CAPABILITIES):
         raise ValueError("The compact agent prompt received an unsupported catalog.")
     if user_home is not None and not isinstance(user_home, str):
         raise TypeError("Compact agent user-home context must be text when supplied.")
@@ -798,6 +800,11 @@ def compact_agent_system_prompt(
         "Never ask for credentials in chat or use shell commands to bypass deployment approval."
         if _DEPLOY_CAPABILITIES.intersection(capability_names) else ""
     )
+    thread_guidance = (
+        " When the user asks for work in a new thread, open it with thread.open and leave that work to it. "
+        "Do the rest of the request here. Report which threads started, never results they have not returned."
+        if _THREAD_CAPABILITIES.intersection(capability_names) else ""
+    )
     return (
         CORE_INSTRUCTIONS + "\n\nAnswer conversation and knowledge without tools. "
         "For computer tasks use only advertised native tools and schemas. "
@@ -805,7 +812,7 @@ def compact_agent_system_prompt(
         "explicit request or an explicit conversational reference. Preserve exact paths, names, "
         "text, and collision choices. Never guess destructive arguments. Read/metadata scope: "
         f"{scope}.{relative}{aliases} Fence machine-readable snippets."
-        f"{edit_guidance}{file_change_guidance}{reference_guidance}{web_guidance}{deployment_guidance}"
+        f"{edit_guidance}{file_change_guidance}{reference_guidance}{web_guidance}{deployment_guidance}{thread_guidance}"
         + filename_search_guidance
     )
 

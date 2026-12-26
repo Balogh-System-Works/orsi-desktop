@@ -177,6 +177,11 @@ class ToolHost:
     def approval_status(self, approval_id: str) -> str:
         return self.approval_manager.get(approval_id).status.value
 
+    @property
+    def holds_processes(self) -> bool:
+        """Shutting down now would stop a background process the user asked for."""
+        return any(getattr(self.registry.resolve(name), "holds_processes", False) for name in self.registry.enabled_names)
+
     def shutdown(self) -> None:
         """Resolve pending approval waits and stop capability execution."""
         self.approval_manager.shutdown()

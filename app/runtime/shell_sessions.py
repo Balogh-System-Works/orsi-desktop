@@ -213,6 +213,11 @@ class ShellSessionManager:
         return {"sessions": summaries,
                 "max_active_sessions": MAX_ACTIVE_SESSIONS, "content_is_untrusted": True}
 
+    @property
+    def active(self):
+        with self._lock:
+            return any(not session.finished for session in self._sessions.values())
+
     def close(self):
         with self._lock:
             self._closed = True

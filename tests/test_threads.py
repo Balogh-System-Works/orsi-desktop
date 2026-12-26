@@ -980,6 +980,9 @@ def test_real_composition_credential_policy_and_reopen(tmp_path, monkeypatch):
         assert child and not error and child.inference is not main.inference
         assert main.agent_runtime.executor is child.agent_runtime.executor
         assert child.skill_registry is main.skill_registry
+        assert "thread.open" in main.agent_runtime.registry.enabled_names
+        assert "thread.open" not in main.agent_capabilities  # Offered only once a Desktop view is attached.
+        assert main.agent_runtime.thread_access is not child.agent_runtime.thread_access
         assert child.agent_runtime.approval_manager is not main.agent_runtime.approval_manager
         connection = engine.connection_id
         provider = engine.credential_provider

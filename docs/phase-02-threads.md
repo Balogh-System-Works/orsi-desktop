@@ -337,6 +337,26 @@ returned distinct synthetic results through their own pipes. The final
 failure during dispatch and ordered result retention. Live site availability
 was outside these checks.
 
+### Threads opened on request
+
+When asked, O.R.S.I. can open new threads with `thread.open` and start work
+in them. Each call opens one thread and there is no fixed limit. The new
+thread gets a title and complete instructions as its first message. It
+inherits the workspace folder and the local or cloud mode, but cannot see
+the original conversation. It runs in the background without changing the
+selected thread.
+
+Opening a thread follows the tool approval setting. In manual review, the
+title and full instructions are shown first. Tools used inside the new
+thread keep their own approvals. A thread opened this way cannot open more
+until the user writes in it. If it would need a new API key or a different
+recipient, the instructions stay there as an unsent draft.
+
+A completed background thread is unloaded to free memory and stays in the
+sidebar with its history. It remains loaded while selected, failed,
+awaiting review, holding a draft or running a background command. In local
+mode, each open thread loads its own model.
+
 ### First-message naming verification
 
 All 16 native Windows thread tests passed. A final offscreen run passed

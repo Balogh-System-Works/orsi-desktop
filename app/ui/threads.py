@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QInputDialog, QLineEdit, QMenu, QStackedWidget, QT
 from app.conversation import THREAD_TITLE_MAX_CHARS
 from app.security.confidentiality import inference_scope
 from app.state.storage import JsonStore
-from app.conversation.titles import navigation_title
+from app.conversation.titles import fit_title, navigation_title
 from app.ui.observability import HostSampler, health, usage
 from app.ui.thread_panels import Inspector, Navigation, ThreadRow, button, inspector_icon
 from app.ui.theme_runtime import apply_theme_style
@@ -31,6 +31,10 @@ QPushButton {color:#dce2ee; background:#243247; border:1px solid #40536d; border
 QPushButton:hover {background:#2d4059;}
 QPushButton:focus {border:1px solid #91bfe0;}
 """
+
+
+class ThreadOpenError(RuntimeError):
+    """A reason the model may read and repeat to the user."""
 
 
 def is_active(view):
@@ -70,6 +74,7 @@ def status(view, saved):
 class ThreadCoordinator(QObject):
     """All membership and selection changes occur on the Qt event thread."""
     thread_named = Signal(str, str)
+    thread_requested = Signal(object, object)
 
     def __init__(self, owner, preferences):
         super().__init__(owner)
@@ -84,6 +89,8 @@ class ThreadCoordinator(QObject):
         self.stack.addWidget(self.frame.takeCentralWidget())
         self.frame.setCentralWidget(self.stack)
         self.closed = self.switching = False
+        self.starting = None
+        self.thread_requested.connect(self._receive_request, Qt.ConnectionType.QueuedConnection)
         self.thread_named.connect(self._receive_title, Qt.ConnectionType.QueuedConnection)
         self.state = JsonStore(preferences.path.parent / "thread_view_v1.json")
         self.records = {}
@@ -141,6 +148,11 @@ class ThreadCoordinator(QObject):
             view.service.titles.thread_named = self.thread_named.emit
         view.runtime.admit = lambda: self.can_start(view, resume=True)
         view.runtime.changed.connect(lambda: self._changed(view))
+        view.opened_by_thread = False
+        access = view.thread_access = getattr(getattr(view.service, "agent_runtime", None), "thread_access", None)
+        if access is not None:
+            access.opener = lambda request: self.thread_requested.emit(view, request)
+        view.runtime.turn_stopped.connect(lambda: self._turn_stopped(view))
         for panel in (self.left, self.right):
             view.theme_controller.changed.connect(panel.invalidate_background)
         view.new_session_button.clicked.disconnect(view.create_new_session)
@@ -254,7 +266,8 @@ class ThreadCoordinator(QObject):
                    for other in self.views)
 
     def can_start(self, view, resume=False):
-        if self.closed or view is not self.owner.window or self.switching or view._closing:
+        if (self.closed or view is not self.owner.window and view is not self.starting
+                or self.switching or view._closing):
             return False
         if view.service.store.history_only:
             view._attachment_notice("Saved voice tasks are view only. Start a new thread.")
@@ -307,6 +320,9 @@ class ThreadCoordinator(QObject):
         self.select(self.root.store.session_id)
         if view is self.owner.window or self.closed:
             return
+        self._release(view)
+
+    def _release(self, view):
         view.shutdown_completed.connect(lambda: self._released(view))
         view.close()
 
@@ -355,27 +371,13 @@ class ThreadCoordinator(QObject):
             if view and view._closing:
                 raise RuntimeError("Thread is still closing.")
             if view is None:
-                service, host, error, inference = self.root.open_thread(identity)
-                if service is None:
-                    if inference:
-                        inference.close()
-                    raise RuntimeError
+                service, host, error, inference = self._open_service(identity)
                 if identity is None and old.service.selected_directory:
                     try:
                         service.select_directory(old.service.selected_directory, keep_pending_chat=True)
                     except (OSError, ValueError, RuntimeError):
                         old._attachment_notice("The previous folder is unavailable.")
-                runtime = WorkstationRuntime(service, inference)
-                try:
-                    view = self.owner.make_view(runtime, host, error, self.preferences,
-                                                old=old, legacy=old._owns_legacy)
-                except Exception:
-                    runtime.revoke()
-                    runtime.shutdown()
-                    if self.owner.manager.active:
-                        self.owner.manager.session.open_conversations.discard(service.store)
-                    raise
-                self._attach(view)
+                view = self._add_view(service, host, error, inference)
             self.owner._flush_preferences()
             theme = old.theme_controller
             target = view.theme_controller
@@ -398,6 +400,113 @@ class ThreadCoordinator(QObject):
             self.owner.window._attachment_notice("Could not open that thread. Saved history was preserved.")
         finally:
             self.switching = False
+
+    def _open_service(self, identity=None):
+        service, host, error, inference = self.root.open_thread(identity)
+        if service is None:
+            if inference:
+                inference.close()
+            raise RuntimeError
+        return service, host, error, inference
+
+    def _discard(self, runtime):
+        runtime.revoke()
+        runtime.shutdown()
+        if self.owner.manager.active:
+            self.owner.manager.session.open_conversations.discard(runtime.service.store)
+
+    def _add_view(self, service, host, error, inference):
+        current = self.owner.window
+        runtime = WorkstationRuntime(service, inference)
+        try:
+            view = self.owner.make_view(runtime, host, error, self.preferences,
+                                        old=current, legacy=current._owns_legacy)
+        except Exception:
+            self._discard(runtime)
+            raise
+        self._attach(view)
+        return view
+
+    def _receive_request(self, parent, request):
+        if not request.claim():
+            return  # The asking turn stopped or gave up waiting.
+        try:
+            identity, started = self._open_beside(parent, request.title, request.instructions)
+        except ThreadOpenError as error:
+            request.finish(error=str(error))
+        except Exception as error:
+            log.warning("Opening a requested thread failed (%s).", type(error).__name__)
+            request.finish(error="The new thread could not be opened.")
+        else:
+            request.finish(identity, started=started)
+
+    def _open_beside(self, parent, title, instructions):
+        """Start a thread for parent's task. The user's current view keeps its place."""
+        if self.closed or self.switching or self.owner._transitioning or parent._closing:
+            raise ThreadOpenError("The app is changing views or closing, so the thread was not opened.")
+        from app.conversation.orchestrator import source_selection
+        try:
+            source_selection(instructions, ())
+        except ValueError:
+            raise ThreadOpenError("The instructions restrict which sources to use, and a new thread has no attached "
+                                  "sources. Reword them without that restriction.") from None
+        service, host, error, inference = self._open_service()
+        try:
+            mode = getattr(parent.service.inference, "mode", None)
+            if mode != getattr(service.inference, "mode", None):
+                service.inference.restore_thread_mode(mode)
+            if parent.service.selected_directory:
+                service.select_directory(parent.service.selected_directory, keep_pending_chat=True)
+        except Exception as failure:
+            self._discard(WorkstationRuntime(service, inference))
+            raise ThreadOpenError("This workspace folder or model connection is unavailable to a new thread.") from failure
+        view = self._add_view(service, host, error, inference)
+        identity = view.service.store.session_id
+        view.input.setPlainText(instructions)
+        if view.startup_error or not self._same_recipient(parent, view):
+            # Only the user may enter a key or choose another recipient. Leave a draft for them.
+            self.refresh()
+            return identity, False
+        view.service.store.rename_session(identity, fit_title(" ".join(title.split())))
+        view.opened_by_thread = True
+        if view.thread_access is not None:
+            view.thread_access.delegated_turn = True
+        self.starting = view
+        try:
+            started = view.submit(first_send=True) is True
+        finally:
+            self.starting = None
+        if not started and view.thread_access is not None:
+            view.thread_access.delegated_turn = False
+        self.refresh()
+        return identity, started
+
+    @staticmethod
+    def _same_recipient(parent, view):
+        inference = view.service.inference
+        if getattr(inference, "mode", None) == "cloud":
+            prepare = getattr(inference, "prepare_cloud_credentials", None)
+            if callable(prepare):
+                prepare()
+            if not inference.cloud_has_api_key:
+                return False
+        return inference_scope(parent.service.inference) == inference_scope(inference)
+
+    def _turn_stopped(self, view):
+        if view.thread_access is not None:
+            view.thread_access.delegated_turn = False
+        if view.opened_by_thread:
+            QTimer.singleShot(0, self, lambda: self._release_finished(view))
+
+    def _release_finished(self, view):
+        """Unload a completed background view, so any number of threads can follow it."""
+        if (self.closed or view not in self.views or view is self.owner.window or view._closing or view.thread
+                or is_active(view) or view.runtime.failed or has_draft(view) or view._settings_busy
+                or view.attachment_tray.thread or view.skill_settings_page.thread or view.service.pending_task
+                or view.service.turn_status != "completed"
+                or getattr(view.service.agent_runtime, "holds_processes", False)):
+            return
+        self._release(view)
 
     def read_current(self):
         if self.closed:

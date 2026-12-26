@@ -37,6 +37,7 @@ def build_builtin_registry(
     provider_models_access=None,
     workspace=None,
     deployment=None,
+    thread_access=None,
 ) -> CapabilityRegistry:
     """Construct the one production catalog of enabled built-in capabilities."""
     if not isinstance(config, AgentFeatureConfig):
@@ -107,4 +108,8 @@ def build_builtin_registry(
         from app.capabilities.deploy import DEPLOY_OPERATIONS, DeploymentCapability
         registrations.extend(CapabilityRegistration(DeploymentCapability(deployment, operation),
                             enabled=True, model_visible=True) for operation in DEPLOY_OPERATIONS)
+    if thread_access is not None:
+        from app.capabilities.thread_open import ThreadOpenCapability
+        registrations.append(CapabilityRegistration(ThreadOpenCapability(thread_access),
+                                                    enabled=True, model_visible=True))
     return CapabilityRegistry(registrations)

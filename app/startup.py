@@ -287,6 +287,7 @@ def build_application(
                     from app.deployment.service import DeploymentService
                     deployment_vault = DeploymentVault(profile_session, PATHS.root)
                     deployment = DeploymentService(PATHS.root, deployment_vault)
+                from app.capabilities.thread_open import ThreadAccess
                 agent_runtime = build_agent_runtime(
                     inference,
                     web_settings=web_settings,
@@ -295,6 +296,7 @@ def build_application(
                     state_directory=PATHS.state,
                     host_access_policy=host_access_policy,
                     workspace=workspace,
+                    thread_access=ThreadAccess(),
                     **({"workstation_agent": thread_of.agent_runtime} if thread_of is not None else {}),
                     **({"deployment": deployment} if deployment is not None else {}),
                     **({"journal_path": state / "capability_journal_v1.json"} if profile_session is not None else {}),

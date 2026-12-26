@@ -45,6 +45,8 @@ def build_default_permission_gate(
     rules: list[PermissionRule] = []
     rules.append(PermissionRule("provider-models-read", PermissionDecision.ALLOW,
         permission=PermissionClass.READ, capability_pattern="provider.models"))
+    rules.append(PermissionRule("thread-open-explicit-approval", PermissionDecision.ASK,
+        permission=PermissionClass.WRITE, capability_pattern="thread.open"))
     if config.web_search_enabled:
         for capability in ("web.search", "web.read"):
             rules.append(PermissionRule(capability + "-external-research", PermissionDecision.ASK,

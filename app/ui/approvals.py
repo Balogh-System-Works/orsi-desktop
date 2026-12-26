@@ -32,6 +32,7 @@ _SPECS = {
     "shell.run": ApprovalSpec("Run shell command?", "details"),
     "project.verify": ApprovalSpec("Run project verification?", "details"),
     "project.inspect": ApprovalSpec("Inspect this project?", "details"),
+    "thread.open": ApprovalSpec(ui_extra("Open a new thread?"), "instructions"),
     "deploy.publish": ApprovalSpec("Publish website?", "details"),
     "deploy.rollback": ApprovalSpec("Restore website backup?", "details"),
 }
@@ -62,7 +63,7 @@ class InlineApproval(QFrame):
             label = "Exact diff" if record.capability == "filesystem.edit_text" else "File content"
             layout.addWidget(QLabel(ui_text(label), self))
             self._add_preview(layout, "approvalContent", record.approval_preview)
-        elif spec.content_kind in {"details", "egress"}:
+        elif spec.content_kind in {"details", "egress", "instructions"}:
             self._add_preview(layout, "approvalDetails", record.approval_preview)
         self._hint = QLabel(self)
         self._hint.setObjectName("approvalHint")
@@ -132,13 +133,13 @@ class InlineApproval(QFrame):
 def create_inline_approval(parent: QWidget, service, record,
                            on_finished: Callable[[], None]) -> InlineApproval | None:
     spec = _SPECS.get(getattr(record, "capability", None))
-    if spec is None or (spec.content_kind != "egress" and not getattr(record, "resource", None)):
+    if spec is None or (spec.content_kind not in {"egress", "instructions"} and not getattr(record, "resource", None)):
         service.resolve_approval(record.approval_id, False)
         return None
     if spec.content_kind != "path" and not isinstance(getattr(record, "approval_preview", None), str):
         service.resolve_approval(record.approval_id, False)
         return None
-    if spec.content_kind == "egress" and not record.approval_preview.strip():
+    if spec.content_kind in {"egress", "instructions"} and not record.approval_preview.strip():
         service.resolve_approval(record.approval_id, False)
         return None
     if service.approval_status(record.approval_id) != "pending":

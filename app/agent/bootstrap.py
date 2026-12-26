@@ -40,6 +40,7 @@ def build_agent_runtime(
     workspace=None,
     deployment=None,
     workstation_agent=None,
+    thread_access=None,
 ) -> AgentRuntime | None:
     """Compose the enabled tool catalog, deterministic policy, and agent loop."""
     if not isinstance(config, AgentFeatureConfig):
@@ -89,6 +90,7 @@ def build_agent_runtime(
         provider_models_access=(ProviderModelsAccess(inference)
             if getattr(getattr(inference, "cloud", inference), "model_discovery", None) is not None else None),
         **({"protected_roots": policy.protected_roots} if policy.protected_roots else {}),
+        **({"thread_access": thread_access} if thread_access is not None else {}),
     )
     permission_gate = build_default_permission_gate(config, policy, permission_roots,
                                                     **({"deployment_enabled": True} if deployment is not None else {}))
@@ -129,6 +131,7 @@ def build_agent_runtime(
         conversation_context_enabled=config.conversation_context_enabled,
         auto_compaction=config.auto_compaction,
     )
+    runtime.thread_access = thread_access
     if workstation_agent is not None:
         runtime._approval_review = workstation_agent._approval_review
         runtime.owns_executor = False

@@ -41,6 +41,7 @@ _OPERATIONS = {
     "filesystem.trash": ("file trash operation", "file trash operations"),
     "office.files.export": ("Office export", "Office exports"),
     "application.launch": ("application launch", "application launches"),
+    "thread.open": ("opened thread", "opened threads"),
     "shell.run": ("shell command", "shell commands"),
     "skill.read_reference": ("skill reference read", "skill reference reads"),
     "office.excel_edit": ("Excel patch", "Excel patches"),

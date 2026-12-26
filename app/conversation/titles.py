@@ -143,7 +143,7 @@ def _read(response, *, sensitive=None):
     return title
 
 
-def _fit(title):
+def fit_title(title):
     if len(title) <= THREAD_TITLE_MAX_CHARS:
         return title
     # Last resort for a model that ignores the budget twice. Prefer whole words.
@@ -156,7 +156,7 @@ def _fit(title):
 
 
 def _parse(response, *, sensitive=None):
-    return _fit(_read(response, sensitive=sensitive))
+    return fit_title(_read(response, sensitive=sensitive))
 
 
 class ConversationTitles:
@@ -263,7 +263,7 @@ class ConversationTitles:
                     title = ask(_SHORTEN, title) or title
             except Exception:
                 log.info("Optional title unavailable.")
-            title = _fit(title)
+            title = fit_title(title)
         if not title or (title.casefold() in text.casefold() and title.casefold() not in focus.casefold()):
             title = _fallback(text)
         if self._closed or not title or contains_credential(title, commentary=True) or sensitive(title):
