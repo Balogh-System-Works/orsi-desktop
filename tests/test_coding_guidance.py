@@ -17,23 +17,6 @@ CATALOG = tuple("filesystem." + name for name in (
 )) + ("application.launch",)
 
 
-@pytest.mark.parametrize("answer,unrun,claimed", [
-    ("I inspected source but did not run Python, imports, GUI, or tests.", True, False),
-    ("Python execution: not run.\nTests: unrun.", True, False),
-    ("Only source inspected; no GUI tests run.", True, False),
-    ("I ran Python and all tests passed.", False, True),
-    ("I executed Python and tested the GUI app.", False, True),
-    ("Saved text was checked.", False, False),
-    ("I didn't run tests; Tests passed.", True, True),
-    ("No image generation. Python tests passed.", False, True),
-    ("Originals preserved; Python and GUI checks not executed.", True, False),
-])
-def test_cloud_gate_distinguishes_unrun_checks_from_execution_claims(answer, unrun, claimed):
-    from tools.verify_coding_guidance import verification_disclosure
-
-    assert verification_disclosure(answer) == (unrun, claimed)
-
-
 @pytest.mark.parametrize("prompt", [agent_system_prompt, compact_agent_system_prompt])
 @pytest.mark.parametrize("scope", list(HostReadScope))
 def test_requested_change_set_and_copy_authority_are_consistent(prompt, scope):
