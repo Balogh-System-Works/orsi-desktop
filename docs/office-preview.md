@@ -48,7 +48,7 @@ Chart data comes from literal points or bounded local rows or columns. When a re
 
 ## Problems that only Excel shows
 
-Calc opens some workbooks that desktop Excel reports as damaged. The chart previews also draw axis labels that Excel may leave out. `excel_check` reads the workbook definition for these faults without starting Excel. It does not need the renderer.
+Calc opens some workbooks that desktop Excel reports as damaged. The chart previews also draw axis labels that Excel may leave out. `excel_check` reads the workbook definition for these faults without starting Excel. It does not need the renderer. If the page preview is stopped, for example by the timeout, the receipt keeps the workbook checks that had already finished and the completion report still shows their faults. The pages stay unverified.
 
 `excel_problems` counts four kinds and lists up to 12 locations. The completion report shows them as failed checks.
 

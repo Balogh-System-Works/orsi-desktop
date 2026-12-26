@@ -208,3 +208,48 @@ def test_live_inspection_reports_what_the_preview_hides(tmp_path):
     assert result.success and result.output["passed"], result.error or result.output
     assert result.output["excel_check"] == "problems_found" and len(result.output["excel_problems"]["items"]) == 3
     assert "Correct or report them" in result.output["scope"]
+
+
+def test_each_finished_check_is_reported_before_the_slow_preview(tmp_path, monkeypatch):
+    path = tmp_path / "book.xlsx"
+    book_with_chart(finish=False).save(path)
+    stages = []
+    monkeypatch.setattr(documents, "verify_image", lambda *args, **kwargs: None)
+    monkeypatch.setattr(documents, "local_engine", lambda root: tmp_path / "soffice.com")
+
+    def export(*args):
+        assert [stage["excel_check"] for stage in stages] == ["problems_found"] * len(stages) and stages
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr(documents, "_export", export)
+    result = documents.inspect_document({"project_path": str(path), "pages": [1],
+        "document_revision": documents.file_revision(path.stat()), "office_engine": str(tmp_path / "soffice.com")},
+        tmp_path, lambda metadata: stages.append(dict(metadata)))
+    assert result["failure_kind"] == "office_conversion_failed"
+    assert "formula_check" not in stages[0] and stages[1]["formula_check"] == "no_formulas"
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_stopped_preview_keeps_only_finished_checks(tmp_path, monkeypatch, finished):
+    import json
+
+    path = tmp_path / "book.xlsx"
+    book_with_chart(finish=False).save(path)
+    found = {"repair": 0, "axis_labels": 1, "title_overlap": 0, "print_cut": 0, "items": ["Sheet: chart 1"]}
+    lines = json.dumps({"finished": {"excel_check": "problems_found", "excel_problems": found, "other": "private"}}) + "\n"
+    output = (lines if finished else "") + '{"inspection_pixels": {"screenshot.png": "private'
+    monkeypatch.setattr(verification, "run_worker", lambda *args, **kwargs: {"exit_code": None,
+        "stop_reason": "timeout", "output": output, "output_truncated": False, "owned_processes_released": True})
+    result = invoke(verification.ProjectInspectCapability(None), tmp_path,
+                    dict(kind="document", project_path=str(path), timeout_seconds=60)).output
+    assert result["passed"] is False and result["failure_kind"] == "timeout" and "private" not in str(result)
+    assert result.get("excel_problems") == (found if finished else None)
+    assert ("Correct or report" in result["error"]) == ("document_stamp" in result) == finished
+
+
+def test_user_sees_faults_found_before_a_timeout():
+    stopped = page(1, passed=False, inspection_complete=False, failure_kind="timeout", stop_reason="timeout",
+                   excel_problems={"repair": 1, "items": []})
+    report = review("Check forecast.xlsx", stopped)
+    assert report.failures == ["forecast.xlsx: Excel will report a problem with this file and repair it when it opens."]
+    assert "the check timed out" in report.notes[0]

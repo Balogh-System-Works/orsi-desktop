@@ -346,6 +346,10 @@ def _describe(report, label, history):
     latest = history[-1]
     if not latest.conclusive and latest.started:
         _unfinished(report, label, latest)
+        if latest.kind == "document" and not latest.changed:
+            # Some checks can finish before a slow page preview is stopped.
+            _formulas(report, label, latest.output)
+            _excel(report, label, latest.output)
     settled = [seen for seen in history if seen.conclusive]
     if not settled:
         return

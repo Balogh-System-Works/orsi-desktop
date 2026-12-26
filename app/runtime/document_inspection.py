@@ -92,7 +92,7 @@ def _render_pdf(data, spec, slides=None):
             "inspection_pixels": images}
 
 
-def _convert(data, suffix, directory, engine, *, metadata=None):
+def _convert(data, suffix, directory, engine, *, metadata=None, progress=lambda metadata: None):
     from app.conversation.attachment_processing import _OfficePackage
     from app.runtime.cancellation import CancellationToken
 
@@ -127,6 +127,7 @@ def _convert(data, suffix, directory, engine, *, metadata=None):
                 metadata["spreadsheet_charts"] = charts
             if metadata is not None:
                 metadata.update(_formula_check(original, lambda: results[0] if results else recalculate()))
+                progress(metadata)
     return _export(data, suffix, directory, engine, "pdf")
 
 
@@ -205,7 +206,8 @@ def _export(data, suffix, directory, engine, target):
     return _read(output)
 
 
-def inspect_document(spec, directory):
+def inspect_document(spec, directory, progress=lambda metadata: None):
+    """Inspect one document. `progress` gets findings that a later timeout must not discard."""
     path = Path(spec["project_path"])
     try:
         data = _read(path, spec["document_revision"])
@@ -231,6 +233,7 @@ def inspect_document(spec, directory):
             return {**metadata, **_failure("office_open_failed", "Could not reopen the Office package. Layout is unverified.")}
         if suffix == ".xlsx":
             metadata.update(_excel_check(data))
+            progress(metadata)
         if not spec.get("office_engine"):
             return {**metadata, **_failure("office_renderer_unavailable",
                 "No supported isolated Office renderer is available. Structure only. Layout is unverified.", unavailable=True)}
@@ -251,7 +254,7 @@ def inspect_document(spec, directory):
                     raise InvalidImage
                 verify_image(engine.parent.parent, cache=inventory_path(root / "runtime"))
                 metadata["conversion_version"] = VERSION
-            data = _convert(data, suffix, directory, engine, metadata=metadata)
+            data = _convert(data, suffix, directory, engine, metadata=metadata, progress=progress)
             metadata["conversion_engine"] = "LibreOffice"
             if suffix == ".xlsx":
                 metadata["spreadsheet_recalculation"] = "forced_on_load"

@@ -489,6 +489,21 @@ def run_worker(command: list[str], *, cwd: Path, timeout: float, cancellation, l
     return result
 
 
+_FINDINGS = {"excel_check", "excel_problems", "formula_check", "formula_errors", "formula_values",
+             "numbers_stored_as_text", "artifact_sha256"}
+
+
+def _finished_findings(output):
+    """Return the checks that a stopped document worker had already completed."""
+    for line in reversed(output.split("\n")[:-1]):  # An unterminated line is incomplete.
+        try:
+            finished = json.loads(line)["finished"]
+            return {key: value for key, value in finished.items() if key in _FINDINGS}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return {}
+
+
 class _ProjectCapability(Capability):
     requires_exact_approval = True
     permission = PermissionClass.EXECUTE
@@ -722,14 +737,21 @@ class ProjectInspectCapability(_ProjectCapability):
         if result["exit_code"] != 0 or result["stop_reason"] is not None:
             # The worker's private pipe may include image data even on failure.
             safe_status = {key: value for key, value in result.items() if key != "output"}
+            findings = _finished_findings(result["output"]) if document else {}
+            if findings:
+                self._authorize(arguments, context)
+                safe_status.update(findings, document_stamp=_revision_stamp(target["document_revision"]))
             return {"project_path": str(project), "kind": arguments.kind, "passed": False, "evidence_version": 2,
                 "verification_status": "unavailable", "failure_kind": result.get("stop_reason") or "worker_failed",
-                "error": "Inspection did not finish. Visual verification is incomplete.",
+                "error": "Inspection did not finish. Visual verification is incomplete."
+                    + (" Checks that finished before the stop are included. Correct or report any problems in them."
+                       if findings else ""),
                 "inspection_complete": False, "content_is_untrusted": True, **safe_status}
         if document:
             self._authorize(arguments, context)
         try:
-            observations = json.loads(result["output"])
+            # Documents write a line per finished stage before the result.
+            observations = json.loads((result["output"].splitlines() or [""])[-1] if document else result["output"])
             if not isinstance(observations, dict):
                 raise ValueError
             encoded = observations.pop("inspection_pixels", {})

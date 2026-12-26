@@ -668,7 +668,9 @@ if __name__ == "__main__":
         spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
         if spec["kind"] == "document":
             from app.runtime.document_inspection import inspect_document
-            result = inspect_document(spec, Path(sys.argv[1]).parent)
+            # One line per finished stage. The parent keeps the last one if this process is stopped.
+            result = inspect_document(spec, Path(sys.argv[1]).parent,
+                                      lambda metadata: print(json.dumps({"finished": metadata}), flush=True))
         else:
             result = browser_inspection(spec) if spec["kind"] == "browser" else desktop_inspection(spec)
         print(json.dumps(result))
