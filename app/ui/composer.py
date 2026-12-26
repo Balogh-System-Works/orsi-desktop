@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath,
+from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath,
                            QPalette, QPen, QPolygonF, QTextCursor, QTextLayout)
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QHBoxLayout, QSizePolicy, QStyle, QStyledItemDelegate
 from app.ui.inputs import ScrollSafeComboBox
@@ -283,11 +283,13 @@ class ChatInput(MessageInput):
     def __init__(self):
         super().__init__()
         self.waveform = DictationWaveform(self)
-        self._suggestion = None
+        self._held_suggestion = None  # Kept while a draft hides it.
+        self._suggestion = None  # The one on screen.
+        self._composing = False
         self._pending_follow_up = None
-        # Drop the preview before Qt lays out an edit. Tab then replaces it in
+        # Swap the preview before Qt lays out an edit. Tab then replaces it in
         # a single layout pass without briefly sizing an empty composer.
-        self.document().contentsChange.connect(self.dismiss_suggestion)
+        self.document().contentsChange.connect(self._sync_suggestion)
         self.document().contentsChange.connect(self._indent_bullets)
 
     def begin_follow_up(self, job):
@@ -306,12 +308,18 @@ class ChatInput(MessageInput):
         if self._pending_follow_up is not None:
             self._pending_follow_up.cancel()
             self._pending_follow_up = None
+        self._held_suggestion = prompt or None
+        self._sync_suggestion()
+
+    def _sync_suggestion(self):
+        """Show the held suggestion only while there is no draft."""
         document = self.document()
-        if not prompt or not document.isEmpty() or self.isReadOnly():
-            prompt = None
-        if prompt == self._suggestion:
+        visible = document.isEmpty() and not self._composing and not self.isReadOnly()
+        prompt = self._held_suggestion if visible else None
+        preedit = document.firstBlock().layout().preeditAreaText()
+        if prompt == self._suggestion and (not prompt or preedit == prompt):
             return
-        if not self._suggestion and document.firstBlock().layout().preeditAreaText():
+        if not self._suggestion and preedit:
             return  # Never take over an active input method composition.
         self._suggestion = prompt
         self.setPlaceholderText(prompt or ui_text("Ask O.R.S.I."))
@@ -334,6 +342,7 @@ class ChatInput(MessageInput):
         else:
             layout.clearFormats()
         self.document().markContentsDirty(0, 1)
+        self.viewport().update()  # The key hint sits outside the text layout.
 
     def changeEvent(self, event):  # noqa: N802
         super().changeEvent(event)
@@ -341,13 +350,38 @@ class ChatInput(MessageInput):
             self._layout_suggestion()
 
     def inputMethodEvent(self, event):  # noqa: N802
-        if event.preeditString() or event.commitString():
-            self.dismiss_suggestion()
+        self._composing = bool(event.preeditString() or event.commitString())
+        self._sync_suggestion()
         super().inputMethodEvent(event)
+        self._composing = bool(event.preeditString())
+        self._sync_suggestion()
 
     def dismiss_suggestion(self):
-        if self._suggestion or self._pending_follow_up:
+        if self._held_suggestion or self._pending_follow_up:
             self.suggest_follow_up(None)
+
+    def clear(self):
+        """Empty the composer for good. Deleting a draft by hand restores the suggestion."""
+        self.dismiss_suggestion()
+        super().clear()
+
+    # Qt would commit the preview as an unfinished composition on a double
+    # click or a slight drag. There is no draft to select, so focus is enough.
+    def mousePressEvent(self, event):  # noqa: N802
+        if not self._suggestion:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):  # noqa: N802
+        if not self._suggestion:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):  # noqa: N802
+        if not self._suggestion:
+            super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802
+        if not self._suggestion:
+            super().mouseDoubleClickEvent(event)
 
     def _indent_bullets(self, position, removed, added):
         # Restrict work to the blocks touched by this edit, including pasted
@@ -381,6 +415,8 @@ class ChatInput(MessageInput):
         super().paintEvent(event)
         if self.isReadOnly():
             return
+        if self._suggestion:
+            self._paint_tab_hint()
         # Cover the original dash with a round marker. The underlying text,
         # cursor offsets, selection and clipboard remain ordinary Markdown.
         painter = QPainter(self.viewport())
@@ -402,6 +438,34 @@ class ChatInput(MessageInput):
             block = block.next()
         painter.end()
 
+    def _tab_hint_rect(self):
+        """Place the key after the last line, or nowhere when it would not fit."""
+        layout = self.document().firstBlock().layout()
+        if not layout.lineCount():
+            return None
+        line = layout.lineAt(layout.lineCount() - 1)
+        text = line.naturalTextRect().translated(layout.position())
+        font = QFont(self.font())
+        font.setPointSizeF(max(7.0, self.fontInfo().pointSizeF() * 0.75))
+        metrics = QFontMetricsF(font)
+        width, height = metrics.horizontalAdvance("Tab") + 10, metrics.height() + 2
+        rect = QRectF(text.right() + 8, text.center().y() - height / 2 - self.verticalScrollBar().value(),
+                      width, height)
+        return (rect, font) if rect.right() <= self.viewport().width() - 2 else None
+
+    def _paint_tab_hint(self):
+        hint = self._tab_hint_rect()
+        if hint is None:
+            return
+        rect, font = hint
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(self.palette().placeholderText().color(), 1))
+        painter.drawRoundedRect(rect, 4, 4)
+        painter.setFont(font)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "Tab")
+        painter.end()
+
     def insertPlainText(self, text):  # noqa: N802
         cursor = self.textCursor()
         cursor.beginEditBlock()
@@ -414,7 +478,8 @@ class ChatInput(MessageInput):
         key, modifiers = event.key(), event.modifiers()
         modifiers &= ~Qt.KeyboardModifier.KeypadModifier
         plain = modifiers == Qt.KeyboardModifier.NoModifier
-        if plain and key == Qt.Key.Key_Escape and (self._suggestion or self._pending_follow_up):
+        if (plain and key == Qt.Key.Key_Escape and self.document().isEmpty()
+                and (self._suggestion or self._pending_follow_up)):
             self.dismiss_suggestion()
             return
         if plain and key == Qt.Key.Key_Tab and self._suggestion and self.document().isEmpty():

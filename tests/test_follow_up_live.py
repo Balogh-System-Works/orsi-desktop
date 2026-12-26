@@ -32,7 +32,15 @@ pytestmark = pytest.mark.skipif(os.environ.get("ORSI_RUN_FOLLOW_UP_LIVE") != "1"
     ("Help me get the export dialog ready for release. Automated checks passed. "
      "Summarize readiness before we tackle the outstanding manual export dialog check.",
      ("export", "dialog")),
-], ids=["casual", "fact", "complete", "constraint", "ambiguous", "operations", "analysis", "diagnosis", "verification"])
+    ("Which settings should I use to run Qwen locally? Reply with one sentence that asks for my exact "
+     "checkpoint and GPU model so you can suggest specific settings.", ()),
+    ("My parser rejects empty lines, but blank lines are valid input. Explain the cause in two sentences, "
+     "then offer to write the corrected loop. `for line in f: assert line.strip()`",
+     ("loop", "fix", "write", "line")),
+    ("Az áprilisi bevételnél 150 eltérés van a főkönyv és a bizonylatok között. "
+     "Most csak foglald össze az eltérést, az okát utána keressük meg.",
+     ("eltér", "ok", "április", "150", "főkönyv", "bizonylat")),
+], ids=["casual", "fact", "complete", "constraint", "ambiguous", "operations", "analysis", "diagnosis", "verification", "asks-user", "offer", "hungarian"])
 def test_live_eligibility_and_grounding(tmp_path, request_text, topic):
     config = load_cloud_config()
     if not os.environ.get(config.api_key_environment):

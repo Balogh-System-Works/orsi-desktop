@@ -3,8 +3,8 @@ import pytest
 
 from tests.test_attachment_composer import wait_for, windows
 from tests.test_ui_motion import wheel
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QInputMethodEvent, QTextCursor
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QInputMethodEvent, QMouseEvent, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -197,7 +197,9 @@ def test_suggestion_matches_wrapped_draft_without_editing(windows, lines):
     assert editor.toPlainText() == prompt and window.composer.height() == height
     assert not sizes  # No intermediate shrink or extra layout on acceptance.
     editor.undo()
-    assert document.isEmpty() and window.composer.height() == default
+    assert document.isEmpty() and editor._suggestion == prompt and window.composer.height() == height
+    QTest.keyClick(editor, Qt.Key.Key_Escape)
+    assert window.composer.height() == default
 
 
 def test_suggestion_overflow_scroll_and_replacement(windows):
@@ -249,6 +251,118 @@ def test_suggestion_animation_accept_retarget_and_submit(windows):
     QTest.keyClick(editor, Qt.Key.Key_Escape)
     assert window.composer.height() == mid and animation.endValue() == 0
     wait_for(lambda: window.composer.height() == 110)
+
+
+def test_tab_hint_follows_the_suggestion_and_yields_to_text(windows):
+    window = windows()
+    window.motion_controller.use_policy(MotionPolicy(reduced_motion=True))
+    editor = window.input
+    editor.suggest_follow_up(VERIFY)
+    rect, _ = editor._tab_hint_rect()
+    line = editor.document().firstBlock().layout().lineAt(0).naturalTextRect()
+    assert rect.left() > line.right() and editor.viewport().rect().contains(rect.toAlignedRect())
+    # A full last line leaves no room, and the hint never moves the text.
+    room = editor.viewport().width() - 2 * editor.document().documentMargin()
+    editor.suggest_follow_up("W" * int(room / editor.fontMetrics().horizontalAdvance("W")))
+    assert editor._tab_hint_rect() is None and window.composer.height() == 110
+
+
+def drag(editor, start, end):
+    """A click whose pointer moves slightly before the button is released."""
+    viewport = editor.viewport()
+    for kind, point, buttons in (
+        (QEvent.Type.MouseButtonPress, start, Qt.MouseButton.LeftButton),
+        (QEvent.Type.MouseMove, end, Qt.MouseButton.LeftButton),
+        (QEvent.Type.MouseButtonRelease, end, Qt.MouseButton.NoButton),
+    ):
+        button = Qt.MouseButton.NoButton if kind == QEvent.Type.MouseMove else Qt.MouseButton.LeftButton
+        QApplication.sendEvent(viewport, QMouseEvent(
+            kind, QPointF(point), QPointF(viewport.mapToGlobal(point)), button, buttons,
+            Qt.KeyboardModifier.NoModifier))
+
+
+def test_suggestion_survives_clicking_in_and_away(windows):
+    window = windows()
+    editor = window.input
+    editor.suggest_follow_up(VERIFY)
+    viewport = editor.viewport()
+    for click in (
+        lambda: QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=QPoint(60, 15)),
+        lambda: QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=QPoint(viewport.width() - 5, 15)),
+        lambda: QTest.mouseDClick(viewport, Qt.MouseButton.LeftButton, pos=QPoint(60, 15)),
+        lambda: drag(editor, QPoint(60, 15), QPoint(90, 16)),
+    ):
+        click()
+        editor.setFocus()
+        QApplication.processEvents()
+        editor.clearFocus()
+        QTest.mouseClick(window.chat, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert editor._suggestion == editor.placeholderText() == VERIFY
+        assert editor.document().firstBlock().layout().preeditAreaText() == VERIFY
+        assert editor.document().isEmpty()
+    # Selecting by mouse still works in a real draft.
+    QTest.keyClicks(editor, "draft")
+    QTest.mouseDClick(viewport, Qt.MouseButton.LeftButton, pos=QPoint(20, 15))
+    assert editor.textCursor().selectedText() == "draft"
+
+
+def test_suggestion_returns_when_the_draft_is_deleted(windows):
+    window = windows()
+    window.motion_controller.use_policy(MotionPolicy(reduced_motion=True))
+    editor = window.input
+    default = editor.placeholderText()
+    prompt = wrapped_prompt(editor, 3)
+    editor.suggest_follow_up(prompt)
+    height = window.composer.height()
+    for remove in (
+        lambda: [QTest.keyClick(editor, Qt.Key.Key_Backspace) for _ in range(3)],
+        lambda: (editor.selectAll(), QTest.keyClick(editor, Qt.Key.Key_Delete)),
+        lambda: (editor.selectAll(), editor.cut()),
+    ):
+        QTest.keyClicks(editor, "New")
+        assert editor.placeholderText() == default and window.composer.height() == 110
+        remove()
+        assert editor._suggestion == editor.placeholderText() == prompt and window.composer.height() == height
+    # An accepted suggestion returns too, and an abandoned composition does not lose it.
+    QTest.keyClick(editor, Qt.Key.Key_Tab)
+    editor.selectAll()
+    QTest.keyClick(editor, Qt.Key.Key_Delete)
+    assert editor._suggestion == prompt
+    QApplication.sendEvent(editor, QInputMethodEvent("abc", []))
+    assert not editor._suggestion and editor.document().firstBlock().layout().preeditAreaText() == "abc"
+    QApplication.sendEvent(editor, QInputMethodEvent("", []))
+    assert editor._suggestion == prompt
+    # Escape dismisses it for good.
+    QTest.keyClick(editor, Qt.Key.Key_Escape)
+    QTest.keyClicks(editor, "x")
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    assert not editor._suggestion and editor.placeholderText() == default
+
+
+def test_suggestion_ready_during_a_draft_waits_until_it_is_deleted(windows, monkeypatch):
+    from threading import Event
+
+    window = windows(mode="cloud")
+    editor = window.input
+    started, release = Event(), Event()
+
+    def delayed(messages, *, cancellation):
+        started.set()
+        release.wait(5)
+        return '{"suggestion":"How do I test the restore?"}'
+
+    monkeypatch.setattr(window.service.inference, "respond", lambda messages: CHECK)
+    monkeypatch.setattr(window.service.inference, "project_follow_up", delayed, raising=False)
+    editor.setPlainText("Review the backup")
+    window.submit()
+    wait_for(started.is_set)
+    QTest.keyClicks(editor, "x")
+    release.set()
+    wait_for(lambda: editor._pending_follow_up is None)
+    assert editor.toPlainText() == "x" and not editor._suggestion
+    QTest.keyClick(editor, Qt.Key.Key_Backspace)
+    assert editor.placeholderText() == "How do I test the restore?"
 
 
 def test_suggestion_typing_paste_and_input_method(windows):
@@ -352,7 +466,7 @@ def test_follow_up_after_reply_is_placeholder_until_tab(windows, monkeypatch):
     assert editor.toPlainText() == suggestion and editor.placeholderText() == original
     assert window.thread is None and len(window.service.store.messages()) == 2
     editor.undo()
-    assert not editor.toPlainText() and editor.placeholderText() == original
+    assert not editor.toPlainText() and editor.placeholderText() == suggestion
     editor.redo()
     QTest.keyClicks(editor, " More")
     assert editor.toPlainText() == suggestion + " More"

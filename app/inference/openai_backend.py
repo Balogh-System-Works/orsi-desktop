@@ -803,10 +803,10 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             effort = contract.efforts[0]
             # Some models require reasoning even on short metadata requests.
             # The output allowance includes those tokens as well as the JSON.
-            limit = (128 if effort == "none" else 2048) if title else 512
+            limit = (128 if title else 512) if effort == "none" else 2048
             body["max_output_tokens"] = min(limit, profile.max_output_tokens)
             field = "title" if title else "suggestion"
-            if not title or contract.structured_output:
+            if contract.structured_output:
                 # A length limit here would stop the model mid-word. The caller asks for a shorter name.
                 field_schema = {"type": "string", "minLength": 1} if title else {"type": ["string", "null"]}
                 body["text"] = {"format": {

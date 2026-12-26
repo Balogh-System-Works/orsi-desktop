@@ -112,12 +112,15 @@ class OpenAICompatibleInferenceEngine(InferenceEngine):
         message, completion = self._request_message({
             "model": self.active_model,
             "messages": messages,
-            # Models that reason first spend this allowance before writing the name.
+            # Models that reason first spend this allowance before writing the answer.
             "max_tokens": min(1024, self.config.max_tokens),
             "temperature": 0.1,
         }, timeout_seconds=min(12, self.config.timeout_seconds))
         cancellation.raise_if_cancelled()
         return CompletionText(_response_text(message) or "", CompletionMetadata.from_payload(completion))
+
+    # A follow-up needs the same bounded request. FollowUp validates the reply.
+    project_follow_up = project_title
 
     def respond(self, messages: list[dict[str, str]]) -> str:
         if not messages:

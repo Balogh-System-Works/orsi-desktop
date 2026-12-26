@@ -4,6 +4,7 @@ from app.ui.localization import ui_extra, ui_text, QComboBox, QDialog, QFrame, Q
 
 import logging
 import os
+from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Thread
@@ -438,6 +439,7 @@ class MainWindow(QMainWindow):
         self._question_submission = False
         self._question_exit = False
         self._question_context_pending = False
+        self._shown_follow_ups = deque(maxlen=20)  # In memory only, to avoid repeats.
         self._follow_up_ready.connect(self._finish_follow_up, Qt.ConnectionType.QueuedConnection)
         if getattr(service, "titles", None) is not None:
             self._title_changed.connect(self._refresh_titles, Qt.ConnectionType.QueuedConnection)
@@ -2654,7 +2656,7 @@ class MainWindow(QMainWindow):
     def _start_conversation_worker(self, worker):
         if self.follow_up_toggle.isChecked() and worker.voice_task_id is None and not self._voice_view_active:
             from app.conversation.follow_up import FollowUp
-            worker.follow_up = FollowUp()
+            worker.follow_up = FollowUp(self._shown_follow_ups)
         worker.finished.connect(self._worker_succeeded)
         worker.failed.connect(self._worker_failed)
         worker.activity.connect(self._set_working_activity)
@@ -3147,6 +3149,8 @@ class MainWindow(QMainWindow):
             }
             self.chat.technical_details.appendPlainText(status[job.outcome])
         self.input.finish_follow_up(job, prompt)
+        if prompt and self.input._held_suggestion == prompt:
+            self._shown_follow_ups.append((job.origin[0], prompt))
 
     @Slot()
     def _turn_stopped(self):
