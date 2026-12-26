@@ -197,6 +197,14 @@ def test_export_still_refuses_a_redirected_result(tmp_path, monkeypatch, change)
         documents._export(b"input", ".docx", folder, Path("synthetic"), "pdf")
 
 
+@pytest.mark.parametrize("suffix", [".docx", ".pptx", ".xlsx"])
+def test_live_setup_accepts_the_worker_output(suffix):
+    # The other tests replace smoke, so a change to the worker's output could break only new installations.
+    if not office.local_engine(ROOT):
+        pytest.skip("Optional pinned LibreOffice image is not installed")
+    setup.check_format(suffix)
+
+
 def test_pin_and_compatibility_entry_point():
     pin = json.loads((ROOT / "packaging/public-office.lock.json").read_bytes())
     assert pin["version"] == image.VERSION and len(pin["sha256"]) == 64

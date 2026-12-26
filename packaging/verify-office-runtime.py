@@ -43,7 +43,8 @@ def extract(stage):
 
 def check_format(suffix):
     """Run the actual isolated renderer, then examine its private PDF before cleanup."""
-    from app.capabilities.project_verification import _document_target, run_worker, MAX_INSPECTION_WIRE_BYTES
+    from app.capabilities.project_verification import (_document_target, document_result, run_worker,
+                                                       MAX_INSPECTION_WIRE_BYTES)
     from app.runtime.cancellation import CancellationToken
     from app.runtime.office_preview import engine_path, short_scratch_parent
     from pypdf import PdfReader
@@ -84,7 +85,7 @@ def check_format(suffix):
                          environment={"TEMP": folder, "TMP": folder})
         if run["exit_code"] != 0 or run["stop_reason"] or run.get("worker_home_cleanup_failed"):
             raise RuntimeError("Office worker did not finish cleanly.")
-        result = json.loads(run["output"])
+        result = document_result(run["output"])
         if (result.get("passed") is not True or result.get("page_count") != 1
                 or result.get("conversion_version") != VERSION or not result.get("inspection_pixels")):
             raise RuntimeError("Office page verification failed.")

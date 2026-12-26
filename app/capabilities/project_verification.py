@@ -493,6 +493,11 @@ _FINDINGS = {"excel_check", "excel_problems", "formula_check", "formula_errors",
              "numbers_stored_as_text", "artifact_sha256"}
 
 
+def document_result(output):
+    """Return the result of a document worker. It follows one line per finished stage."""
+    return json.loads((output.splitlines() or [""])[-1])
+
+
 def _finished_findings(output):
     """Return the checks that a stopped document worker had already completed."""
     for line in reversed(output.split("\n")[:-1]):  # An unterminated line is incomplete.
@@ -750,8 +755,7 @@ class ProjectInspectCapability(_ProjectCapability):
         if document:
             self._authorize(arguments, context)
         try:
-            # Documents write a line per finished stage before the result.
-            observations = json.loads((result["output"].splitlines() or [""])[-1] if document else result["output"])
+            observations = (document_result if document else json.loads)(result["output"])
             if not isinstance(observations, dict):
                 raise ValueError
             encoded = observations.pop("inspection_pixels", {})
