@@ -1,32 +1,18 @@
 """Profile-scoped thread admission, navigation and telemetry routing."""
 import logging
 
-from PySide6.QtCore import QObject, QEvent, QTimer, QSignalBlocker, QRunnable, QThreadPool, Signal, Qt
+from PySide6.QtCore import QObject, QEvent, QTimer, QSignalBlocker, Signal, Qt
 from PySide6.QtWidgets import QStackedWidget, QToolTip, QLabel
 
 from app.security.confidentiality import inference_scope
 from app.state.storage import JsonStore
 from app.conversation.titles import navigation_title
-from app.ui.observability import HostSampler, UNKNOWN, git_summary, health, usage
+from app.ui.observability import HostSampler, health, usage
 from app.ui.thread_panels import Inspector, Navigation, button, inspector_icon
 from app.ui.theme_runtime import apply_theme_style
 from app.ui.workstation import WorkstationRuntime
 
 log = logging.getLogger(__name__)
-
-
-class GitRead(QRunnable):
-    def __init__(self, generation, directory, protected, deliver):
-        super().__init__()
-        self.args = generation, directory, protected, deliver
-
-    def run(self):
-        generation, directory, protected, deliver = self.args
-        result = git_summary(directory, protected)
-        try:
-            deliver(generation, result)
-        except RuntimeError:
-            pass  # The unlock ended.
 
 
 def is_active(view):
@@ -65,7 +51,6 @@ def status(view, saved):
 
 class ThreadCoordinator(QObject):
     """All membership and selection changes occur on the Qt event thread."""
-    git_ready = Signal(int, object)
     thread_named = Signal(str, str)
 
     def __init__(self, owner, preferences):
@@ -81,11 +66,6 @@ class ThreadCoordinator(QObject):
         self.stack.addWidget(self.frame.takeCentralWidget())
         self.frame.setCentralWidget(self.stack)
         self.closed = self.switching = False
-        self.generation = 0
-        self.directory = None
-        self.pool = QThreadPool(self)
-        self.pool.setMaxThreadCount(1)
-        self.git_ready.connect(self._receive_git, Qt.ConnectionType.QueuedConnection)
         self.thread_named.connect(self._receive_title, Qt.ConnectionType.QueuedConnection)
         self.state = JsonStore(preferences.path.parent / "thread_view_v1.json")
         self.records = {}
@@ -131,7 +111,7 @@ class ThreadCoordinator(QObject):
             view.service.titles.thread_named = self.thread_named.emit
         view.runtime.admit = lambda: self.can_start(view, resume=True)
         view.runtime.changed.connect(lambda: self._changed(view))
-        view.runtime.progress_changed.connect(lambda *_: self.progress(view))
+        view.theme_controller.changed.connect(self.right.invalidate_background)
         view.new_session_button.clicked.disconnect(view.create_new_session)
         view.new_session_button.clicked.connect(self.new_thread)
         view.history_button.toggled.disconnect(view._toggle_history)
@@ -187,10 +167,10 @@ class ThreadCoordinator(QObject):
         QToolTip.hideText()
         view = self.owner.window
         view.workspace_layout.insertWidget(0, self.left)
-        view.workspace_layout.addWidget(self.right)
+        view.workspace_layout.addWidget(self.right, 0, Qt.AlignmentFlag.AlignTop)
+        self.right.invalidate_background()
         self.fit()
         self.read_current()
-        self.inspect()
 
     def eventFilter(self, watched, event):
         if not self.closed and event.type() == QEvent.Type.Resize and watched is self.owner.window:
@@ -403,8 +383,6 @@ class ThreadCoordinator(QObject):
                 self.unread.add(view.service.store.session_id)
                 self.save()
         self.refresh()
-        if not self.active:
-            self.inspect()
 
     def refresh(self):
         if self.closed:
@@ -440,11 +418,8 @@ class ThreadCoordinator(QObject):
         self.left.populate(list(groups.items()), selected)
         self.resume.setVisible(current.service.pending_task is not None)
         self.right.show_values({"Active": str(len(groups["Active"])), "Runtime": health(self.views)})
-        self.progress(current)
-        if current.service.selected_directory != self.directory:
-            self.inspect()
-        else:
-            self.metrics()
+        self.right.show_values({"Review": "Manual" if current._tool_approval_required else "Automatic"})
+        self.metrics()
 
     def reload_catalog(self):
         if not self.closed:
@@ -456,54 +431,21 @@ class ThreadCoordinator(QObject):
         if not self.closed:
             cpu, ram, disk = self.sampler.sample()
             self.right.show_values({"CPU": cpu, "RAM": ram, "Storage": disk})
-            if self.views:
-                self.progress(self.owner.window)
-
-    def progress(self, view):
-        if self.closed or view is not self.owner.window:
-            return
-        runtime = view.runtime
-        gauge = view.context_window
-        phase = runtime.progress
-        current = status(view, self.records[view.service.store.session_id]["status"])
-        progress = ("Review requested" if runtime.pending_approval else
-                    phase.phase.value.capitalize() if phase and not phase.closed else
-                    "Checkpoint" if self.resume.isVisible() else "No active task")
-        mode = getattr(view.inference, "mode", None)
-        model = view.composer_model_selector.currentText()
-        has_estimate = gauge.context_limit and (not runtime.turn or gauge.used_tokens)
-        self.right.show_values({"Status": current, "Progress": progress,
-            "Review": "Manual" if view._tool_approval_required else "Automatic",
-            "Model": model if mode and model and model.casefold() != mode else UNKNOWN,
-            "Mode": mode.capitalize() if mode else UNKNOWN,
-            "Context est.": f"{gauge.used_tokens:,} / {gauge.context_limit:,}" if has_estimate else UNKNOWN})
 
     def metrics(self):
         view = self.owner.window
         store = view.service.store
-        tokens, cache = usage(store)
+        _, cache = usage(store)
         sources = ["Draft · " + ref.name for ref in view.attachment_tray.references]
         sources.extend(store.thread_sources())
-        self.right.show_values({"Tokens": tokens, "Cache hits": cache,
+        self.right.show_values({"Cache hits": cache,
             "Sources": "\n".join(sources[:6]) or "None recorded"})
 
     def inspect(self):
         if self.closed:
             return
         self.metrics()
-        self.generation += 1
-        self.pool.clear()
-        view = self.owner.window
-        self.directory = view.service.selected_directory
-        self.right.show_values({"Directory": str(self.directory or "None selected"),
-                                "Branch": UNKNOWN, "Changes": UNKNOWN})
-        if self.directory and self.visible[1]:
-            protected = getattr(self.owner.manager.session, "protected_roots", ())
-            self.pool.start(GitRead(self.generation, self.directory, protected, self.git_ready.emit))
-
-    def _receive_git(self, generation, result):
-        if not self.closed and generation == self.generation:
-            self.right.show_values(dict(zip(("Branch", "Changes"), result)))
+        self.sample()
 
     def stop(self):
         if self.closed:
@@ -511,13 +453,10 @@ class ThreadCoordinator(QObject):
         self.closed = True
         QToolTip.hideText()
         self.clock.stop()
-        self.pool.clear()
-        self.pool.waitForDone()
         self.left.clear()
         self.right.show_values(dict.fromkeys(self.right.fields, ""))
         self.records.clear()
         self.unread.clear()
-        self.directory = None
 
     def close_all(self, closing):
         self.stop()

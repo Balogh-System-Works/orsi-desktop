@@ -4248,8 +4248,6 @@ class MainWindow(QMainWindow):
             return
         self.context_window.set_estimate(budget.total_estimated_request_tokens, budget.model_context_limit,
             reserves=budget.requested_output_reserve + budget.safety_buffer, active=True)
-        if self.threads:
-            self.threads.progress(self)
 
     def _update_context_window(self) -> None:
         self._context_draft_timer.stop()

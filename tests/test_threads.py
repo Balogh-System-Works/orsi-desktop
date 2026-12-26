@@ -505,19 +505,11 @@ def test_archive_restart_without_replay_and_directory_isolation(tmp_path):
     assert first.messages() == []
 
 
-def test_git_workspace_and_selected_usage(tmp_path):
-    import subprocess
-    from app.runtime.git_runtime import bundled_git_executable
-    from app.ui.observability import git_summary, UNKNOWN
+def test_compact_inspector_and_selected_usage(tmp_path):
+    from app.ui.observability import UNKNOWN
     project = tmp_path / "Field notes"
     project.mkdir()
-    git = bundled_git_executable()
-    if not git:
-        pytest.skip("Bundled Windows Git required")
-    subprocess.run([git, "init", "-q", "-b", "draft", project], check=True)
     (project / "guide.txt").write_text("Open the guide.")
-    assert git_summary(project, [project]) == (UNKNOWN, UNKNOWN)
-    assert git_summary(project) == ("draft", "1 change\n?? guide.txt")
     with desktop(tmp_path) as owner:
         host = owner.threads
         first = owner.window
@@ -539,28 +531,32 @@ def test_git_workspace_and_selected_usage(tmp_path):
         host.select(second_id)
         second = owner.window
         fields = host.right.fields
-        until(lambda: fields["Branch"].text() == "draft", 5)
-        assert fields["Tokens"].text().startswith("220") and fields["Cache hits"].text().startswith("20.0%")
-        assert "guide.txt" in fields["Changes"].text()
+        assert list(fields) == ["Runtime", "Active", "CPU", "RAM", "Storage", "Review", "Cache hits", "Sources"]
+        assert fields["Cache hits"].text().startswith("20.0%")
         assert fields["Sources"].text() == "guide.txt"
-        assert fields["Directory"].accessibleName() == str(project)
-        assert fields["Directory"].fontMetrics().horizontalAdvance(fields["Directory"].text()) <= 196
-        shot(owner, "workspace")
-        old = host.generation
         host.select(first_id)
-        assert owner.window is first and fields["Tokens"].text() == UNKNOWN
+        assert owner.window is first and fields["Cache hits"].text() == UNKNOWN
         assert "guide.txt" not in fields["Sources"].text()
-        host._receive_git(old, ("Other branch", "Other changes"))
-        assert "Other" not in fields["Branch"].text()
         host.select(second_id)
-        assert fields["Tokens"].text().startswith("220")
+        assert fields["Cache hits"].text().startswith("20.0%")
         owner.window.window().resize(860, 670)
         QTest.qWait(120)
         assert host.left.isVisible() and not host.right.isVisible()
         second.inspect_button.click()
         assert host.right.isVisible() and not host.left.isVisible()
         assert second.composer.width() <= second.workspace_layout.parentWidget().width() - host.right.width()
-        until(lambda: fields["Branch"].text() == "draft", 5)
+        panel = host.right
+        panel.grab()
+        assert panel.height() < second.height()
+        glass = panel._glass
+        assert glass[1].width() <= panel.width() // 4
+        panel.refresh.click()
+        panel.grab()
+        assert panel._glass is glass
+        panel.invalidate_background()
+        assert panel._glass is None
+        panel.grab()
+        assert panel._glass is not glass
         shot(owner, "compact")
 
 

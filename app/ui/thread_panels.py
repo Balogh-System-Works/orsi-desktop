@@ -3,21 +3,20 @@ from html import escape
 from pathlib import Path
 from time import monotonic
 
-from PySide6.QtCore import Qt, Signal, QSignalBlocker, QSize, QTimer
-from PySide6.QtGui import QIcon, QTransform, QPainter, QFont, QColor, QPen
+from PySide6.QtCore import Qt, Signal, QSignalBlocker, QSize, QTimer, QRectF
+from PySide6.QtGui import QIcon, QTransform, QPainter, QFont, QColor, QPen, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QFrame, QLabel, QListWidget, QListWidgetItem, QPushButton,
                                QVBoxLayout, QHBoxLayout, QScrollArea, QWidget, QSizePolicy, QLineEdit,
                                QStyledItemDelegate, QStyle)
 
+from app.ui.backdrop_blur import gaussian_backdrop
 from app.ui.observability import UNKNOWN
 from app.ui.theme_runtime import apply_theme_style, theme_icon, theme_color
 
 
 _STYLE = """
-QFrame#rail {background:#15171c; border:1px solid #2a2d35; border-radius:12px;}
-QFrame#rail QWidget {background:transparent;}
+QFrame#rail, QFrame#rail QWidget {background:transparent; border:none;}
 QFrame#rail QLabel {color:#ebedf4; font-size:13px; border:none;}
-QFrame#rail QLabel#heading {font-size:16px; font-weight:600;}
 QFrame#rail QLabel#caption {font-size:12px; color:#a6aebe;}
 QFrame#rail QLabel#section {color:#afb9cc; font-size:11px; font-weight:600; letter-spacing:1px;}
 QFrame#rail QPushButton {border:none; padding:6px; border-radius:7px; color:#cfd6e5; font-size:13px;}
@@ -316,73 +315,97 @@ class Inspector(QFrame):
     def __init__(self, parent, hide, refresh):
         super().__init__(parent)
         self.setObjectName("rail")
-        self.setFixedWidth(238)
-        self.layout_box = QVBoxLayout(self)
-        self.layout_box.setContentsMargins(12, 45, 12, 14)
-        self.layout_box.setSpacing(8)
-        row = QHBoxLayout()
-        row.addWidget(label("Inspector", "heading"), 1)
-        collapse = button("›", "Hide inspector")
-        collapse.setFixedSize(28, 28)
-        collapse.clicked.connect(hide)
-        row.addWidget(collapse)
-        self.layout_box.addLayout(row)
+        self.setAccessibleName("Inspector")
+        self.setFixedWidth(278)
+        self.setMaximumHeight(342)
+        self._glass = None
+        panel = QVBoxLayout(self)
+        panel.setContentsMargins(19, 56, 30, 14)
+        panel.setSpacing(5)
         apply_theme_style(self, _STYLE)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.layout_box.addWidget(scroll, 1)
+        panel.addWidget(scroll, 1)
         body = QWidget()
         scroll.setWidget(body)
         layout = QVBoxLayout(body)
         layout.setContentsMargins(1, 4, 5, 0)
-        layout.setSpacing(7)
+        layout.setSpacing(4)
         self.fields = {}
-        for title, keys in (
-                ("HOST", ("Runtime", "Active", "CPU", "RAM", "Storage", "Review")),
-                ("SELECTED THREAD", ("Status", "Progress", "Mode", "Model", "Tokens", "Context est.", "Cache hits")),
-                ("WORKSPACE", ("Directory", "Branch", "Changes")),
-                ("SOURCES & REFERENCES", ("Sources",))):
-            if self.fields:
-                layout.addSpacing(5)
-                line = QFrame()
-                line.setObjectName("line")
-                line.setFixedHeight(1)
-                layout.addWidget(line)
-                layout.addSpacing(5)
-            layout.addWidget(label(title, "section"))
-            for key in keys:
-                value = self.fields[key] = label(UNKNOWN)
-                value.setWordWrap(True)
-                value.setMinimumWidth(1)
-                if key in {"Sources", "Directory"}:
-                    layout.addWidget(value)
-                    continue
-                row = QHBoxLayout()
-                caption = label(key, "caption")
-                caption.setFixedWidth(70)
-                row.addWidget(caption, 0, Qt.AlignmentFlag.AlignTop)
-                value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
-                row.addWidget(value, 1)
-                layout.addLayout(row)
+        for key in ("Runtime", "Active", "CPU", "RAM", "Storage", "Review", "Cache hits"):
+            value = self.fields[key] = label(UNKNOWN)
+            value.setWordWrap(True)
+            row = QHBoxLayout()
+            caption = label(key, "caption")
+            caption.setFixedWidth(70)
+            row.addWidget(caption, 0, Qt.AlignmentFlag.AlignTop)
+            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+            row.addWidget(value, 1)
+            layout.addLayout(row)
+        layout.addSpacing(2)
+        line = QFrame()
+        line.setObjectName("line")
+        line.setFixedHeight(1)
+        layout.addWidget(line)
+        layout.addSpacing(2)
+        layout.addWidget(label("SOURCES & REFERENCES", "section"))
+        sources = self.fields["Sources"] = label(UNKNOWN)
+        sources.setWordWrap(True)
+        layout.addWidget(sources)
         layout.addStretch()
-        defaults = label("Model and reply preferences apply here and set defaults for new threads.", "caption")
-        defaults.setWordWrap(True)
-        layout.addWidget(defaults)
-        self.refresh = button("Refresh inspector", "Refresh workspace and usage")
+
+        actions = QHBoxLayout()
+        self.refresh = button("Refresh inspector", "Refresh readings and sources")
         self.refresh.clicked.connect(refresh)
-        self.layout_box.addWidget(self.refresh)
+        actions.addWidget(self.refresh, 1)
+        collapse = button("›", "Hide inspector")
+        collapse.setFixedSize(28, 28)
+        collapse.clicked.connect(hide)
+        actions.addWidget(collapse)
+        panel.addLayout(actions)
+
+    def invalidate_background(self):
+        self._glass = None
+        self.update()
+
+    def paintEvent(self, event):  # noqa: N802
+        surface = self.parentWidget()
+        card = QRectF(self.rect()).adjusted(1, 44, -13, -4)
+        if card.isEmpty():
+            return
+        # Sample only wallpaper at quarter resolution, once per layout or theme.
+        source = card.translated(self.pos())
+        key = (surface.size(), source, self.devicePixelRatioF())
+        if self._glass is None or self._glass[0] != key:
+            sample = QPixmap((card.size() / 4).toSize().expandedTo(QSize(1, 1)))
+            sample.fill(Qt.GlobalColor.transparent)
+            with QPainter(sample) as canvas:
+                canvas.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                surface.paint_background_region(canvas, QRectF(sample.rect()), source)
+            self._glass = key, gaussian_backdrop(sample, 6)
+        glass = self._glass[1]
+        shape = QPainterPath()
+        shape.addRoundedRect(card, 22, 22)
+        tint = theme_color(self, "#101214", "surface")
+        tint.setAlpha(96)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.setClipPath(shape)
+            painter.drawPixmap(card, glass, QRectF(glass.rect()))
+            painter.fillPath(shape, tint)
 
     def show_values(self, values):
         for key, text in values.items():
             field = self.fields[key]
-            if key in {"Directory", "Branch", "Changes", "Sources", "Model"}:
+            if key == "Sources":
                 # Qt can paint an unbroken path outside a word-wrapped label.
                 # Keep the full plain value accessible without interpreting markup.
                 field.ensurePolished()
                 field.setAccessibleName(text)
                 field.setToolTip("<qt>" + escape(text) + "</qt>" if text else "")
-                width = 196 if key in {"Directory", "Sources"} else 120
+                width = 212
                 text = "\n".join(field.fontMetrics().elidedText(line, Qt.TextElideMode.ElideMiddle, width)
                                  for line in text.splitlines())
             if field.text() != text:
