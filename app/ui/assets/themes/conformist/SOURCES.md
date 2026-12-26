@@ -92,6 +92,20 @@ DM Sans is bundled unchanged from Google Fonts. Lucide icons and the app’s exi
       "source_sha256": "7f33acc9a77a61659531044525fc008edebe215bf4dcf1c789c8674ad3277db0",
       "sha256": "8ec1019784b5d06a331d0424b0551005f1dc1646b0e774057bfed33fdb6d7e84",
       "bytes": 234
+    },
+    {
+      "file": "icons/history.svg",
+      "source": "https://raw.githubusercontent.com/lucide-icons/lucide/dab294f313897bacaa968b725b3259fa37c17bd1/icons/panel-left.svg",
+      "source_sha256": "029f67b9e3eeb7ddf7c7c499b174c50388725e8ea50d4ea59ed7dbaf8d61cb82",
+      "sha256": "eee446d4937515c1317b429c83e78488454972966d8fc62714d11e2288b53dbc",
+      "bytes": 279
+    },
+    {
+      "file": "icons/notification_play.svg",
+      "source": "https://raw.githubusercontent.com/lucide-icons/lucide/dab294f313897bacaa968b725b3259fa37c17bd1/icons/play.svg",
+      "source_sha256": "d7c34786135922a92b6896f6c2384ceeb0346afbf6041dc79982011411409833",
+      "sha256": "01b6701491afdfc92fa5aa9110bc9d5f85b575832355908a1ce728c0f4c084c3",
+      "bytes": 301
     }
   ]
 }

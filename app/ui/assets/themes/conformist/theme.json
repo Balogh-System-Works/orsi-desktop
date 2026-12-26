@@ -55,7 +55,9 @@
     "attach": "icons/attach.svg",
     "folder": "icons/folder.svg",
     "copy": "icons/copy.svg",
-    "check": "icons/check.svg"
+    "check": "icons/check.svg",
+    "history": "icons/history.svg",
+    "notification_play": "icons/notification_play.svg"
   },
   "licenses": [
     "fonts/OFL-DM-Sans.txt",
