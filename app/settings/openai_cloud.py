@@ -155,6 +155,15 @@ class OpenAIModelCatalog:
                     self._profile_with_effort(model_id, effort)
                     self._reasoning_efforts[model_id] = effort
 
+    def reopened(self):
+        """The saved choices again, as the next conversation will load them."""
+        return OpenAIModelCatalog(self.config, self._store.path if self._store is not None else None,
+                                  discovery=self.discovery)
+
+    @property
+    def choices(self):
+        return self.current_id, dict(self._reasoning_efforts)
+
     def _base_profile(self, model_id):
         for profile in self.config.profiles:
             if profile.id == model_id:

@@ -1,4 +1,5 @@
 """Profile-scoped thread admission, navigation and telemetry routing."""
+from contextlib import contextmanager
 import logging
 from time import monotonic
 
@@ -48,7 +49,7 @@ def is_active(view):
 def has_draft(view):
     return bool(not view.input.document().isEmpty() or view.attachment_tray.count
                 or view.attachment_tray.is_processing or view.skill_picker.selected_name
-                or view._dictation or view._voice_view_active)
+                or view._dictation or view._voice_view_active or view.client_talking)
 
 
 def blank_composer(view):
@@ -339,7 +340,7 @@ class ThreadCoordinator(QObject):
         if self.closed or view is self.views[0] or view.thread or view._closing:
             return
         if (view.attachment_tray.count or view.input.toPlainText().strip() or view._voice_view_active
-                or view._dictation or view._settings_busy or view.skill_settings_page.thread
+                or view.client_talking or view._dictation or view._settings_busy or view.skill_settings_page.thread
                 or view.attachment_tray.thread):
             view._attachment_notice("Finish work and clear the draft before closing this thread.")
             return
@@ -511,8 +512,8 @@ class ThreadCoordinator(QObject):
             raise ThreadOpenError("This workspace folder or model connection is unavailable to a new thread.") from failure
         return self._add_view(service, host, error, inference)
 
-    def start_from_client(self, identity, text):
-        """Start a turn for another client. The user's current view and drafts keep their place."""
+    def open_for_client(self, identity, *, talking=False):
+        """The view another client asked for, and whether it was loaded for it."""
         if self.closed or self.switching or self.starting is not None or self.owner._transitioning:
             raise SessionError("busy", "O.R.S.I. is changing views. Try again.")
         view, loaded = self._live().get(identity), False
@@ -524,13 +525,42 @@ class ThreadCoordinator(QObject):
                 raise SessionError("unavailable", str(error)) from error
             loaded = True
         try:
+            self._check_client_start(view, talking=talking)
+        except Exception:
+            if loaded:
+                self._release(view)
+            raise
+        return view, loaded
+
+    @contextmanager
+    def starting_for_client(self, view):
+        """Admit one turn in a view that the user is not looking at."""
+        self.starting = view
+        try:
+            yield
+        finally:
+            self.starting = None
+
+    def leave_client_view(self, view, loaded):
+        """Unload what was only opened for another client, once nothing in it needs the view."""
+        if self.closed or view not in self.views or view._closing:
+            return
+        view.opened_by_thread |= loaded
+        if loaded and view is not self.owner.window and blank_composer(view):
+            self._release(view)
+        elif view.opened_by_thread:
+            self._release_finished(view)
+        self.refresh()
+
+    def start_from_client(self, identity, text, files=(), *, opened=None):
+        """Start a turn for another client. The user's current view and drafts keep their place."""
+        view, loaded = opened or self.open_for_client(identity)
+        try:
             self._check_client_start(view)
-            self.starting = view
-            try:
-                if view.submit(request=text) is not True or view.runtime.turn is None:
+            self._check_client_files(view, text, files)
+            with self.starting_for_client(view):
+                if view.submit(request=text, request_files=files) is not True or view.runtime.turn is None:
                     raise SessionError("busy", "This thread can't take a message right now.")
-            finally:
-                self.starting = None
         except Exception:
             if loaded:
                 self._release(view)
@@ -541,7 +571,18 @@ class ThreadCoordinator(QObject):
         return view
 
     @staticmethod
-    def _check_client_start(view):
+    def _check_client_files(view, text, files):
+        """Say what the message box here would say about files and the sources a message names."""
+        from app.conversation.orchestrator import source_selection
+        try:
+            _, submitted_only = source_selection(text, files)
+            if files:
+                view.service._admit_attachments(files, include_history=not submitted_only)
+        except ValueError as error:
+            raise SessionError("invalid", str(error)) from None
+
+    @staticmethod
+    def _check_client_start(view, *, talking=False):
         """Refuse whatever would need an answer at the computer."""
         if view.startup_error:
             raise SessionError("unavailable", "This thread could not be opened on the desktop.")
@@ -549,9 +590,14 @@ class ThreadCoordinator(QObject):
             raise SessionError("unavailable", "Saved voice tasks are view only. Start a new thread.")
         if view.service.pending_task is not None:
             raise SessionError("busy", "This thread has a checkpoint. Resume it on the desktop.")
-        if view._closing or view.thread is not None or is_active(view) or view._dictation or view._voice_view_active:
+        if view._voice_view_active or view._dictation:
+            raise SessionError("busy", "This thread is using voice on the computer.")
+        # What is asked by voice waits for the work that a thread already does.
+        if view._closing or not talking and (view.thread is not None or is_active(view)):
             raise SessionError("busy", "This thread is still working.")
         inference = view.service.inference
+        if talking and view._live_backend() is None:
+            raise SessionError("unavailable", "Voice needs an OpenAI Cloud model. Choose one on the computer.")
         if getattr(inference, "mode", None) == "cloud":
             prepare = getattr(inference, "prepare_cloud_credentials", None)
             if callable(prepare):

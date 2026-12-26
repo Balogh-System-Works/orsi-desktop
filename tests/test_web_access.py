@@ -308,7 +308,7 @@ def test_every_operation_needs_a_signed_in_browser(tmp_path, port):
         assert all(part in sent for part in ("HttpOnly", "Secure", "SameSite=strict", "Path=/")) and "Domain" not in sent
         status, snapshot = browser.ask("GET", "/api/snapshot")
         assert status == 200 and snapshot["threads"][0]["run"]["run_id"] == view.runtime.turn.run_id
-        assert snapshot["settings"] == {"review_required": True}
+        assert snapshot["settings"]["review_required"] is True
         for method, path in (("GET", "/api/nothing"), ("GET", "/../app/main.py"), ("GET", "/docs")):
             assert browser.ask(method, path)[0] == 404
         view.inference.local.release.set()

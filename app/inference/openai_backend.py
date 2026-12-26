@@ -646,8 +646,12 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         # with the provider until the user finishes recording.
         import openai.resources.audio  # noqa: F401
 
-    def transcribe_voice(self, wav: bytes, *, cancellation=None) -> str:
-        """Transcribe a released recording using the active cloud connection."""
+    def transcribe_voice(self, wav: bytes, *, cancellation=None, beside_replies=False) -> str:
+        """Transcribe a released recording using the active cloud connection.
+
+        Replies own the main runner. Another client can speak while one is written,
+        so its recording gets a connection of its own instead of waiting for the reply.
+        """
         import openai
         from app.runtime.cancellation import TaskCancelled
         from app.security.confidentiality import restricted_local
@@ -661,9 +665,14 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                 recipient = require_recipient(self)
             except CloudInferenceError:
                 raise SpeechInputError("Reconnect GPT Transcribe after changing the OpenAI connection.") from None
-            if self._runner is None:
-                self._runner = OpenAIRequestRunner()
-            runner, api_key = self._runner, self._api_key
+            if beside_replies:
+                runner = OpenAIRequestRunner()
+                self._title_runners.add(runner)
+            else:
+                if self._runner is None:
+                    self._runner = OpenAIRequestRunner()
+                runner = self._runner
+            api_key = self._api_key
 
         async def guard_recipient(_request):
             if cancellation is not None:
@@ -703,6 +712,11 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             raise SpeechInputError(f"OpenAI could not transcribe the recording (HTTP {exc.status_code}).") from None
         except (openai.APIError, CancelledError, TaskCancelled):
             raise SpeechInputError("The OpenAI transcription connection was interrupted.") from None
+        finally:
+            if beside_replies:
+                with self._lock:
+                    self._title_runners.discard(runner)
+                self._close_runner(runner)
 
     def embed_texts(self, texts, *, scope, cancellation=None):
         """Return meaning vectors for text that this exact recipient already processed."""

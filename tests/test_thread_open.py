@@ -149,6 +149,7 @@ def test_background_review_waits_for_the_user_and_keeps_the_view(tmp_path, monke
         host, parent = owner.threads, owner.window
         parent._set_tool_approval_required(True)
         submit(parent, "Open a thread")
+        parent._typed_at -= 10  # A review right after typing would not take the keyboard.
         until(lambda: parent._approval_panel is not None)
         until(parent._approval_panel.hasFocus, 5)
         QTest.keyClick(parent._approval_panel, Qt.Key.Key_Return)

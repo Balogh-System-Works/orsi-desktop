@@ -54,11 +54,8 @@ class LiveVoiceController(QObject):
         super().__init__(parent)
         self.tasks = VoiceOrchestrator()
         self.transport = None
-        self.microphone = Microphone(self)
-        self.speaker = LiveSpeaker(self)
-        self.microphone.audio.connect(self._input)
-        self.microphone.failed.connect(self.unavailable)
-        self.speaker.failed.connect(self.unavailable)
+        self.microphone = self.speaker = None
+        self._connect_audio(Microphone(self), LiveSpeaker(self))
         self.timer = QTimer(self, interval=65)
         self.timer.timeout.connect(self._tick)
         self.status = ""
@@ -81,6 +78,23 @@ class LiveVoiceController(QObject):
         self._assistant_end_ms = -1
         self._approval_blocked = False
         self._recipient = None
+
+    def _connect_audio(self, microphone, speaker):
+        self.microphone, self.speaker = microphone, speaker
+        microphone.audio.connect(self._input)
+        microphone.failed.connect(self.unavailable)
+        speaker.failed.connect(self.unavailable)
+
+    def use_audio(self, microphone=None, speaker=None):
+        """Continue with other devices, keeping the tasks and what is still to be told."""
+        self.stop(immediate=True)
+        self.muted = False
+        for device in (self.microphone, self.speaker):
+            device.deleteLater()
+        microphone, speaker = microphone or Microphone(self), speaker or LiveSpeaker(self)
+        for device in (microphone, speaker):
+            device.setParent(self)
+        self._connect_audio(microphone, speaker)
 
     @property
     def speaking(self):

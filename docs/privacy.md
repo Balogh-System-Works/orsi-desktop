@@ -47,9 +47,11 @@ by words only.
 
 **Phone access** in General settings is off by default. When on, a browser that signs in with
 the web password can read your threads, send messages, add to running work, stop runs and
-answer reviews while the profile is unlocked. O.R.S.I. listens only on this computer. If you connect it through Tailscale
+answer reviews while the profile is unlocked. It can also open the pictures in your threads, see the settings that
+apply, and choose the Cloud model and effort. You can send it files, dictate and talk to Live. The page keeps what it loads only in memory and clears it on
+sign-out or lock. A picture you save stays on that device. O.R.S.I. listens only on this computer. If you connect it through Tailscale
 Serve, traffic to your other devices goes through your Tailscale network. Details are in
-[Phase 04 session API](phase-04-session-api.md).
+[Phase 04 session API](phase-04-session-api.md) and [Phase 05 phone interface](phase-05-phone-interface.md).
 
 Changing the working folder opens a separate chat by default. Turn on
 **Keep chat when changing folders** in General settings to keep the transcript
@@ -93,6 +95,8 @@ This default also applies to older profiles with no saved readback preference. C
 answers out of automatic readback. You can still send an excerpt from the task menu.
 GPT Transcribe is a separate audio destination. Stop and Send upload
 the finished dictation to OpenAI even while the chat model is Local.
+The same applies to voice from a phone. Its sound goes to this computer, which sends it to OpenAI. The
+computer never saves it.
 
 [Customer confidentiality architecture](security-architecture.md) describes Restricted
 Local launch, workspace controls and execution boundaries.

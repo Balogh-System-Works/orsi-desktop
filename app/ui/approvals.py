@@ -38,6 +38,18 @@ _SPECS = {
 }
 
 
+def approval_texts(record):
+    """The same question and heading for a client that draws its own review."""
+    spec = _SPECS.get(record.capability)
+    if spec is None:
+        return None, None
+    return str(ui_text(spec.title)), str(ui_text(_content_label(record))) if spec.content_kind == "path_and_content" else None
+
+
+def _content_label(record):
+    return "Exact diff" if record.capability == "filesystem.edit_text" else "File content"
+
+
 class InlineApproval(QFrame):
     """Review one exact operation in the composer, without a modal window."""
 
@@ -60,8 +72,7 @@ class InlineApproval(QFrame):
             path = self._add_preview(layout, "approvalPath", record.resource)
             path.setMaximumHeight(54)
         if spec.content_kind == "path_and_content":
-            label = "Exact diff" if record.capability == "filesystem.edit_text" else "File content"
-            layout.addWidget(QLabel(ui_text(label), self))
+            layout.addWidget(QLabel(ui_text(_content_label(record)), self))
             self._add_preview(layout, "approvalContent", record.approval_preview)
         elif spec.content_kind in {"details", "egress", "instructions"}:
             self._add_preview(layout, "approvalDetails", record.approval_preview)

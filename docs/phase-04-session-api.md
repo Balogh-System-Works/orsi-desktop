@@ -14,16 +14,19 @@ approvals, settings and memory keep a single owner.
 | `snapshot` | All threads with state, run, pending review and partial reply, plus the cursor they belong to |
 | `events.read` | Ordered changes after a cursor. After a gap, a restart or a new unlock the client takes a new snapshot |
 | `history` | Saved messages of one thread, a page at a time |
-| `start` | Sends one message to a thread, or opens a new one with the folder and model of the thread shown on the Desktop. The visible thread and unsent drafts stay as they are |
+| `start` | Sends one message to a thread, or opens a new one with the folder of the thread shown on the Desktop and the saved model. The visible thread and unsent drafts stay as they are |
 | `guide` | Adds a message to exactly the named run. See step 3 |
 | `cancel` | Stops exactly the named run |
+| `choose` | Chooses the Cloud model and effort, as in the window. Came with [Phase 05](phase-05-phone-interface.md#choosing-the-model) |
 | `decide` | Answers exactly the named review through the Desktop's own approval panel. The first valid decision wins |
 
 - **No duplicates:** each `start` and `guide` carries a request ID. Repeating it returns the first result. The IDs
   live as long as the unlock, and a `start` from before a restart is refused.
 - **Bounds:** 4,000 events and 4 million characters in RAM, never on disk. A slow reader only holds a
   cursor, so it can't delay the app or another reader. A lock or quit wakes readers and clears everything.
-- **Stays on the Desktop:** unsent drafts are never listed. Entering a key, resuming a checkpoint, voice and
+- **Files and voice:** `upload`, `drop`, `transcribe` and `open_voice` came with
+  [Phase 05](phase-05-phone-interface.md#files-and-photos).
+- **Stays on the Desktop:** unsent drafts are never listed. Entering a key, resuming a checkpoint and
   skill selection need the window. A client that would need them gets a refusal.
 
 ## Step 2: web server and sign-in
@@ -39,15 +42,20 @@ Set it up once:
 2. Run `tailscale serve --bg 47615`. `tailscale serve reset` removes all Serve settings again.
 3. Open the address shown in the settings on the phone and sign in.
 
-`app/session/page` is a plain page for trying the connection. The phone interface is Phase 05.
+`app/session/page` is what a browser opens. It is described in [Phase 05](phase-05-phone-interface.md).
 
 | Request | Purpose |
 | --- | --- |
 | `POST /api/sign-in`, `POST /api/sign-out` | Start and end one browser's session |
-| `GET /api/snapshot` | Threads, whether a review is required, and the cursor |
+| `GET /api/snapshot` | Threads, the settings that apply, and the cursor |
 | `GET /api/events` | Server-sent events after a cursor. Rejoins with `Last-Event-ID` |
 | `GET /api/threads/{id}/messages` | Saved messages, a page at a time |
-| `POST /api/messages` | `start` |
+| `GET /api/threads/{id}/pictures/{id}` | One picture of a message that was read, reduced or with `?full=1` |
+| `POST /api/messages` | `start`, with the IDs of uploaded files |
+| `POST /api/files`, `POST /api/files/{id}/drop` | Send one file ahead of its message, or take it back |
+| `POST /api/transcriptions` | The words of one recording |
+| `/api/voice` (WebSocket) | A Live conversation: sound as binary messages, everything else as JSON |
+| `POST /api/model` | `choose` |
 | `POST /api/threads/{id}/guidance` | `guide` |
 | `POST /api/threads/{id}/cancel`, `POST /api/threads/{id}/decision` | `cancel` and `decide` |
 
@@ -60,7 +68,7 @@ Set it up once:
   a profile switch or a quit ends them all and closes their streams.
 - **Cookie:** random, `Secure`, `HttpOnly`, `SameSite=Strict` and tied to the exact address.
 - **Other websites:** only the loopback names and this computer's own Tailscale name are answered. Changes need the
-  exact `Origin` and JSON. Requests without a Tailscale user, such as those from the public internet
+  exact `Origin`, and so does the voice connection. Requests without a Tailscale user, such as those from the public internet
   through Funnel, are refused.
 - **Permissions:** a signed-in browser can do what the Desktop window allows, including approving operations. If
   **Tool execution approval** is off, its requests run without a review too.

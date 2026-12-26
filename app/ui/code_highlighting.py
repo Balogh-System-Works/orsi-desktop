@@ -11,16 +11,43 @@ from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
 _SYNTAX_STYLE = get_style_by_name("github-dark")
 
 
-def _token_format(token) -> QTextCharFormat:
+def _token_style(token):
     # Use the theme's full token hierarchy, including language-specific subtypes,
     # instead of collapsing every keyword/name/string to a custom category color.
     values = _SYNTAX_STYLE.style_for_token(token)
-    style = QTextCharFormat()
     color = values["color"]
     if token in Comment:
         # GitHub's comment gray assumes an almost black background. Lift only
         # this low-contrast color for the lighter glass surface.
         color = "b4becd"
+    return color, values
+
+
+def _lexer(language):
+    try:
+        lexer = get_lexer_by_name(language.strip().split()[0].lower())
+    except (ClassNotFound, IndexError):
+        return None
+    return None if isinstance(lexer, TextLexer) else lexer
+
+
+def code_runs(language, code):
+    """The same colors for a client without Qt: [UTF-16 length, hex color, "b" and "i"] runs."""
+    lexer, runs = _lexer(language), []
+    for _, token, value in lexer.get_tokens_unprocessed(code) if lexer else ():
+        color, values = _token_style(token)
+        look = [color or "", "b" * values["bold"] + "i" * values["italic"]]
+        length = len(value.encode("utf-16-le", "surrogatepass")) // 2
+        if runs and runs[-1][1:] == look:
+            runs[-1][0] += length
+        else:
+            runs.append([length, *look])
+    return runs
+
+
+def _token_format(token) -> QTextCharFormat:
+    color, values = _token_style(token)
+    style = QTextCharFormat()
     if color:
         style.setForeground(QColor(f"#{color}"))
     style.setFontWeight(QFont.Weight.Bold if values["bold"] else QFont.Weight.Normal)
@@ -40,11 +67,8 @@ class CodeHighlighter(QSyntaxHighlighter):
         super().__init__(document)
         self._maximum_weight = None
         self._lines: dict[int, list[tuple[int, int, QTextCharFormat]]] = {}
-        try:
-            lexer = get_lexer_by_name(language.strip().split()[0].lower())
-        except (ClassNotFound, IndexError):
-            return
-        if isinstance(lexer, TextLexer):
+        lexer = _lexer(language)
+        if lexer is None:
             return
         formats = {}
 

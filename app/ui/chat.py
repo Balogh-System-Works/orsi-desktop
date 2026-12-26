@@ -70,6 +70,35 @@ def _split_fenced_code(content: str) -> list[tuple[str, str, str]]:
     return parts or [("text", "", content)]
 
 
+def incomplete_notice(completion, content, status=None):
+    """What to tell the user above an answer that did not finish."""
+    indication = (ui_text("Task stopped locally before completion.")
+                  if completion.finish_reason == "agent_recovery_stop"
+                  or completion.local_stop_reason in {
+                      "repeated_call", "semantic_correction_limit", "protocol_failure_limit"} else
+                  ui_extra("Action outcome uncertain.")
+                  if completion.local_stop_reason == "action_outcome_unknown" else
+                  ui_text("Incomplete — output limit reached. Partial response.")
+                  if completion.finish_reason == "length" else
+                  ui_text("Incomplete response.") if completion.incomplete else
+                  ui_text("Incomplete code block — closing fence missing."))
+    stop = completion.tool_stop
+    detail = status
+    if not detail and completion.failure_message and completion.failure_message not in content:
+        detail = completion.failure_message
+    if stop and stop.reason == "outcome_unknown" and stop.operation == "shell.run":
+        indication = ui_extra("Shell command outcome uncertain. Check its effects before retrying.")
+    elif stop and stop.reason == "review_required":
+        indication = ui_extra("Tool recovery paused. Check Review interrupted operations before continuing.")
+    elif stop and stop.reason == "recovery_exhausted" and completion.failure_reason == "provider_unavailable":
+        indication = ui_extra("The provider interrupted tool generation repeatedly. The incomplete call was discarded. "
+                              "You can continue in this thread using smaller steps.")
+        detail = None
+    if detail:
+        indication = ui_text("{indication}\n{detail}", indication=indication, detail=detail)
+    return indication
+
+
 class _CodeBlock(QFrame):
     def __init__(self, language: str, code: str, *, incomplete: bool = False):
         super().__init__()
@@ -198,30 +227,7 @@ class _Message(QFrame):
         )
         self.completion_label = None
         if not from_user and (self.completion.incomplete or any(kind == "incomplete_code" for kind, _, _ in parts)):
-            indication = (ui_text("Task stopped locally before completion.")
-                          if self.completion.finish_reason == "agent_recovery_stop"
-                          or self.completion.local_stop_reason in {
-                              "repeated_call", "semantic_correction_limit", "protocol_failure_limit"} else
-                          ui_extra("Action outcome uncertain.")
-                          if self.completion.local_stop_reason == "action_outcome_unknown" else
-                          ui_text("Incomplete — output limit reached. Partial response.")
-                          if self.completion.finish_reason == "length" else
-                          ui_text("Incomplete response.") if self.completion.incomplete else
-                          ui_text("Incomplete code block — closing fence missing."))
-            stop = self.completion.tool_stop
-            detail = getattr(content, "status_message", None)
-            if not detail and self.completion.failure_message and self.completion.failure_message not in content:
-                detail = self.completion.failure_message
-            if stop and stop.reason == "outcome_unknown" and stop.operation == "shell.run":
-                indication = ui_extra("Shell command outcome uncertain. Check its effects before retrying.")
-            elif stop and stop.reason == "review_required":
-                indication = ui_extra("Tool recovery paused. Check Review interrupted operations before continuing.")
-            elif stop and stop.reason == "recovery_exhausted" and self.completion.failure_reason == "provider_unavailable":
-                indication = ui_extra("The provider interrupted tool generation repeatedly. The incomplete call was discarded. "
-                                      "You can continue in this thread using smaller steps.")
-                detail = None
-            if detail:
-                indication = ui_text("{indication}\n{detail}", indication=indication, detail=detail)
+            indication = incomplete_notice(self.completion, content, getattr(content, "status_message", None))
             self.completion_label = QLabel(indication)
             self.completion_label.setObjectName("incompleteResponse")
             self.completion_label.setWordWrap(True)

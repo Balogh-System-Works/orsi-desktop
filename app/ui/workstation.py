@@ -1,5 +1,9 @@
 """One profile generation of Desktop execution, independent of view visibility."""
+from collections import deque
+from time import time
+
 from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
+from shiboken6 import delete, isValid
 
 from app.conversation.guidance import GuidanceRefused
 from app.runtime.semantic_progress import SemanticProgress
@@ -17,6 +21,7 @@ class WorkstationRuntime(QObject):
     preview_changed = Signal(str)
     progress_changed = Signal(object, object)
     guidance_changed = Signal(object, str)
+    step_done = Signal(object)
     turn_stopped = Signal()
     changed = Signal()
 
@@ -34,10 +39,19 @@ class WorkstationRuntime(QObject):
         self.revoked = False
         self.admit = None
         self.failed = False
+        self._forget_turn()
         self._review.connect(self._receive_review, Qt.ConnectionType.QueuedConnection)
         bind = getattr(service, "set_approval_requester", None)
         if callable(bind):
             bind(self._review.emit)
+
+    def _forget_turn(self):
+        """What clients other than the window show of the latest turn."""
+        self.started_at = None
+        self.failure = ""
+        self.activity = ""
+        self.steps = deque(maxlen=40)  # As many as the window keeps.
+        self.image_ratio = None  # Set while the turn generates an image.
 
     def start(self, worker):
         if (self.revoked or self.turn is not None or worker.service is not self.service
@@ -48,6 +62,8 @@ class WorkstationRuntime(QObject):
         self.progress = SemanticProgress(worker.task_id, worker.run_id)
         self.partial_text = ""
         self.guidance = {}
+        self._forget_turn()
+        self.started_at = time()
         self.cancelling = False
         thread = self.turn_thread = QThread(self)
         worker.moveToThread(thread)
@@ -55,6 +71,8 @@ class WorkstationRuntime(QObject):
         worker.text_updated.connect(self._preview)
         worker.progress.connect(self._advance)
         worker.guidance.connect(self._guided)
+        worker.activity.connect(self._act)
+        worker.narrative.connect(self._step)
         worker.finished.connect(thread.quit)
         worker.failed.connect(self._failed)
         worker.failed.connect(thread.quit)
@@ -62,10 +80,28 @@ class WorkstationRuntime(QObject):
         thread.start()
         self.changed.emit()
 
-    @Slot()
-    def _failed(self):
+    @Slot(object)
+    def _failed(self, text):
         if self.sender() is self.turn:
-            self.failed = True
+            self.failed, self.failure = True, str(text)
+
+    @Slot(str)
+    def _act(self, text):
+        if not self.revoked and self.sender() is self.turn and not self.progress.closed:
+            self.activity = text
+            self.changed.emit()
+
+    @Slot(object)
+    def _step(self, event):
+        if (not self.revoked and self.sender() is self.turn and not self.progress.closed
+                and (event.task_id, event.run_id) == (self.progress.task_id, self.progress.run_id)):
+            self.steps.append(event.item)
+            self.step_done.emit(event.item)
+
+    def image_started(self, ratio):
+        """The window decided the shape of the picture. Other clients show the same one."""
+        self.image_ratio = ratio
+        self.changed.emit()
 
     @Slot(object)
     def _advance(self, event):
@@ -141,17 +177,24 @@ class WorkstationRuntime(QObject):
         self.revoked = True
         self.partial_text = ""
         self.guidance = {}
+        self._forget_turn()
         self.pending_approval = None
 
     @Slot()
     def _settled(self):
         self.progress.finish()
-        self.turn_thread.deleteLater()
+        worker, thread = self.turn, self.turn_thread
         self.turn_thread = self.turn = None
         self.partial_text = ""
         self.cancelling = False
         self.turn_stopped.emit()
         self.changed.emit()
+        # The error of a stopped or failed task holds its worker in a reference cycle. Garbage
+        # collection would destroy it later on any thread, which can corrupt memory.
+        thread.wait()
+        if isValid(worker):
+            delete(worker)
+        thread.deleteLater()
 
     def shutdown(self):
         """Release the conversation and close any inference it does not own."""

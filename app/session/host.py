@@ -5,9 +5,12 @@ is one owner of runs, approvals and settings. Nothing here listens on a network.
 """
 from collections import OrderedDict
 from concurrent.futures import CancelledError, Future
+from io import BytesIO
 import logging
+import re
 from threading import Lock
 from time import monotonic, time
+import wave
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 
@@ -18,6 +21,13 @@ from app.session.events import EventLog, SessionError
 log = logging.getLogger(__name__)
 CALL_SECONDS = 10
 MAX_TEXT = 100_000
+MAX_FAILURE = 4000
+MAX_UPLOAD = 50_000_000
+MAX_RECORDING = 12_100_000
+_MAX_UPLOADS = 40
+_UPLOAD_SECONDS = 2 * 60 * 60
+_FILE_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')
+_REMEMBERED_PICTURES = 2000
 _REMEMBERED_REQUESTS = 1000
 
 
@@ -35,6 +45,12 @@ class SessionHost(QObject):
         self._expiry = {}
         self._started = OrderedDict()
         self._guidance = {}
+        self._pictures = OrderedDict()
+        self._uploads = OrderedDict()  # Files sent ahead of their message, until it is sent or they expire.
+        self._sent_files = {}
+        self._starting = set()
+        self._voice = None
+        self._choices = self._saved_choices = None
         self._waiting = set()
         self._lock = Lock()
         self._closed = False
@@ -45,6 +61,22 @@ class SessionHost(QObject):
     def attach(self, view):
         view.runtime.preview_changed.connect(lambda text: self._text(view, text))
         view.runtime.progress_changed.connect(lambda *_: self.sync())
+        view.runtime.step_done.connect(lambda item: self._step(view, item))
+        view.runtime.turn_stopped.connect(lambda: self._drop_unsent_files(view))
+
+    @staticmethod
+    def _step_row(item):
+        from app.ui.progress_timeline import operation_label
+        if item.operation is None:
+            return {"text": item.text.strip()[:4000], "operation": None, "success": True}
+        return {"text": str(operation_label(item.operation, item.success)), "operation": str(item.operation),
+                "success": bool(item.success)}
+
+    def _step(self, view, item):
+        turn = view.runtime.turn
+        if not self._closed and turn is not None and (item.operation is not None or item.text.strip()):
+            self.events.publish("step", {"thread_id": view.service.store.session_id, "run_id": turn.run_id,
+                                         **self._step_row(item)})
 
     def _text(self, view, text):
         turn = view.runtime.turn
@@ -63,7 +95,7 @@ class SessionHost(QObject):
         if self._closed:
             return
         rows = self._describe()
-        settings = {"review_required": bool(self._threads.owner.window._tool_approval_required)}
+        settings = self._effective()
         if settings != self._settings:
             self._settings = settings
             self.events.publish("settings", settings)
@@ -75,7 +107,68 @@ class SessionHost(QObject):
         self._rows = rows
         self._texts = {view: value for view, value in self._texts.items() if view.runtime.turn is not None}
 
+    def _effective(self):
+        """The choices that apply on the desktop now. Clients can only change the model and its effort."""
+        from app.voice.models import DEFAULT_LIVE_MODEL, LIVE_MODELS
+        window, root = self._threads.owner.window, self._threads.root
+        voice = getattr(window.service, "voice_settings", None)
+        chosen = getattr(voice.current, "model", None) if voice else None
+        memory = getattr(root, "memory", None)
+        return {"review_required": bool(window._tool_approval_required),
+                "greeting": window._greeting_message,
+                "image_generation": bool(getattr(window.service, "image_generation_enabled", False)),
+                "memory": None if memory is None else bool(memory.settings.enabled),
+                "live_models": list(LIVE_MODELS) if voice else [],
+                "live_model": chosen if chosen in LIVE_MODELS else DEFAULT_LIVE_MODEL,
+                "models": self._models(window),
+                "new_thread": {**self._model(window, new=True),
+                               "directory": str(getattr(window.service, "selected_directory", None) or "") or None}}
+
+    def _model(self, view, *, new=False):
+        """The model of the next message in a view, or in a thread that is opened next."""
+        from app.settings.model_capabilities import model_label
+        inference = view.service.inference
+        mode, catalog = getattr(inference, "mode", None), getattr(inference, "cloud_model_catalog", None)
+        if mode != "cloud" or catalog is None:
+            return {"mode": mode, "model": view.composer_model_selector.currentText() or None, "model_id": None,
+                    "reasoning": None}
+        profile = (self._saved(catalog) if new else catalog).current_profile
+        return {"mode": mode, "model": model_label(profile.id), "model_id": profile.id, "reasoning": profile.reasoning_effort}
+
+    def _models(self, view):
+        """The cloud models to choose from, each with its levels and the one it was last used with."""
+        from app.settings.model_capabilities import model_label
+        catalog = getattr(view.service.inference, "cloud_model_catalog", None)
+        if catalog is None:
+            return []
+        efforts = self._saved(catalog).choices[1]
+        return [{"id": profile.id, "name": model_label(profile.id), "efforts": list(profile.supported_reasoning_efforts),
+                 "reasoning": efforts.get(profile.id, profile.reasoning_effort)} for profile in catalog.profiles]
+
+    def _saved(self, catalog):
+        """The saved choices, which threads start with. Every change of them goes through a loaded view or choose."""
+        now = [(view, other.choices) for view in self._threads.views
+               if (other := getattr(view.service.inference, "cloud_model_catalog", None)) is not None]
+        if self._saved_choices is None or now != self._choices:
+            try:
+                self._saved_choices = catalog.reopened()
+            except (OSError, ValueError) as error:
+                log.warning("The saved model choice could not be read (%s).", type(error).__name__)
+                self._saved_choices = catalog
+            self._choices = now
+        return self._saved_choices
+
+    @staticmethod
+    def _activity(view):
+        """The sentence that the window shows for this moment."""
+        from app.ui.status import progress_sentence
+        runtime = view.runtime
+        if runtime.cancelling:
+            return "Stopping…"
+        return str(progress_sentence(runtime.progress.phase) if view._semantic_progress_enabled else runtime.activity)
+
     def _describe(self):
+        from app.ui.approvals import approval_texts
         from app.ui.threads import status
         threads, rows, reviews, guidance = self._threads, {}, {}, {}
         live = threads._live()
@@ -99,16 +192,19 @@ class SessionHost(QObject):
                 "state": status(view, record["status"]),
                 "directory": record["directory"],
                 "activity_at": record["activity_at"],
-                "mode": getattr(view.service.inference, "mode", None) if view else None,
-                "model": view.composer_model_selector.currentText() if view else None,
+                **(self._model(view) if view else dict.fromkeys(("mode", "model", "model_id", "reasoning"))),
+                "failure": (view.runtime.failure[:MAX_FAILURE] or None) if view and turn is None else None,
                 "run": None if turn is None else {
                     "run_id": turn.run_id, "task_id": turn.task_id,
                     "turn_id": getattr(view.service, "active_turn_id", None),
                     "phase": str(view.runtime.progress.phase), "stopping": view.runtime.cancelling,
-                    "takes_guidance": view.runtime.takes_guidance},
+                    "takes_guidance": view.runtime.takes_guidance,
+                    "started_at": round(view.runtime.started_at), "activity": self._activity(view),
+                    "image_ratio": view.runtime.image_ratio},
                 "guidance": guidance[identity],
                 "approval": None if review is None else {
                     "approval_id": review.approval_id, "capability": review.capability, "resource": review.resource,
+                    **dict(zip(("title", "heading"), approval_texts(review))),
                     "preview": review.approval_preview, "expires_at": reviews[review.approval_id]},
             }
         self._expiry, self._guidance = reviews, guidance
@@ -121,8 +217,13 @@ class SessionHost(QObject):
         def read():
             self.sync()
             texts = {view.service.store.session_id: text for view, (_, text) in self._texts.items()}
-            return {"generation": self.events.generation, "cursor": self.events.cursor,
-                    "settings": self._settings, "threads": [dict(row, partial_text=texts.get(identity, "")) for identity, row in self._rows.items()]}
+            steps = {view.service.store.session_id: [self._step_row(item) for item in view.runtime.steps
+                                                     if item.operation is not None or item.text.strip()]
+                     for view in self._threads.views if view.runtime.turn is not None}
+            return {"generation": self.events.generation, "cursor": self.events.cursor, "now": time(),
+                    "settings": self._settings, "threads": [
+                        dict(row, partial_text=texts.get(identity, ""), steps=steps.get(identity, []))
+                        for identity, row in self._rows.items()]}
         return self._call(read)
 
     def history(self, thread_id, *, cursor=None, limit=20):
@@ -132,24 +233,289 @@ class SessionHost(QObject):
             if thread_id not in self._rows:
                 raise SessionError("not_found", "This thread is unavailable.")
             return (view.service if view else self._threads.root).store
-        store = self._call(find)
         try:
-            page = store.read_session_page(thread_id, cursor=cursor, limit=limit)
+            page = self._read(find, lambda store: store.read_session_page(thread_id, cursor=cursor, limit=limit))
+        except SessionError:
+            raise
         except Exception as error:
             log.warning("Thread history could not be read (%s).", type(error).__name__)
             raise SessionError("unavailable", "Reopen the thread to read its messages.") from error
-        return {"thread_id": thread_id, "next_cursor": page["next_cursor"], "messages": [
-            {"role": item.role, "content": item.content, "at": item.timestamp, "turn_id": item.turn_id,
-             "stopped": item.stopped,
-             "guidance": [{"text": added.text, "at": added.timestamp} for added in item.guidance]}
-            for item in page["messages"]]}
+        return {"thread_id": thread_id, "next_cursor": page["next_cursor"],
+                "messages": [self._message(thread_id, item) for item in page["messages"]]}
 
-    def start(self, text, *, request_id, generation, thread_id=None):
+    def _read(self, find, read):
+        """Read saved data, once more if the desktop unloaded the thread in the meantime."""
+        source = self._call(find)
+        try:
+            return read(source)
+        except Exception:
+            again = self._call(find)
+            if again is source:
+                raise
+            return read(again)
+
+    def _message(self, thread_id, item):
+        from app.session.content import code_colors, notice
+        pictures = [reference for reference in (*item.attachments, *item.generated_images) if reference.kind == "image"]
+        with self._lock:
+            for reference in pictures:
+                self._pictures[thread_id, reference.id] = reference
+                self._pictures.move_to_end((thread_id, reference.id))
+            while len(self._pictures) > _REMEMBERED_PICTURES:
+                self._pictures.popitem(last=False)
+        return {"role": item.role, "content": item.content, "at": item.timestamp, "turn_id": item.turn_id,
+                "stopped": item.stopped, "skill": item.skill_name, "notice": notice(item),
+                "colors": code_colors(item.content) if item.role == "assistant" else [],
+                "images": [{"id": reference.id, "name": reference.name} for reference in pictures],
+                "files": [*(reference.name for reference in item.attachments if reference.kind != "image"),
+                          *(file.filename for file in item.generated_files)],
+                "interactive": item.interactive_response is not None,
+                "guidance": [{"text": added.text, "at": added.timestamp} for added in item.guidance]}
+
+    def picture(self, thread_id, picture_id, *, full=False):
+        """One picture of a message that was already read here, as (bytes, media type)."""
+        from app.session.content import picture
+
+        def find():
+            with self._lock:
+                reference = self._pictures.get((thread_id, picture_id))
+            if reference is None or thread_id not in self._rows:
+                raise SessionError("not_found", "Open the thread again to see this picture.")
+            references.append(reference)
+            view = self._threads._live().get(thread_id)
+            return (view.service if view else self._threads.root).store.attachment_store
+
+        def load(store):
+            with store.open(references[-1]) as stream:
+                return stream.read()
+        references = []
+        try:
+            content = self._read(find, load)
+        except SessionError:
+            raise
+        except Exception as error:
+            log.warning("A saved picture could not be read (%s).", type(error).__name__)
+            raise SessionError("unavailable", "This saved picture is unavailable.") from error
+        return picture(content, full=full)
+
+    def start(self, text, *, request_id, generation, thread_id=None, files=()):
         """Send one message, or open a thread with it. Repeating a request_id never sends twice."""
-        if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
+        if not isinstance(files, (list, tuple)) or not all(isinstance(item, str) for item in files):
+            raise SessionError("invalid", "The files of this message could not be read.")
+        if not isinstance(text, str) or not (text.strip() or files) or len(text) > MAX_TEXT:
             raise SessionError("invalid", f"Send between 1 and {MAX_TEXT:,} characters.")
         self._check_request_id(request_id)
-        return self._call(lambda: self._start(text.strip(), request_id, generation, thread_id))
+        text, files = text.strip(), tuple(dict.fromkeys(files))
+        if not files:
+            return self._call(lambda: self._start(text, request_id, generation, thread_id))
+        return self._start_with_files(text, request_id, generation, thread_id, files)
+
+    def _start_with_files(self, text, request_id, generation, thread_id, files):
+        """Copy the files into the thread that gets them, without holding up the application."""
+        asked, copies, opened = (thread_id, text, files), [], None
+
+        def begin():
+            self._check_start(generation, thread_id)
+            if repeated := self._repeated(request_id, asked):
+                return repeated, None, None
+            if request_id in self._starting:
+                raise SessionError("busy", "This message is being sent.")
+            sources = [self._uploads.get(identity) for identity in files]
+            if None in sources:
+                raise SessionError("not_found", "A file is not available anymore. Attach it again.")
+            view = self._threads.open_for_client(thread_id)
+            self._starting.add(request_id)
+            return None, view, [source[0] for source in sources]
+        repeated, opened, sources = self._call(begin)
+        if repeated:
+            return repeated
+        view, loaded = opened
+        store = view.service.store.attachment_store
+        try:
+            from app.runtime.cancellation import CancellationToken
+            for source in sources:
+                copies.append(store.copy_for_reply(source, conversation_id=view.service.store.session_id,
+                                                   cancellation=CancellationToken()))
+            result = self._call(lambda: self._start(text, request_id, generation, thread_id, asked=asked,
+                                                    files=tuple(copies), opened=opened))
+        except Exception as error:
+            self._discard(store, copies)
+            self._later(lambda: self._threads.leave_client_view(view, loaded))
+            if isinstance(error, SessionError):
+                raise
+            log.warning("Files could not be added to a message (%s).", type(error).__name__)
+            raise SessionError("unavailable", "The files could not be added. Try again.") from error
+        finally:
+            self._later(lambda: self._starting.discard(request_id))
+        for identity in files:
+            self.drop(identity)
+        return result
+
+    @property
+    def _store(self):
+        return self._threads.root.store.attachment_store
+
+    def upload(self, content, name, *, thread_id=None):
+        """Keep one file for a message that is still being written, checked like in the window."""
+        from app.conversation.attachment_processing import AttachmentProcessor
+        from app.conversation.cloud_attachments import prepare_cloud_attachment
+        from app.inference.attachments import AttachmentError
+        name = _FILE_NAME.sub("_", str(name)).strip(" .")[-200:].strip(" .") or "File"
+        if not 0 < len(content) <= MAX_UPLOAD:
+            raise SessionError("invalid", "This file is empty." if not content else "Files can be up to 50 MB.")
+
+        def find():
+            view = self._threads._live().get(thread_id) or self._threads.owner.window
+            return self._store, getattr(view.service.inference, "mode", "local") == "cloud"
+        store, cloud = self._call(find)
+        reference = None
+        try:
+            reference = store.import_bytes(bytes(content), name=name, draft=True)
+            prepared = (prepare_cloud_attachment(store, reference) if cloud
+                        else AttachmentProcessor(store).prepare(reference))
+            self._call(lambda: self._keep(reference))
+        except Exception as error:
+            if reference is not None:
+                self._discard(store, [reference])
+            if isinstance(error, SessionError):
+                raise
+            if isinstance(error, AttachmentError):
+                raise SessionError("invalid", str(error)) from None
+            log.warning("A file could not be prepared (%s).", type(error).__name__)
+            raise SessionError("unavailable", "The attachment could not be prepared. Try another file.") from error
+        return {"file_id": reference.id, "name": reference.name, "kind": reference.kind,
+                "detail": prepared.processed.summary}
+
+    def _keep(self, reference):
+        now = monotonic()
+        while self._uploads and (len(self._uploads) >= _MAX_UPLOADS
+                                 or now - next(iter(self._uploads.values()))[1] > _UPLOAD_SECONDS):
+            self._discard(self._store, [self._uploads.popitem(last=False)[1][0]])
+        self._uploads[reference.id] = reference, now
+
+    def drop(self, file_id):
+        """Forget a file that will not be sent, or was copied into its thread."""
+        found = self._call(lambda: self._uploads.pop(file_id, None))
+        if found is not None:
+            self._discard(self._store, [found[0]])
+        return {"file_id": file_id}
+
+    @staticmethod
+    def _discard(store, references):
+        """Remove drafts. What a thread has saved is no draft anymore and stays."""
+        for reference in references:
+            try:
+                store.discard_draft(reference)
+            except Exception as error:
+                log.warning("An unsent file could not be removed (%s).", type(error).__name__)
+
+    def _drop_unsent_files(self, view):
+        files = self._sent_files.pop(view, ())
+        if files and not self._closed:
+            self._discard(view.service.store.attachment_store, files)
+
+    def transcribe(self, recording, *, thread_id=None):
+        """The words of one WAV recording, by GPT Transcribe."""
+        from app.security.confidentiality import bind_recipient, capture_recipient
+        from app.voice.gpt_transcribe import GptTranscribeRecognizer
+        from app.voice.recognizer import SpeechInputError
+        try:
+            with wave.open(BytesIO(recording)) as wav:
+                kind = wav.getnchannels(), wav.getsampwidth(), wav.getcomptype()
+                rate, sound = wav.getframerate(), wav.readframes(wav.getnframes())
+        except (wave.Error, EOFError, ValueError, OverflowError):
+            kind = None
+        if kind != (1, 2, "NONE") or not 8000 <= rate <= 48000:
+            raise SessionError("invalid", "This recording could not be read.")
+
+        def find():
+            view = self._threads._live().get(thread_id) or self._threads.owner.window
+            inference = view.service.inference
+            prepare, cloud = getattr(inference, "prepare_cloud_credentials", None), getattr(inference, "cloud", None)
+            if callable(prepare) and not getattr(inference, "cloud_has_api_key", False):
+                prepare()
+            ask = getattr(cloud, "transcribe_voice", None)
+            if not callable(ask) or not getattr(inference, "cloud_has_api_key", False):
+                raise SessionError("unavailable", "Connect OpenAI on the computer to use GPT Transcribe.")
+            return ask, capture_recipient(cloud)
+        ask, recipient = self._call(find)
+        recognizer = GptTranscribeRecognizer(
+            lambda wav, *, cancellation=None: ask(wav, cancellation=cancellation, beside_replies=True))
+        try:
+            recognizer.start_stream()
+            recognizer.accept_audio(sound, rate, 1, "<i2")
+            with bind_recipient(recipient):
+                text = recognizer.finalize()
+        except SpeechInputError as error:
+            raise SessionError("unavailable", str(error)) from None
+        if not text:
+            raise SessionError("invalid", "No speech recognized.")
+        return {"text": text}
+
+    def open_voice(self, send, *, generation, thread_id=None, model=None):
+        """Start Live with the sound of a client. send gets sound and states, from the application thread."""
+        from app.session.voice import VoiceCall
+        from app.voice.models import LIVE_MODELS
+
+        def begin():
+            self._check_start(generation, thread_id)
+            if model not in LIVE_MODELS:
+                raise SessionError("invalid", "Choose an available Live model.")
+            view, loaded = self._threads.open_for_client(thread_id, talking=True)
+            before, self._voice = self._voice, None
+            if before is not None:
+                before.end("Voice moved to another place.")
+                loaded |= before.view is view and before.loaded
+            call = self._voice = VoiceCall(view, send, self._voice_over, self)
+            call.loaded = loaded
+            try:
+                call.start(view.service.voice_settings.current.model_copy(update={"model": model}))
+            except Exception:
+                call.end()
+                raise
+            return call
+        return self._call(begin)
+
+    def _voice_over(self, call):
+        if self._voice is call:
+            self._voice = None
+        elif self._voice is not None and self._voice.view is call.view:
+            return  # The next call uses the same thread.
+        self._threads.leave_client_view(call.view, call.loaded)
+
+    def choose(self, model, reasoning, *, generation, thread_id=None):
+        """The cloud model and effort for the next message of a thread, and for the threads that are opened next.
+
+        Like the selectors under the message box of the window. Another connection is only chosen there.
+        """
+        def act():
+            self._check_start(generation, thread_id)
+            view, window = self._threads._live().get(thread_id), self._threads.owner.window
+            inference = (view or window).service.inference
+            catalog = getattr(inference, "cloud_model_catalog", None)
+            if getattr(inference, "mode", None) != "cloud" or catalog is None:
+                raise SessionError("unavailable", "Choose a Cloud model on the computer first.")
+            profile = next((profile for profile in catalog.profiles if profile.id == model), None)
+            if profile is None or reasoning not in profile.supported_reasoning_efforts:
+                raise SessionError("invalid", "This model or effort is not available.")
+            if view is not None and (view.thread is not None or view._settings_busy or view._closing):
+                raise SessionError("busy", "This can be changed when the task is done.")
+            saved, self._saved_choices = catalog.reopened(), None
+            if view is not None:
+                view.choose_for_client(model, reasoning)
+            # The view saves only what is new to it, and not the levels that other threads chose for their models.
+            saved.select(model)
+            saved.select_reasoning_effort(reasoning)
+            self.sync()
+            return {"model_id": model, "reasoning": reasoning}
+        return self._call(act)
+
+    def use_voice(self, call, action, *values):
+        """Mute or hang up, on the application thread."""
+        def act():
+            if self._voice is call or action == "end":
+                return getattr(call, action)(*values)
+        return self._call(act)
 
     def guide(self, thread_id, run_id, text, *, request_id):
         """Add to exactly this run. Its state in the thread tells whether O.R.S.I. read it in time."""
@@ -202,17 +568,29 @@ class SessionHost(QObject):
         return self._accepted(request_id, asked,
                               {"thread_id": thread_id, "run_id": run_id, "guidance_id": request_id})
 
-    def _start(self, text, request_id, generation, thread_id):
+    def _check_start(self, generation, thread_id):
         if generation != self.events.generation:
             raise SessionError("stale", "O.R.S.I. was restarted or unlocked again. Take a new snapshot.")
-        if repeated := self._repeated(request_id, (thread_id, text)):
-            return repeated
         if thread_id is not None and thread_id not in self._rows:
             raise SessionError("not_found", "This thread is unavailable.")
-        view = self._threads.start_from_client(thread_id, text)
+
+    def _start(self, text, request_id, generation, thread_id, *, asked=None, files=(), opened=None):
+        self._check_start(generation, thread_id)
+        asked = asked or (thread_id, text)
+        if repeated := self._repeated(request_id, asked):
+            return repeated
+        view = self._threads.start_from_client(thread_id, text, files, opened=opened)
         turn = view.runtime.turn
+        if files:
+            self._sent_files[view] = files
         result = {"thread_id": view.service.store.session_id, "run_id": turn.run_id, "task_id": turn.task_id}
-        return self._accepted(request_id, (thread_id, text), result)
+        return self._accepted(request_id, asked, result)
+
+    def _later(self, action):
+        try:
+            self._call(action)
+        except SessionError:
+            pass  # Closing cleans up on its own.
 
     def _running(self, thread_id, run_id):
         view = self._threads._live().get(thread_id)
@@ -276,10 +654,15 @@ class SessionHost(QObject):
             raise SessionError("unavailable", "O.R.S.I. could not do that.") from error
 
     def close(self):
+        if self._voice is not None:
+            self._voice.end("O.R.S.I. is locked or closing.")
+        for reference, _ in self._uploads.values():
+            self._discard(self._store, [reference])
         with self._lock:
             self._closed = True
             for future in self._waiting:
                 future.cancel()
         self.events.close()
-        for values in (self._rows, self._texts, self._expiry, self._started, self._guidance):
+        for values in (self._rows, self._texts, self._expiry, self._started, self._guidance, self._pictures,
+                       self._uploads, self._sent_files):
             values.clear()

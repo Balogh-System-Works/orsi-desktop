@@ -7,6 +7,7 @@
 - [Phase 00 qualification](phase-00-qualification.md)
 - [Phase 03 memory](phase-03-memory.md)
 - [Phase 04 session API](phase-04-session-api.md)
+- [Phase 05 phone interface](phase-05-phone-interface.md)
 - [Privacy, network access, and deletion](privacy.md)
 - [Security and trust boundaries](security-architecture.md)
 - [Push-to-talk and local speech](offline-voice.md)

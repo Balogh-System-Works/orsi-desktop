@@ -5,6 +5,7 @@ from app.ui.localization import ui_extra, ui_text, QComboBox, QDialog, QFrame, Q
 import logging
 import os
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Thread
@@ -404,6 +405,7 @@ class MainWindow(QMainWindow):
         self._voice_view_active = False
         self._live_selected = False
         self._live_voice = None
+        self._client_voice = False  # Live uses the microphone and speaker of another client.
         self._voice_draft = ""
         self._dictation = None
         self._ptt_held = None
@@ -1134,15 +1136,10 @@ class MainWindow(QMainWindow):
             return
         self._ptt.disable()
         self._live_selected = True
-        if self._live_voice is None:
-            from app.ui.live_voice import LiveVoiceController
-            self._live_voice = LiveVoiceController(self)
-            self._live_voice.changed.connect(self._refresh_live_voice)
-            self._live_voice.caption.connect(self._live_caption.append_fragment)
-            self._live_voice.activity_level.connect(self.voice_orb.set_input_level)
-            self._live_voice.dispatch.connect(self._run_live_voice_task)
-            self._live_voice.stop_agent.connect(self._stop_live_agent)
-        live = self._live_voice
+        live = self._live_controller()
+        if self._client_voice:
+            self._client_voice = False
+            live.use_audio()  # The voice view took over from a phone.
         backend = self._live_backend()
         self.input.clear()
         self._live_caption.reset()
@@ -1153,6 +1150,34 @@ class MainWindow(QMainWindow):
         elif self._voice_view_active and not getattr(self, "_closing", False):
             live.start(backend, prefs, personality=self.service.personality_settings.current,
                        language_code=self.service.response_language_settings.current_code)
+
+    def _live_controller(self):
+        if self._live_voice is None:
+            from app.ui.live_voice import LiveVoiceController
+            self._live_voice = LiveVoiceController(self)
+            self._live_voice.changed.connect(self._refresh_live_voice)
+            self._live_voice.caption.connect(self._show_live_caption)
+            self._live_voice.activity_level.connect(self.voice_orb.set_input_level)
+            self._live_voice.dispatch.connect(self._run_live_voice_task)
+            self._live_voice.stop_agent.connect(self._stop_live_agent)
+        return self._live_voice
+
+    def _show_live_caption(self, fragment):
+        if not self._client_voice:
+            self._live_caption.append_fragment(fragment)
+
+    def start_client_voice(self, microphone, speaker, prefs):
+        """Run Live for another client. The voice view and the message box here stay as they are."""
+        live = self._live_controller()
+        self._client_voice = True
+        live.use_audio(microphone, speaker)
+        live.start(self._live_backend(), prefs, personality=self.service.personality_settings.current,
+                   language_code=self.service.response_language_settings.current_code)
+        return live
+
+    @property
+    def client_talking(self):
+        return self._client_voice and self._live_voice is not None and self._live_voice.transport is not None
 
     def _leave_live_voice(self):
         self._live_selected = False
@@ -1259,13 +1284,16 @@ class MainWindow(QMainWindow):
     def _run_live_voice_task(self):
         backend = self._live_backend()
         if (self.thread is not None or self._settings_busy or self._approval_panel is not None
-                or getattr(self, "_closing", False) or backend is None):
+                or getattr(self, "_closing", False) or backend is None
+                or self._client_voice and self._dictation is not None):
             return
         live = self._live_voice
         task = live.begin_task()
         if task is None:
             return
-        if not self.submit(transcript=task.request, live_task_id=task.id):
+        with self.threads.starting_for_client(self) if self._client_voice and self.threads else nullcontext():
+            submitted = self.submit(transcript=task.request, live_task_id=task.id)
+        if not submitted:
             live.settle(task.id, None, error=True)
             QTimer.singleShot(0, self, live.pump)
 
@@ -2453,7 +2481,8 @@ class MainWindow(QMainWindow):
             self.skill_picker.clear_selection()
         self._update_context_window()
 
-    def submit(self, *, question_answer=None, first_send=False, transcript=None, live_task_id=None, request=None):
+    def submit(self, *, question_answer=None, first_send=False, transcript=None, live_task_id=None, request=None,
+               request_files=()):
         """Admit one turn. A request comes from another client and leaves the composer alone."""
         if request is not None and (self._dictation is not None or self._voice_view_active or self._pending_new_chat):
             return
@@ -2472,7 +2501,8 @@ class MainWindow(QMainWindow):
         if (voice_submission and not self._voice_view_active and live_task_id is None
                 or self._voice_view_active and not voice_submission and question_answer is None):
             return
-        form_answer = question_answer is not None or request is not None
+        form_answer = (question_answer is not None or request is not None
+                       or live_task_id is not None and self._client_voice)
         if question_answer is not None:
             if not self._questions_visible() or self._question_exit:
                 return
@@ -2481,8 +2511,8 @@ class MainWindow(QMainWindow):
                 return
         message = question_answer if question_answer is not None else request if request is not None else (
             transcript.strip() if voice_submission else self.input.toPlainText().strip())
-        attachments = () if form_answer else self.attachment_tray.references
-        attachment_count = 0 if form_answer else self.attachment_tray.count
+        attachments = tuple(request_files) if form_answer else self.attachment_tray.references
+        attachment_count = len(attachments) if form_answer else self.attachment_tray.count
         if (not message and not attachment_count) or self.thread is not None or self._settings_busy or self._approval_panel is not None:
             return
         if not form_answer and message == "/status":
@@ -2515,7 +2545,7 @@ class MainWindow(QMainWindow):
                     self._voice_submission_notice(ui_extra("Enable Image generation in Settings → General."), live_task_id)
                     return
         if attachment_count:
-            if not self.attachment_tray.ready:
+            if not form_answer and not self.attachment_tray.ready:
                 self._attachment_notice(ui_text('Wait for preparation, remove failed attachments, or keep only one attachment in local mode.'))
                 return
             # Do this before clearing text/skill/draft or asking for an API key.
@@ -3440,6 +3470,8 @@ class MainWindow(QMainWindow):
             size = settings.current.size if settings is not None else "1024x1024"
             width, height = map(int, size.split("x"))
             self.chat.start_image_generation(width / height)
+            if self.runtime.turn is not None:
+                self.runtime.image_started(width / height)
         elif text == "Stopping…" and self.chat.generation_frame is not None:
             self.chat.generation_frame.stop("Stopping image generation…")
 
@@ -4059,9 +4091,10 @@ class MainWindow(QMainWindow):
             reason.setToolTip(ui_text('Reasoning level is available for supported cloud models'))
         reason.setEnabled(available and not busy and cloud is not None and mode == "cloud")
         self._voice_model_button.setEnabled(available and not busy)
-        if self._live_selected and self._live_voice is not None and self._live_voice.transport is not None and self._live_backend() is None:
+        talking = self._live_selected or self._client_voice
+        if talking and self._live_voice is not None and self._live_voice.transport is not None and self._live_backend() is None:
             self._live_voice.unavailable("Live disconnected. Switch to OpenAI Cloud to reconnect.")
-        elif self._live_selected and self._live_voice is not None and not busy:
+        elif talking and self._live_voice is not None and not busy:
             self._live_voice.sync_worker_model()
         if self._voice_model_button.isEnabled():
             self._voice_model_panel.reposition()
@@ -4092,6 +4125,18 @@ class MainWindow(QMainWindow):
             self.chat.add_message("Agent", ui_text('Could not change reasoning. Your previous level is still active.'), True)
         self._sync_cloud_model_selector()
         self._update_context_window()
+
+    def choose_for_client(self, model_id, effort):
+        """Another client chose a cloud model and level for the next message here."""
+        try:
+            self.input.dismiss_suggestion()
+            if model_id != self.inference.cloud_model_catalog.current_id:
+                self.service.select_cloud_model(model_id)
+            if effort != self.inference.cloud_model_catalog.current_profile.reasoning_effort:
+                self.service.select_cloud_reasoning(effort)
+        finally:
+            self._sync_cloud_model_selector()
+            self._update_context_window()
 
     @Slot(int)
     def _select_local_model(self, index):

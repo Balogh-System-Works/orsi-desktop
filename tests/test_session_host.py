@@ -4,6 +4,7 @@ from threading import Thread
 from time import monotonic, sleep
 
 import pytest
+from shiboken6 import isValid
 
 from app.session.events import EventLog, SessionError
 from tests.test_threads import desktop, send
@@ -31,7 +32,7 @@ def row(session, thread_id):
 def replay(rows, texts, events):
     """What a client shows after applying events to its snapshot."""
     for event in events:
-        if event.kind == "settings":
+        if event.kind in ("settings", "step"):
             continue
         key = event.data["thread_id"]
         if event.kind == "thread":
@@ -122,7 +123,7 @@ def test_client_follows_a_desktop_run_and_rejoins(tmp_path):
         rows, texts = {}, {}
         replay(rows, texts, session.events.read(before["cursor"]))
         now = client(session.snapshot)["threads"][0]
-        assert texts == {key: now.pop("partial_text")} and rows == {key: now}
+        assert texts == {key: now.pop("partial_text")} and now.pop("steps") == [] and rows == {key: now}
         added = [event.data for event in session.events.read(joined["cursor"]) if event.kind == "text"]
         assert [item.get("append") for item in added] == [" Almost done."]
         assert view.runtime.turn is turn
@@ -207,6 +208,20 @@ def test_cancel_only_reaches_its_own_run(tmp_path):
         assert views[1].runtime.turn.run_id == two["run_id"]
         views[1].inference.local.release.set()
         until(lambda: two["thread_id"] not in owner.threads._live())
+
+
+def test_a_stopped_run_leaves_no_worker_for_garbage_collection(tmp_path):
+    with desktop(tmp_path) as owner:
+        session = owner.threads.session
+        started = client(session.start, "First task", request_id="request-one", generation=session.events.generation)
+        view = view_of(owner, started["thread_id"])
+        until(lambda: view.runtime.partial_text)
+        worker = view.runtime.turn
+        assert isValid(worker)
+        client(session.cancel, started["thread_id"], started["run_id"])
+        view.inference.local.release.set()
+        until(lambda: view.runtime.turn is None)
+        assert not isValid(worker)  # Python can destroy an object that is left over on any thread.
 
 
 def test_client_approval_runs_the_exact_operation_once(tmp_path):
