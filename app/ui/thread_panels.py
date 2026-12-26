@@ -16,7 +16,7 @@ from app.ui.theme_runtime import apply_theme_style, theme_icon, theme_color
 
 
 _STYLE = """
-QFrame#rail, QFrame#rail QWidget {background:transparent; border:none;}
+QFrame#rail, QFrame#rail QWidget {background:transparent; border:none; font-family:Saira;}
 QFrame#rail QLabel {color:#ebedf4; font-size:13px; border:none;}
 QFrame#rail QLabel#caption {font-size:12px; color:#a6aebe;}
 QFrame#rail QLabel#section {color:#afb9cc; font-size:11px; font-weight:600; letter-spacing:1px;}
@@ -195,7 +195,51 @@ class FinishedToggle(QPushButton):
         painter.end()
 
 
-class Navigation(QFrame):
+class GlassPanel(QFrame):
+    """A side panel over a blurred, tinted copy of the wallpaper behind it."""
+    _glass = None
+    tint_mode = QPainter.CompositionMode.CompositionMode_SourceOver
+
+    def glass_shape(self):
+        """The area to cover and its corner radius."""
+        return QRectF(self.rect()), 0
+
+    def invalidate_background(self):
+        self._glass = None
+        self.update()
+
+    def paintEvent(self, event):  # noqa: N802
+        surface = self.parentWidget()
+        area, radius = self.glass_shape()
+        if area.isEmpty():
+            return
+        # Sample only wallpaper at quarter resolution, once per layout or theme.
+        source = area.translated(self.pos())
+        key = (surface.size(), source, self.devicePixelRatioF())
+        if self._glass is None or self._glass[0] != key:
+            sample = QPixmap((area.size() / 4).toSize().expandedTo(QSize(1, 1)))
+            sample.fill(Qt.GlobalColor.transparent)
+            with QPainter(sample) as canvas:
+                canvas.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                surface.paint_background_region(canvas, QRectF(sample.rect()), source)
+            self._glass = key, gaussian_backdrop(sample, 6)
+        glass = self._glass[1]
+        shape = QPainterPath()
+        shape.addRoundedRect(area, radius, radius)
+        tint = theme_color(self, "#101214", "surface")
+        tint.setAlpha(96)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.setClipPath(shape)
+            painter.drawPixmap(area, glass, QRectF(glass.rect()))
+            painter.setCompositionMode(self.tint_mode)
+            painter.fillPath(shape, tint)
+
+
+class Navigation(GlassPanel):
+    # The full height crosses the wallpaper's bright areas. Lift the dark ones without dimming those.
+    tint_mode = QPainter.CompositionMode.CompositionMode_Lighten
     picked = Signal(str)
     menu_requested = Signal(str, QPoint)
 
@@ -409,14 +453,13 @@ class Navigation(QFrame):
             self.moved.update((key, now) for key, top in self._tops().items() if tops.get(key) != top)
 
 
-class Inspector(QFrame):
+class Inspector(GlassPanel):
     def __init__(self, parent, hide, refresh):
         super().__init__(parent)
         self.setObjectName("rail")
         self.setAccessibleName("Inspector")
         self.setFixedWidth(278)
         self.setMaximumHeight(342)
-        self._glass = None
         panel = QVBoxLayout(self)
         panel.setContentsMargins(19, 56, 30, 14)
         panel.setSpacing(5)
@@ -463,36 +506,8 @@ class Inspector(QFrame):
         actions.addWidget(collapse)
         panel.addLayout(actions)
 
-    def invalidate_background(self):
-        self._glass = None
-        self.update()
-
-    def paintEvent(self, event):  # noqa: N802
-        surface = self.parentWidget()
-        card = QRectF(self.rect()).adjusted(1, 44, -13, -4)
-        if card.isEmpty():
-            return
-        # Sample only wallpaper at quarter resolution, once per layout or theme.
-        source = card.translated(self.pos())
-        key = (surface.size(), source, self.devicePixelRatioF())
-        if self._glass is None or self._glass[0] != key:
-            sample = QPixmap((card.size() / 4).toSize().expandedTo(QSize(1, 1)))
-            sample.fill(Qt.GlobalColor.transparent)
-            with QPainter(sample) as canvas:
-                canvas.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-                surface.paint_background_region(canvas, QRectF(sample.rect()), source)
-            self._glass = key, gaussian_backdrop(sample, 6)
-        glass = self._glass[1]
-        shape = QPainterPath()
-        shape.addRoundedRect(card, 22, 22)
-        tint = theme_color(self, "#101214", "surface")
-        tint.setAlpha(96)
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.setClipPath(shape)
-            painter.drawPixmap(card, glass, QRectF(glass.rect()))
-            painter.fillPath(shape, tint)
+    def glass_shape(self):
+        return QRectF(self.rect()).adjusted(1, 44, -13, -4), 22
 
     def show_values(self, values):
         for key, text in values.items():

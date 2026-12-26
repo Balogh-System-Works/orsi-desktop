@@ -59,11 +59,22 @@ def health(views):
     return "Ready"
 
 
+def abbreviated(count):
+    """Whole thousands, millions or billions: 950, 32k, 108k, 999m."""
+    if count < 1000:
+        return str(count)
+    for size, suffix in ((10**3, "k"), (10**6, "m"), (10**9, "b")):
+        value = round(count / size)
+        if value < 1000:
+            break
+    return f"{value}{suffix}"
+
+
 def usage(store):
     stats = store.status_snapshot()
     coverage = stats["usage_requests"]
     tokens = (f"{stats['total_tokens']:,} · {coverage}/{stats['model_requests']} requests"
               if coverage and stats["total_tokens"] is not None else UNKNOWN)
     hit = stats["cache_hit_rate"]
-    cache = f"{hit:.1f}% · {stats['cache_cached_tokens']:,} tokens" if hit is not None else UNKNOWN
+    cache = f"{hit:.1f}% · {abbreviated(stats['cache_cached_tokens'])} tokens" if hit is not None else UNKNOWN
     return tokens, cache

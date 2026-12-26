@@ -733,6 +733,16 @@ def test_archive_restart_without_replay_and_directory_isolation(tmp_path):
     assert first.messages() == []
 
 
+@pytest.mark.parametrize("count, text", [(0, "0"), (999, "999"), (1000, "1k"), (32_400, "32k"), (108_066, "108k"),
+                                         (999_499, "999k"), (999_500, "1m"), (999_000_000, "999m"),
+                                         (2_000_000_000, "2b")])
+def test_inspector_token_counts_are_abbreviated(count, text):
+    from types import SimpleNamespace
+    from app.ui.observability import usage
+    stats = dict(usage_requests=0, model_requests=0, total_tokens=None, cache_hit_rate=82.6, cache_cached_tokens=count)
+    assert usage(SimpleNamespace(status_snapshot=lambda: stats))[1] == f"82.6% · {text} tokens"
+
+
 def test_compact_inspector_and_selected_usage(tmp_path):
     from app.ui.observability import UNKNOWN
     project = tmp_path / "Field notes"
@@ -767,6 +777,16 @@ def test_compact_inspector_and_selected_usage(tmp_path):
         assert "guide.txt" not in fields["Sources"].text()
         host.select(second_id)
         assert fields["Cache hits"].text().startswith("20.0%")
+        # The sidebar shares the inspector's glass, edge to edge and without rounded corners.
+        sidebar = host.left
+        sidebar.grab()
+        assert sidebar.height() == second.workspace_layout.parentWidget().height()
+        assert sidebar.glass_shape() == (sidebar.rect().toRectF(), 0)
+        glass = sidebar._glass
+        assert glass[1].width() <= sidebar.width() // 4 + 1
+        sidebar.grab()
+        assert sidebar._glass is glass
+        shot(owner, "both-panels")
         owner.window.window().resize(860, 670)
         QTest.qWait(120)
         assert host.left.isVisible() and not host.right.isVisible()
@@ -786,6 +806,53 @@ def test_compact_inspector_and_selected_usage(tmp_path):
         panel.grab()
         assert panel._glass is not glass
         shot(owner, "compact")
+
+
+def test_side_panels_follow_font_and_theme(tmp_path):
+    from PySide6.QtWidgets import QWidget
+    with desktop(tmp_path) as owner:
+        host = owner.threads
+        host.left.populate([("Finished", [("c", "Three", "Completed", False, None)])], None)
+
+        def families():
+            roots = (host.left, host.right, owner.window.thread_brand)
+            return {item.font().family() for root in roots for item in (root, *root.findChildren(QWidget))}
+
+        theme = owner.window.theme_controller
+        assert families() == {"Saira"}
+        theme.select("conformist", persist=False)
+        assert theme.family != "Saira" and families() == {theme.family}
+        theme.select_font("lora", persist=False)
+        assert families() == {"Lora"}
+        # The panels keep the chosen font when they move to another thread.
+        first = owner.window
+        send(owner, "Keep the font")
+        host.new_thread()
+        assert owner.window is not first and families() == {"Lora"}
+        owner.window.theme_controller.select_font("theme", persist=False)
+        owner.window.theme_controller.select("original", persist=False)
+        assert families() == {"Saira"}
+        first.inference.local.release.set()
+        until(lambda: first.thread is None, 5)
+
+
+@pytest.mark.parametrize("wallpaper", ["#000000", "#506080"])
+def test_sidebar_tint_never_darkens_the_wallpaper(tmp_path, monkeypatch, wallpaper):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QColor, QPixmap, QRegion
+    from PySide6.QtWidgets import QWidget
+    with desktop(tmp_path) as owner:
+        sidebar = owner.threads.left
+        monkeypatch.setattr(sidebar.parentWidget(), "paint_background_region",
+                            lambda painter, target, source: painter.fillRect(target, QColor(wallpaper)))
+        sidebar.invalidate_background()
+        image = QPixmap(sidebar.size())
+        sidebar.render(image, QPoint(), QRegion(), QWidget.RenderFlag(0))
+        shown, behind = image.toImage().pixelColor(sidebar.rect().center()), QColor(wallpaper)
+        if wallpaper == "#000000":
+            assert shown.lightness() > behind.lightness()
+        else:
+            assert max(abs(a - b) for a, b in zip(shown.getRgb(), behind.getRgb())) <= 1
 
 
 def test_real_composition_credential_policy_and_reopen(tmp_path, monkeypatch):

@@ -138,7 +138,8 @@ class ThreadCoordinator(QObject):
             view.service.titles.thread_named = self.thread_named.emit
         view.runtime.admit = lambda: self.can_start(view, resume=True)
         view.runtime.changed.connect(lambda: self._changed(view))
-        view.theme_controller.changed.connect(self.right.invalidate_background)
+        for panel in (self.left, self.right):
+            view.theme_controller.changed.connect(panel.invalidate_background)
         view.new_session_button.clicked.disconnect(view.create_new_session)
         view.new_session_button.clicked.connect(self.new_thread)
         view.history_button.toggled.disconnect(view._toggle_history)
@@ -195,7 +196,8 @@ class ThreadCoordinator(QObject):
         view = self.owner.window
         view.workspace_layout.insertWidget(0, self.left)
         view.workspace_layout.addWidget(self.right, 0, Qt.AlignmentFlag.AlignTop)
-        self.right.invalidate_background()
+        for panel in (self.left, self.right):
+            panel.invalidate_background()
         self.fit()
         self.read_current()
 

@@ -113,7 +113,8 @@ def themed_stylesheet(widget, source):
         source = re.sub(r'image:\s*url\("[^"\n]*/(?:settings_chevron|chevron-up).svg"\);', 'image: none;', source)
         check = (ASSETS / "control-check.svg").as_posix()
         source = re.sub(r'image:\s*url\("[^"\n]*/assets/check.svg"\);', f'image: url("{check}");', source)
-    source = source.replace("font-family: Saira", f'font-family: "{family}"') if family != "Saira" else source
+    if family != "Saira":
+        source = re.sub(r"font-family:\s*Saira\b", lambda _: f'font-family: "{family}"', source)
     fonts = theme.font_roles
     if theme.weight is not None:
         source = re.sub(r"font-weight:\s*(\d+)", lambda m:
