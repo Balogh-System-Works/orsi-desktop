@@ -112,7 +112,8 @@ class OpenAICompatibleInferenceEngine(InferenceEngine):
         message, completion = self._request_message({
             "model": self.active_model,
             "messages": messages,
-            "max_tokens": min(128, self.config.max_tokens),
+            # Models that reason first spend this allowance before writing the name.
+            "max_tokens": min(1024, self.config.max_tokens),
             "temperature": 0.1,
         }, timeout_seconds=min(12, self.config.timeout_seconds))
         cancellation.raise_if_cancelled()

@@ -198,7 +198,9 @@ If the model copies the opening or a discarded restriction, Desktop uses
 the local subject. A title can remain unavailable without a clear subject.
 
 The separate naming request has no tools and uses up to 1,200 characters
-from both ends of a long prompt. The local model runs before the reply
+from both ends of a long prompt. If the name exceeds 24 characters, Desktop
+asks the same model to shorten it once, then keeps whole words that fit. The
+local model runs before the reply
 under the turn lock with a 64-token limit. Cloud naming can run alongside
 the reply and may use billable tokens. The OpenAI client uses a separate
 transport with the original recipient and shared rate limits.

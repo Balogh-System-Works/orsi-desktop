@@ -19,7 +19,6 @@ from threading import RLock
 from typing import Any, Iterable
 from uuid import uuid4
 
-from app.conversation import THREAD_TITLE_MAX_CHARS
 from app.inference.cloud_errors import CLOUD_ACCESS_DENIED, CLOUD_INPUT_BLOCKED, CloudErrorCode, CloudInferenceError
 from app.inference.completion import CompletionMetadata, CompletionText, IncompleteResponseError, TokenUsage, ResponseFailureReason
 from app.inference.engine import InferenceEngine, InferenceUnavailable
@@ -804,12 +803,12 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             effort = contract.efforts[0]
             # Some models require reasoning even on short metadata requests.
             # The output allowance includes those tokens as well as the JSON.
-            limit = 128 if title and effort == "none" else 512
+            limit = (128 if effort == "none" else 2048) if title else 512
             body["max_output_tokens"] = min(limit, profile.max_output_tokens)
             field = "title" if title else "suggestion"
             if not title or contract.structured_output:
-                field_schema = ({"type": "string", "minLength": 1, "maxLength": THREAD_TITLE_MAX_CHARS}
-                                if title else {"type": ["string", "null"]})
+                # A length limit here would stop the model mid-word. The caller asks for a shorter name.
+                field_schema = {"type": "string", "minLength": 1} if title else {"type": ["string", "null"]}
                 body["text"] = {"format": {
                     "type": "json_schema", "name": "conversation_title" if title else "follow_up", "strict": True,
                     "schema": {"type": "object", "additionalProperties": False,

@@ -230,7 +230,7 @@ def test_context_at_end_survives_long_preamble(tmp_path):
         service.run(text)
         service.titles.drain()
         sent = model.requests[0][-1]["content"]
-        assert sum(len(m["content"].encode()) for m in model.requests[0]) <= 960
+        assert len(sent.encode()) <= 2400
         assert sent.endswith("payroll reconciliation.")
         assert service.store.thread_summary()["title"] == "Reconcile payroll"
         assert not navigation_title({"title": text[:90]}).startswith("Could you")
@@ -275,7 +275,7 @@ def test_compatible_cloud_projects_once_and_respects_recipient(tmp_path, monkeyp
         service.run("It is time to figure out how to plan the delivery routes.")
         service.titles.drain()
         title = next(body for body in bodies if "Name a conversation" in body["messages"][0]["content"])
-        assert len(bodies) == 2 and title["max_tokens"] <= 128 and "tools" not in title
+        assert len(bodies) == 2 and 128 < title["max_tokens"] <= 1024 and "tools" not in title
         assert service.store.thread_summary()["title"] == "Delivery route planning"
         cloud.set_api_key("another-synthetic-key")
         assert not service.suggest_thread_title() and len(bodies) == 2
@@ -352,6 +352,69 @@ def test_overlong_title_is_capped_before_saving_and_reopening(tmp_path):
     assert ConversationStore(path).thread_summary()["title"] == "Fix login redirect"
 
 
+def test_same_model_shortens_a_long_name(tmp_path):
+    model = Titles(None)
+    model.release.set()
+    answers = ['{"title":"Merge the inventory spreadsheets into a report"}', '{"title":"Merge stock reports"}']
+    respond = model.project_title
+    def project_title(messages, *, cancellation):
+        model.value = answers[len(model.requests)]
+        return respond(messages, cancellation=cancellation)
+    model.project_title = project_title
+    service = desktop(model, tmp_path / "chat.json")
+    try:
+        service.run("Write a script that merges our inventory spreadsheets.")
+        service.titles.drain()
+        assert service.store.thread_summary()["title"] == "Merge stock reports"
+        assert [m["content"] for m in model.requests[1][1:]] == ["Merge the inventory spreadsheets into a report"]
+        assert len(model.requests) == 2
+    finally:
+        service.shutdown()
+
+
+@pytest.mark.parametrize("second", [TimeoutError(), "not JSON", '{"title":"Merge the inventory spreadsheets again"}'])
+def test_failed_shortening_keeps_whole_words(tmp_path, second):
+    model = Titles(None)
+    model.release.set()
+    respond = model.project_title
+    def project_title(messages, *, cancellation):
+        model.value = second if model.requests else '{"title":"Merge the inventory spreadsheets"}'
+        return respond(messages, cancellation=cancellation)
+    model.project_title = project_title
+    service = desktop(model, tmp_path / "chat.json")
+    try:
+        service.run("Write a script for our stock files.")
+        service.titles.drain()
+        assert service.store.thread_summary()["title"] == "Merge the inventory"
+        assert len(model.requests) == 2
+    finally:
+        service.shutdown()
+
+
+def test_task_in_the_middle_of_a_prompt_reaches_the_model(tmp_path):
+    model = Titles('{"title":"Merge spreadsheets"}')
+    model.release.set()
+    service = desktop(model, tmp_path / "chat.json")
+    text = "Some context about the shop. " * 15 + "Merge the three spreadsheets. " + "Dates vary by file. " * 20
+    try:
+        service.run(text)
+        service.titles.drain()
+        assert "Merge the three spreadsheets." in model.requests[0][-1]["content"]
+    finally:
+        service.shutdown()
+
+
+@pytest.mark.parametrize("answer, title", [
+    ('```json\n{"title":"Merge spreadsheets"}\n```', "Merge spreadsheets"),
+    ('Here is the title: {"title":"Merge spreadsheets"}', "Merge spreadsheets"),
+    ('{"title":"Plan A/B test"}', "Plan A/B test"), ('{"title":"Fix CI/CD pipeline"}', "Fix CI/CD pipeline"),
+    ('{"title":"Fix src/app/main.py"}', ""), ('{"title":"Open /etc/ssh"}', ""), ('{"title":"Read ~/a/b"}', ""),
+    ('{"title":"Open C:\\\\a"}', ""), ('{"title":"One"} {"title":"Two"}', ""),
+])
+def test_wrapped_answers_and_short_pairs_are_names_but_paths_are_not(answer, title):
+    assert _parse(answer) == title
+
+
 def test_title_limit_preserves_legacy_records(tmp_path):
     from app.conversation.titles import navigation_title
     path = tmp_path / "chat.json"
@@ -368,7 +431,7 @@ def test_title_limit_preserves_legacy_records(tmp_path):
 
 
 def test_title_screening_precedes_clipping():
-    from app.conversation.titles import _POLICY, _excerpt
+    from app.conversation.titles import _excerpt
     assert _parse(json.dumps({"title": "Fix issue in the login flow password=synthetic-fixture"})) == ""
     assert _parse(json.dumps({"title": "Review " + "x" * 30}), sensitive=lambda t: "x" * 30 in t) == ""
     assert _parse('{"title":"Could you please help me"}') == ""
@@ -376,7 +439,7 @@ def test_title_screening_precedes_clipping():
     assert _fallback("Debug C:/private/report.py startup") == "Debug startup"
     assert _fallback('Debug "C:/private/secret project file" startup') == "Debug startup"
     excerpt = _excerpt("🚀" * 1200 + "修复登录")
-    assert len((_POLICY + excerpt).encode()) <= 960 and excerpt.endswith("修复登录")
+    assert len(excerpt.encode()) <= 2400 and excerpt.endswith("修复登录")
 
 
 def test_markdown_subjects_keep_words_without_links_or_code_blocks():
@@ -525,7 +588,7 @@ def test_next_reply_preempts_slow_tool_free_title_projection(tmp_path, make_engi
         title = next(body for body in requests if "text" in body)
         assert title["text"]["format"]["name"] == "conversation_title"
         assert title["text"]["format"]["schema"]["properties"]["title"] == {
-            "type": "string", "minLength": 1, "maxLength": 24}
+            "type": "string", "minLength": 1}
         assert title["max_output_tokens"] <= 128 and "tools" not in title and not title["store"]
         assert service.run("Show a branch example") == "Synthetic reply"
         assert len(requests) == 3
