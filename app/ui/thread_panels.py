@@ -2,8 +2,9 @@
 from html import escape
 from pathlib import Path
 from time import monotonic
+from typing import NamedTuple
 
-from PySide6.QtCore import Qt, Signal, QSignalBlocker, QSize, QTimer, QRectF
+from PySide6.QtCore import Qt, Signal, QEvent, QPoint, QPointF, QSignalBlocker, QSize, QTimer, QRectF
 from PySide6.QtGui import QIcon, QTransform, QPainter, QFont, QColor, QPen, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QFrame, QLabel, QListWidget, QListWidgetItem, QPushButton,
                                QVBoxLayout, QHBoxLayout, QScrollArea, QWidget, QSizePolicy, QLineEdit,
@@ -70,6 +71,37 @@ QFrame#navigation QScrollBar::add-line:vertical, QFrame#navigation QScrollBar::s
 
 _SEARCH = Qt.ItemDataRole.UserRole + 1
 _ROW = Qt.ItemDataRole.UserRole + 2
+_MOVED_ROW_SECONDS = 0.5  # Presses on a row ignored after it moves, and moves credited to the user's own input.
+
+
+class ThreadRow(NamedTuple):
+    identity: str
+    title: str
+    status: str
+    unread: bool
+    directory: str | None
+    active: bool = False
+    pinned: bool = False
+    elapsed: int | None = None  # Final run time while a finished thread is unopened or asks a question.
+
+
+def duration(seconds):
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02}m {seconds:02}s"
+
+
+def paint_pin(painter, center):
+    painter.save()
+    painter.translate(center)
+    painter.rotate(40)
+    painter.setPen(QPen(painter.pen().color(), 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                        Qt.PenJoinStyle.RoundJoin))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPolyline([QPointF(*point) for point in
+                          ((-3, -6), (3, -6), (2, -5), (2, -1), (4, 1.5), (-4, 1.5), (-2, -1), (-2, -5), (-3, -6))])
+    painter.drawLine(QPointF(0, 1.5), QPointF(0, 6))
+    painter.restore()
 
 
 class ThreadDelegate(QStyledItemDelegate):
@@ -99,7 +131,8 @@ class ThreadDelegate(QStyledItemDelegate):
             painter.restore()
             return
 
-        title, status, unread, indent, started = index.data(_ROW)
+        row, indent, started = index.data(_ROW)
+        status = row.status
         selected = option.state & QStyle.StateFlag.State_Selected
         if selected or option.state & QStyle.StateFlag.State_MouseOver:
             fill = QColor(ink)
@@ -108,26 +141,33 @@ class ThreadDelegate(QStyledItemDelegate):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(rect, 10, 10)
             painter.setPen(ink)
-        if status == "Running":
-            painter.setPen(QPen(QColor("#34ae39"), 1.3))
+        waiting = not row.active and (row.unread or row.elapsed is not None)
+        if status == "Running" or waiting:
+            painter.setPen(QPen(QColor("#e5b93c" if waiting else "#34ae39"), 1.3))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(rect.x() + 9, rect.center().y() - 4, 7, 7)
+            if waiting and status == "Question":
+                font.setPixelSize(17)
+                font.setWeight(QFont.Weight.Bold)
+                painter.setFont(font)
+                painter.drawText(QRectF(rect.x() + 3, rect.center().y() - 11, 19, 22), Qt.AlignmentFlag.AlignCenter, "?")
+            else:
+                painter.drawEllipse(rect.x() + 9, rect.center().y() - 4, 7, 7)
             painter.setPen(ink)
-            elapsed = int(monotonic() - started)
-            minutes, seconds = divmod(elapsed, 60)
-            hours, minutes = divmod(minutes, 60)
-            status = f"Running · {hours}h {minutes:02}m {seconds:02}s"
-        area = rect.adjusted(22 if indent else 5, 0, -5, 0)
+        elapsed = monotonic() - started if status == "Running" else row.elapsed
+        text = status if elapsed is None else f"{status} · {duration(elapsed)}"
+        if row.pinned:
+            paint_pin(painter, QPointF(rect.right() - 13, rect.center().y()))
+        area = rect.adjusted(22 if indent else 5, 0, -26 if row.pinned else -5, 0)
         font.setPixelSize(15)
-        font.setWeight(QFont.Weight.DemiBold if indent or unread else QFont.Weight.Normal)
+        font.setWeight(QFont.Weight.DemiBold if indent or row.unread else QFont.Weight.Normal)
         painter.setFont(font)
-        draw(title, area.adjusted(0, 0, 0, -20))
+        draw(row.title, area.adjusted(0, 0, 0, -20))
         font.setPixelSize(11)
         font.setWeight(QFont.Weight.Normal)
         painter.setFont(font)
         if status in {"Awaiting approval", "Failed", "Interrupted"}:
             painter.setPen(theme_color(option.widget, "#ffbf78"))
-        draw(("●  " if unread else "") + status, area.adjusted(1, 24, 0, -2))
+        draw(("●  " if row.unread and row.active else "") + text, area.adjusted(1, 24, 0, -2))
         painter.restore()
 
 
@@ -157,6 +197,7 @@ class FinishedToggle(QPushButton):
 
 class Navigation(QFrame):
     picked = Signal(str)
+    menu_requested = Signal(str, QPoint)
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -187,11 +228,16 @@ class Navigation(QFrame):
         self.items.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.items.itemClicked.connect(self._pick)
         self.items.itemActivated.connect(self._pick)
+        self.items.installEventFilter(self)
+        self.items.viewport().installEventFilter(self)
         self.layout_box.addWidget(self.items, 1)
         self.finished_expanded = False
         self.finished_header = None
         self.signature = None
         self.running = {}
+        self.moved = {}
+        self.dropped = False
+        self.last_input = float("-inf")
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self.items.viewport().update)
@@ -201,11 +247,52 @@ class Navigation(QFrame):
     def clear(self):
         self.timer.stop()
         self.running.clear()
+        self.moved.clear()
         self.finished_header = None
         self.items.clear()
         self.search.clear()
         self.finished_expanded = False
         self.signature = None
+
+    def note_input(self):
+        """Rows that move right after the user's own press or Enter are expected."""
+        self.last_input = monotonic()
+
+    def _just_moved(self, item):
+        return bool(item) and monotonic() - self.moved.get(
+            item.data(Qt.ItemDataRole.UserRole), float("-inf")) < _MOVED_ROW_SECONDS
+
+    def eventFilter(self, watched, event):  # noqa: N802
+        kind = event.type()
+        if kind == QEvent.Type.ContextMenu:
+            if event.reason() == event.Reason.Mouse:
+                item = self.items.itemAt(self.items.viewport().mapFromGlobal(event.globalPos()))
+                position = event.globalPos()
+                if self.dropped or self._just_moved(item):
+                    return True
+            else:
+                item = self.items.currentItem()
+                position = item and self.items.viewport().mapToGlobal(self.items.visualItemRect(item).center())
+            identity = item and not item.isHidden() and item.data(Qt.ItemDataRole.UserRole)
+            if identity:
+                self.menu_requested.emit(identity, position)
+            return True
+        if watched is self.items.viewport():
+            if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+                self.dropped = self._just_moved(self.items.itemAt(event.position().toPoint()))
+                if self.dropped:
+                    self.last_input = float("-inf")
+                    return True
+                # A right click opens the menu without highlighting a thread that is not open.
+                return event.button() == Qt.MouseButton.RightButton
+            if kind == QEvent.Type.MouseButtonRelease and self.dropped:
+                return True
+        return super().eventFilter(watched, event)
+
+    def _tops(self):
+        items = (self.items.item(index) for index in range(self.items.count()))
+        return {item.data(Qt.ItemDataRole.UserRole): self.items.visualItemRect(item).top()
+                for item in items if item.data(Qt.ItemDataRole.UserRole) and not item.isHidden()}
 
     def _toggle_finished(self, expanded):
         self.finished_expanded = expanded
@@ -260,7 +347,9 @@ class Navigation(QFrame):
                     self.items.setCurrentRow(-1)  # The empty composer has no history row.
             self.signature = signature
             return
-        moved = self.signature is None or current != self.signature[1]
+        first = self.signature is None
+        moved = first or current != self.signature[1]
+        tops = self._tops()
         self.signature = signature
         scroll = self.items.verticalScrollBar().value()
         previous, self.running = self.running, {}
@@ -277,25 +366,30 @@ class Navigation(QFrame):
                     toggle.toggled.connect(self._toggle_finished)
                     self.items.setItemWidget(self.finished_header, toggle)
                 last_directory = None
-                for index, (identity, title, status, unread, directory) in enumerate(rows):
-                    if directory != last_directory or (index == 0 and section != "Finished"):
+                for index, row in enumerate(rows):
+                    row = ThreadRow(*row)
+                    identity, title, directory = row.identity, row.title, row.directory
+                    # Pinned threads stay one compact block; their folder remains in the tooltip.
+                    folder = None if section == "Pinned" else directory
+                    if folder != last_directory or (index == 0 and section != "Finished"):
                         heading = QListWidgetItem(self.items)
                         heading.setFlags(Qt.ItemFlag.NoItemFlags)
                         heading.setData(Qt.ItemDataRole.AccessibleTextRole, section)
-                        heading.setSizeHint(QSize(180, 34 if directory else 18))
-                        if directory:
+                        heading.setSizeHint(QSize(180, 34 if folder else 18))
+                        if folder:
                             heading.setData(Qt.ItemDataRole.AccessibleDescriptionRole, Path(directory).name or directory)
                             heading.setToolTip("<qt>" + escape(directory) + "</qt>")
-                    last_directory = directory
+                    last_directory = folder
                     item = QListWidgetItem(self.items)
-                    status = "Finished" if status == "Completed" else status
-                    if section == "Active":
+                    row = row._replace(status="Finished" if row.status == "Completed" else row.status)
+                    if row.active:
                         self.running[identity] = previous.get(identity, monotonic())
                     item.setData(Qt.ItemDataRole.UserRole, identity)
                     item.setData(_SEARCH, ((directory or "No workspace") + " " + title).casefold())
-                    indent = bool(directory) or section == "Active"
-                    item.setData(_ROW, (title, status, unread, indent, self.running.get(identity)))
-                    item.setData(Qt.ItemDataRole.AccessibleTextRole, title + ", " + status)
+                    indent = bool(directory) or section != "Finished"
+                    item.setData(_ROW, (row, indent, self.running.get(identity)))
+                    item.setData(Qt.ItemDataRole.AccessibleTextRole,
+                                 title + ", " + row.status + (", Pinned" if row.pinned else ""))
                     item.setSizeHint(QSize(180, 46))
                     item.setToolTip("<qt>" + escape(title) + ("<br>" + escape(directory) if directory else "") + "</qt>")
                     if identity == current:
@@ -309,6 +403,10 @@ class Navigation(QFrame):
         self.items.verticalScrollBar().setValue(scroll)
         if moved and self.items.currentItem() and not self.items.currentItem().isHidden():
             self.items.scrollToItem(self.items.currentItem())
+        now = monotonic()
+        self.moved = {key: at for key, at in self.moved.items() if now - at < _MOVED_ROW_SECONDS}
+        if not first and now - self.last_input >= _MOVED_ROW_SECONDS:
+            self.moved.update((key, now) for key, top in self._tops().items() if tops.get(key) != top)
 
 
 class Inspector(QFrame):

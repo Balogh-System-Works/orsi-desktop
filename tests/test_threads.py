@@ -16,6 +16,7 @@ from app.inference.attachments import AttachmentError
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
 from app.settings.agent import AgentFeatureConfig
 from app.ui.profile_application import ProfileApplication
+from app.ui.thread_panels import ThreadRow
 from app.vault.profiles import ProfileManager
 from app.vault.types import VaultLocked
 
@@ -43,12 +44,13 @@ def agent_for(root, number, shared):
 
 
 @contextmanager
-def desktop(tmp_path, *, tools=False, encrypted=False):
+def desktop(tmp_path, *, tools=False, encrypted=False, reopen=False):
     app = QApplication.instance() or QApplication([])
     root = tmp_path / "installation"
     root.mkdir(exist_ok=True)
     manager = ProfileManager(root)
-    manager.create(tmp_path / "first", encrypted=encrypted, password=b"synthetic test password 2027!")
+    open_profile = manager.select if reopen else manager.create
+    open_profile(tmp_path / "first", encrypted=encrypted, password=b"synthetic test password 2027!")
 
     def builder(profile_session):
         services = []
@@ -118,7 +120,7 @@ def test_thread_sidebar_groups_timer_and_finished_toggle(tmp_path):
     with desktop(tmp_path) as owner:
         nav = owner.threads.left
         project = str(tmp_path / "Field notes")
-        rows = [("a", "One", "Running", False, project), ("b", "Two", "Running", False, project)]
+        rows = [ThreadRow("a", "One", "Running", False, project, True), ThreadRow("b", "Two", "Running", False, project, True)]
         groups = [("Active", rows), ("Finished", [("c", "Three", "Completed", False, None)])]
         nav.populate(groups, "a")
         assert nav.items.count() == 5
@@ -393,8 +395,11 @@ def test_switch_concurrent_streams_detach_and_cancel(tmp_path):
         until(lambda: third.thread is None)
         second.inference.local.release.set()
         until(lambda: second.thread is None)
-        assert thread_groups(host) == {"Finished": [other, latest, key, draft]}
-        assert other in host.unread
+        assert thread_groups(host) == {"Active": [other, latest], "Finished": [key, draft]}
+        assert host.unread == {other, latest} and host.active == 0 and not host.left.timer.isActive()
+        assert host.right.fields["Active"].text() == "0"
+        assert {key: listed(host, key).status for key in (other, latest)} == dict.fromkeys((other, latest), "Finished")
+        assert listed(host, other).elapsed == host.elapsed[other] == host.state.load()["elapsed"][other]
         shot(owner, "unread")
         host.select(other)
         assert owner.window is second and other not in host.unread
@@ -402,7 +407,230 @@ def test_switch_concurrent_streams_detach_and_cancel(tmp_path):
         assert "Draft 2" not in str(first.service.store.messages())
         host.select(draft)
         assert fourth.input.toPlainText() == "Keep this draft"
-        assert thread_groups(host) == {"Finished": [other, latest, key, draft]}
+        assert thread_groups(host) == {"Active": [latest], "Finished": [other, key, draft]}
+        assert other not in host.elapsed
+
+
+def item_for(nav, identity):
+    return next(nav.items.item(index) for index in range(nav.items.count())
+                if nav.items.item(index).data(Qt.ItemDataRole.UserRole) == identity)
+
+
+def listed(host, identity):
+    return item_for(host.left, identity).data(Qt.ItemDataRole.UserRole + 2)[0]
+
+
+def right_click(nav, identity):
+    from PySide6.QtGui import QContextMenuEvent
+    view = nav.items.viewport()
+    point = nav.items.visualItemRect(item_for(nav, identity)).center()
+    QTest.mouseClick(view, Qt.MouseButton.RightButton, pos=point)
+    QApplication.sendEvent(view, QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point, view.mapToGlobal(point)))
+
+
+def test_finished_threads_stay_listed_until_opened_after_restart(tmp_path):
+    with desktop(tmp_path) as owner:
+        host = owner.threads
+        owner.window.input.setPlainText("Keep this draft")
+        host.new_thread()
+        view = send(owner, "Review the release notes")
+        key = view.service.store.session_id
+        host.new_thread()
+        host.left.running[key] -= 75
+        view.inference.local.release.set()
+        until(lambda: view.thread is None and key in host.unread)
+        assert thread_groups(host) == {"Active": [key], "Finished": []}
+        assert listed(host, key).elapsed >= 75
+        elapsed = host.elapsed[key]
+        QTest.qWait(1100)
+        host.refresh()
+        assert listed(host, key).elapsed == elapsed
+        dot = host.left.items.visualItemRect(item_for(host.left, key))
+        image = host.left.items.viewport().grab().toImage()
+        colors = [image.pixelColor(x, y) for x in range(8, 18) for y in range(dot.center().y() - 6, dot.center().y() + 6)]
+        assert any(c.red() > 150 and c.green() > 120 and c.blue() < 110 for c in colors)
+        assert not any(c.green() > c.red() + 40 for c in colors)
+    with desktop(tmp_path, reopen=True) as owner:
+        host = owner.threads
+        assert owner.window.service.store.session_id != key
+        assert thread_groups(host) == {"Active": [key]}
+        assert listed(host, key).unread and listed(host, key).elapsed == elapsed
+        host.select(key)
+        assert thread_groups(host) == {"Finished": []} and key not in host.elapsed
+        assert not host.state.load()["elapsed"]
+
+
+def test_unanswered_question_replaces_finished_status(tmp_path, monkeypatch):
+    from tests.test_greeting_questions import TASK_FORM, TASK_REPLY, structured
+
+    monkeypatch.setattr(Independent, "respond", lambda self, messages: structured(TASK_REPLY, TASK_FORM)
+                        if "Answered" not in str(messages) else "The document is ready.")
+
+    def ask(owner, text):
+        view = owner.window
+        view.notifications.enabled = False
+        view.follow_up_toggle.setChecked(False)
+        view.input.setPlainText(text)
+        view.submit()
+        return view
+
+    with desktop(tmp_path) as owner:
+        host = owner.threads
+        owner.window.input.setPlainText("Keep this draft")
+        host.new_thread()
+        view = ask(owner, "Create a document about the garden")
+        key = view.service.store.session_id
+        host.new_thread()
+        until(lambda: view.thread is None and key in host.unread)
+        row = listed(host, key)
+        assert (row.status, row.unread, row.active) == ("Question", True, False)
+        assert item_for(host.left, key).data(Qt.ItemDataRole.AccessibleTextRole).endswith(", Question")
+    with desktop(tmp_path, reopen=True) as owner:
+        host = owner.threads
+        assert owner.window.service.store.session_id != key and listed(host, key).status == "Question"
+        host.select(key)
+        view = owner.window
+        assert view._latest_questions()[1] is not None and key not in host.unread
+        assert thread_groups(host)["Active"] == [key]
+        row = listed(host, key)
+        assert row.status == "Question" and row.elapsed == host.state.load()["elapsed"][key]
+        view._answer_in_chat()
+        ask(owner, "Answered: a short one")
+        until(lambda: view.thread is None and listed(host, key).status == "Finished")
+        assert "Active" not in thread_groups(host) and not host.state.load()["elapsed"]
+        # A question asked in the open thread also stays listed; one from older history does not.
+        host.new_thread()
+        view = ask(owner, "Create a document about the pond")
+        until(lambda: view.thread is None and view._latest_questions()[1] is not None)
+        latest = view.service.store.session_id
+        assert latest not in host.unread and thread_groups(host)["Active"] == [latest]
+        host.elapsed.clear()
+        host.refresh()
+        assert "Active" not in thread_groups(host) and listed(host, latest).status == "Question"
+
+
+def test_question_mark_replaces_dot_in_the_same_color(tmp_path):
+    with desktop(tmp_path) as owner:
+        nav = owner.threads.left
+
+        def marker(status):
+            nav.clear()
+            nav.populate([("Active", [ThreadRow("a", "One", status, False, None, elapsed=5)])], None)
+            rect = nav.items.visualItemRect(item_for(nav, "a"))
+            image = nav.items.viewport().grab().toImage()
+            colors = {(x, y): image.pixelColor(x, y) for x in range(3, 21) for y in range(rect.top(), rect.bottom())}
+            return {point for point, c in colors.items() if c.red() > 150 and c.green() > 120 and c.blue() < 110}
+
+        dot, question = marker("Completed"), marker("Question")
+        assert dot and question and dot != question
+        assert max(y for _, y in question) - min(y for _, y in question) > max(y for _, y in dot) - min(y for _, y in dot)
+
+
+def test_presses_on_rows_that_just_moved_are_ignored(tmp_path):
+    with desktop(tmp_path) as owner:
+        nav = owner.threads.left
+        nav.picked.disconnect()
+        nav.menu_requested.disconnect()
+        picked, menus = [], []
+        nav.picked.connect(picked.append)
+        nav.menu_requested.connect(lambda identity, _: menus.append(identity))
+        rows = [ThreadRow(key, key, "Running", False, None, True) for key in "abc"]
+        nav.clear()
+        nav.populate([("Active", rows)], None)
+
+        def click(key):
+            QTest.mouseClick(nav.items.viewport(), Qt.MouseButton.LeftButton,
+                             pos=nav.items.visualItemRect(item_for(nav, key)).center())
+
+        click("b")
+        assert picked == ["b"]
+        nav.last_input = float("-inf")
+        nav.populate([("Active", [rows[0], rows[2], rows[1]])], None)
+        click("c")
+        right_click(nav, "b")
+        assert picked == ["b"] and not menus
+        click("a")
+        assert picked == ["b", "a"]
+        nav.moved = {key: at - 1 for key, at in nav.moved.items()}
+        click("c")
+        right_click(nav, "b")
+        assert picked == ["b", "a", "c"] and menus == ["b"]
+        assert nav.items.currentItem() is item_for(nav, "c")
+        # The user's own click explains the movement that follows it.
+        nav.populate([("Active", rows)], None)
+        click("b")
+        assert picked == ["b", "a", "c", "b"]
+
+
+def test_pin_and_rename_from_thread_menu(tmp_path):
+    from PySide6.QtWidgets import QInputDialog, QLineEdit, QMenu
+
+    def choose(host, key, text):
+        host.left.moved.clear()  # Runs started by the test move rows without a real key press.
+        right_click(host.left, key)
+        menu = next(menu for menu in host.left.findChildren(QMenu) if menu.isVisible())
+        action = next(action for action in menu.actions() if action.text() == text)
+        assert action.isEnabled()
+        menu.close()
+        action.trigger()
+
+    with desktop(tmp_path) as owner:
+        host = owner.threads
+        first = send(owner, "Review the release notes")
+        key = first.service.store.session_id
+        first.inference.local.release.set()
+        until(lambda: first.thread is None and host.records[key]["named"])
+        host.new_thread()
+        second = send(owner, "Check the installation guide")
+        other = second.service.store.session_id
+        until(lambda: host.records[other]["named"])
+        show_finished(host)
+        assert thread_groups(host) == {"Active": [other], "Finished": [key]}
+        choose(host, key, "Pin")
+        assert thread_groups(host) == {"Pinned": [key], "Active": [other]} and listed(host, key).pinned
+        assert item_for(host.left, key).data(Qt.ItemDataRole.AccessibleTextRole).endswith("Finished, Pinned")
+        choose(host, other, "Pin")
+        assert thread_groups(host) == {"Pinned": [key, other]} and host.active == 1
+        choose(host, other, "Unpin")
+
+        # A running thread shows the new name now and saves it when the run ends.
+        choose(host, other, "Rename")
+        dialog = owner.window.findChild(QInputDialog)
+        assert dialog.findChild(QLineEdit).maxLength() == 24
+        dialog.setTextValue("  My   install notes ")
+        dialog.accept()
+        assert listed(host, other).title == "My install notes"
+        assert host.state.load()["names"] == {other: "My install notes"}
+        second.inference.local.release.set()
+        until(lambda: second.thread is None and not host.names)
+        assert second.service.store.thread_summary()["title"] == "My install notes"
+        host.rename(key, "Release review")
+        host.rename(key, "   ")
+        assert first.service.store.thread_summary()["title"] == "Release review" and not host.names
+    with desktop(tmp_path, reopen=True) as owner:
+        host = owner.threads
+        show_finished(host)
+        assert thread_groups(host)["Pinned"] == [key] and listed(host, key).title == "Release review"
+        assert listed(host, other).title == "My install notes"
+        closed = other if owner.window.service.store.session_id != other else key
+        host.rename(closed, "Closed thread")
+        assert listed(host, closed).title == "Closed thread" and not host.names
+        host.select(closed)
+        assert owner.window.service.store.thread_summary()["title"] == "Closed thread"
+
+
+def test_closed_thread_with_unrecovered_evidence_keeps_its_name(tmp_path):
+    with desktop(tmp_path, encrypted=True) as owner:
+        host = owner.threads
+        root = owner.window.service.store
+        thread = root.open_thread()
+        thread.append("user", "Question")
+        path = root._archive_path(thread.session_id)
+        assert root.rename_session(thread.session_id, "First name") is True
+        (path / "pending_evidence_v1").write_bytes(b"{}")
+        before = root._archive_signature(path)
+        assert root.rename_session(thread.session_id, "New name") is False
+        assert root._archive_signature(path) == before
 
 
 @pytest.mark.parametrize("switch", [True, False])

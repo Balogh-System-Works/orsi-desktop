@@ -1,18 +1,36 @@
 """Profile-scoped thread admission, navigation and telemetry routing."""
 import logging
+from time import monotonic
 
 from PySide6.QtCore import QObject, QEvent, QTimer, QSignalBlocker, Signal, Qt
-from PySide6.QtWidgets import QStackedWidget, QToolTip, QLabel
+from PySide6.QtWidgets import QInputDialog, QLineEdit, QMenu, QStackedWidget, QToolTip, QLabel
 
+from app.conversation import THREAD_TITLE_MAX_CHARS
 from app.security.confidentiality import inference_scope
 from app.state.storage import JsonStore
 from app.conversation.titles import navigation_title
 from app.ui.observability import HostSampler, health, usage
-from app.ui.thread_panels import Inspector, Navigation, button, inspector_icon
+from app.ui.thread_panels import Inspector, Navigation, ThreadRow, button, inspector_icon
 from app.ui.theme_runtime import apply_theme_style
 from app.ui.workstation import WorkstationRuntime
 
 log = logging.getLogger(__name__)
+
+_MENU_STYLE = """
+QMenu {color:#dce2ee; background:#252830; border:1px solid #414550; padding:5px;}
+QMenu::item {padding:6px 18px; border-radius:4px;}
+QMenu::item:selected {background:#3e424d;}
+QMenu::item:disabled {color:#777d8b;}
+"""
+_RENAME_STYLE = """
+QInputDialog {background:#20242d;}
+QLabel {color:#dce2ee; background:transparent; font-size:13px;}
+QLineEdit {color:#eeeeef; background:#292d36; border:1px solid #4b505d; border-radius:6px; padding:6px;}
+QLineEdit:focus {border:1px solid #91bfe0;}
+QPushButton {color:#dce2ee; background:#243247; border:1px solid #40536d; border-radius:6px; padding:6px 14px;}
+QPushButton:hover {background:#2d4059;}
+QPushButton:focus {border:1px solid #91bfe0;}
+"""
 
 
 def is_active(view):
@@ -75,16 +93,25 @@ class ThreadCoordinator(QObject):
             owner.window._attachment_notice("Some saved threads could not be listed.")
         try:
             settings = self.state.load({})
-            if not isinstance(settings, dict) or not isinstance(settings.get("unread", []), list):
+            if not isinstance(settings, dict) or any(not isinstance(settings.get(key, kind()), kind) for key, kind in
+                    (("unread", list), ("pinned", list), ("elapsed", dict), ("names", dict))):
                 raise ValueError
         except Exception:
             self.state = None
             settings = {}
         self.unread = {key for key in settings.get("unread", []) if isinstance(key, str) and key in self.records}
+        self.pinned = list(dict.fromkeys(key for key in settings.get("pinned", []) if isinstance(key, str)))
+        # Final run times of threads that still need the user: not opened yet, or asking a question.
+        self.elapsed = {key: value for key, value in settings.get("elapsed", {}).items()
+                        if type(value) is int and value >= 0}
+        # Names chosen while a run still owns the saved conversation; applied when it ends.
+        self.names = {key: value for key, value in settings.get("names", {}).items()
+                      if isinstance(value, str) and value.strip() and len(value) <= THREAD_TITLE_MAX_CHARS}
         self.visible = [settings.get(key, True) is True for key in ("threads", "inspector")]
         self.preferred = 0
         self.left = Navigation(owner.window)
         self.left.picked.connect(self.select)
+        self.left.menu_requested.connect(self.show_menu)
         self.resume = button("Resume checkpoint", "Continue this verified checkpoint")
         self.resume.clicked.connect(lambda: owner.window._resume_checkpoint_task())
         self.left.layout_box.insertWidget(1, self.resume)
@@ -204,7 +231,8 @@ class ThreadCoordinator(QObject):
     def save(self):
         if self.state and not self.closed:
             try:
-                self.state.save(dict(threads=self.visible[0], inspector=self.visible[1], unread=sorted(self.unread)))
+                self.state.save(dict(threads=self.visible[0], inspector=self.visible[1], unread=sorted(self.unread),
+                                     pinned=self.pinned, names=self.names, elapsed=self.elapsed))
             except Exception:
                 self.owner.window._attachment_notice("Thread view preferences could not be saved.")
 
@@ -375,6 +403,76 @@ class ThreadCoordinator(QObject):
             self.save()
         self.refresh()
 
+    def show_menu(self, identity, position):
+        record = self.records.get(identity)
+        if self.closed or record is None:
+            return
+        menu = QMenu(self.left)
+        apply_theme_style(menu, _MENU_STYLE)
+        rename = menu.addAction("Rename")
+        rename.triggered.connect(lambda: self.ask_name(identity))
+        pin = menu.addAction("Unpin" if identity in self.pinned else "Pin")
+        pin.triggered.connect(lambda: self.toggle_pin(identity))
+        for action in (rename, pin):
+            action.setEnabled(not record["empty"])  # An unsent draft has no saved thread yet.
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(position)
+
+    def toggle_pin(self, identity):
+        if self.closed or identity not in self.records:
+            return
+        if identity in self.pinned:
+            self.pinned.remove(identity)
+        else:
+            self.pinned.append(identity)
+        self.save()
+        self.left.note_input()
+        self.refresh()
+
+    def ask_name(self, identity):
+        if self.closed or identity not in self.records:
+            return
+        dialog = QInputDialog(self.owner.window)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setInputMode(QInputDialog.InputMode.TextInput)
+        dialog.setWindowTitle("Rename thread")
+        apply_theme_style(dialog, _RENAME_STYLE)
+        dialog.setLabelText(f"Thread name (up to {THREAD_TITLE_MAX_CHARS} characters)")
+        dialog.setOkButtonText("Rename")
+        dialog.setTextValue(self.names.get(identity) or navigation_title(self.records[identity]))
+        dialog.findChild(QLineEdit).setMaxLength(THREAD_TITLE_MAX_CHARS)
+        dialog.textValueSelected.connect(lambda title: self.rename(identity, title))
+        dialog.open()
+
+    def rename(self, identity, title):
+        title = " ".join(title.split())[:THREAD_TITLE_MAX_CHARS].strip()
+        if self.closed or not title or identity not in self.records:
+            return
+        self.names[identity] = title
+        self.save()
+        self.refresh()
+
+    def _apply_names(self, live):
+        """Save chosen names once no run or checkpoint owns the conversation."""
+        failed = False
+        for identity, title in list(self.names.items()):
+            view = live.get(identity)
+            if view and (view.thread is not None or is_active(view) or view.service.pending_task is not None):
+                continue
+            store = view.service.store if view else self.root.store
+            try:
+                saved = store.rename_session(identity, title)
+            except Exception as error:
+                log.warning("Thread rename failed (%s).", type(error).__name__)
+                saved = False
+            del self.names[identity]
+            self.save()
+            if saved and identity in self.records:
+                self.records[identity] = dict(self.records[identity], title=title, named=True)
+            failed |= not saved
+        if failed:
+            self.owner.window._attachment_notice("That thread could not be renamed. Its history was preserved.")
+
     def _changed(self, view):
         if self.closed:
             return
@@ -393,6 +491,14 @@ class ThreadCoordinator(QObject):
         if any(getattr(view, "_listed_thread", None) not in (None, view.service.store.session_id)
                for view in self.views):
             self.reload_catalog()
+        self._apply_names(live)
+        saved = dict(self.elapsed)
+        for key, started in self.left.running.items():
+            view = live.get(key)
+            if not is_active(view):
+                self.elapsed[key] = int(monotonic() - started)
+                if view and (view is not current or self.owner._detached):
+                    self.unread.add(key)
         for view in self.views:
             item = view.service.store.thread_summary()
             preview = getattr(getattr(view.service, "titles", None), "preview", None)
@@ -404,7 +510,11 @@ class ThreadCoordinator(QObject):
             view._listed_thread = item["session_id"]
             view._listed_draft = item["empty"] and has_draft(view)
             self.records[item["session_id"]] = item
-        groups = {"Active": [], "Finished": []}
+        self.elapsed = {key: value for key, value in self.elapsed.items() if not is_active(live.get(key))
+                        and (key in self.unread or self.records.get(key, {}).get("question"))}
+        if self.elapsed != saved:
+            self.save()
+        groups = {"Pinned": [], "Active": [], "Finished": []}
         for record in sorted(self.records.values(), key=lambda row: (row["activity_at"], row["session_id"]), reverse=True):
             key = record["session_id"]
             view = live.get(key)
@@ -413,11 +523,19 @@ class ThreadCoordinator(QObject):
                 if not view or not view._listed_draft:
                     continue
                 state = "Draft"
-            section = "Active" if is_active(view) else "Finished"
-            groups[section].append((key, navigation_title(record), state, key in self.unread, record["directory"]))
+            elif state == "Completed" and record["question"]:
+                state = "Question"
+            active, unread, pinned = is_active(view), key in self.unread and state != "Draft", key in self.pinned
+            # Questions from before run times were kept stay in history instead of all returning at once.
+            waiting = unread or state == "Question" and key in self.elapsed
+            section = "Pinned" if pinned else "Active" if active or waiting else "Finished"
+            groups[section].append(ThreadRow(key, self.names.get(key) or navigation_title(record), state, unread,
+                                             record["directory"], active, pinned,
+                                             self.elapsed.get(key) if waiting else None))
+        groups["Pinned"].sort(key=lambda row: self.pinned.index(row.identity))
         self.left.populate(list(groups.items()), selected)
         self.resume.setVisible(current.service.pending_task is not None)
-        self.right.show_values({"Active": str(len(groups["Active"])), "Runtime": health(self.views)})
+        self.right.show_values({"Active": str(self.active), "Runtime": health(self.views)})
         self.right.show_values({"Review": "Manual" if current._tool_approval_required else "Automatic"})
         self.metrics()
 
@@ -457,6 +575,9 @@ class ThreadCoordinator(QObject):
         self.right.show_values(dict.fromkeys(self.right.fields, ""))
         self.records.clear()
         self.unread.clear()
+        self.pinned.clear()
+        self.elapsed.clear()
+        self.names.clear()
 
     def close_all(self, closing):
         self.stop()

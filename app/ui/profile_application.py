@@ -4,7 +4,7 @@ from app.ui.localization import ui_text
 import logging
 from time import monotonic
 
-from PySide6.QtCore import QEasingCurve, QEvent, QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, Qt, QThread, QTimer, Signal, Slot
 
 from app.runtime.cancellation import CancellationSource, TaskCancelled
 from app.state.storage import JsonStore
@@ -619,6 +619,9 @@ class ProfileApplication(QObject):
         if not self._detached and kind in {QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
                             QEvent.Type.Wheel, QEvent.Type.TouchBegin}:
             self.last_activity = monotonic()
+            if self.threads and (kind == QEvent.Type.MouseButtonPress or kind == QEvent.Type.KeyPress
+                                 and event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter}):
+                self.threads.left.note_input()
         return False
 
     def check_idle(self, *, now=None):

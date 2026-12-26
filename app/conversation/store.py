@@ -1569,11 +1569,15 @@ class ConversationStore:
             raise ValueError("Invalid conversation title.")
         # Keep a protected archive read and update in one session operation.
         operation = self.path.session.operation() if isinstance(self.path, PersonalPath) else nullcontext()
-        with self._lock, self.attachment_store.protect_drafts(), operation:
+        with self._lock, self.attachment_store.protect_drafts(), operation as vault:
             active = session_id == self.session_id
             path = self.path if active else self._archive_path(session_id)
             if not path.is_file() or isinstance(path, Path) and path.is_symlink():
                 return False
+            if not active and isinstance(path, PersonalPath):
+                # Unrecovered evidence is bound to this exact revision of the closed conversation.
+                if vault.record_exists((path / "pending_evidence_v1").key):
+                    return False
             signature = self._saved_signature if active else self._archive_signature(path)
             chat = self._conversation if active else self._read_archive(path)
             if chat.conversation_id != session_id:
@@ -1611,11 +1615,27 @@ class ConversationStore:
                 for message in document.messages if message.role == "user"), "New conversation"),
             "updated_at": document.updated_at}
 
+    @staticmethod
+    def _awaits_answer(messages, start):
+        """Whether the latest reply is a question form, by the same rules that show it in the composer."""
+        def field(message, name):
+            return message.get(name) if isinstance(message, dict) else getattr(message, name)
+
+        if len(messages) <= (start or 0):
+            return False
+        latest = messages[-1]
+        if field(latest, "role") != "assistant" or not field(latest, "question_batch") or field(latest, "stopped"):
+            return False
+        request = next((field(message, "content") for message in reversed(messages)
+                        if field(message, "role") == "user"), None)
+        return not isinstance(request, str) or question_forms_allowed(request)
+
     @classmethod
     def _thread_summary(cls, document):
         last = document.turns[-1] if document.turns else None
         return {**cls._session_summary(document), "named": bool(document.title), "directory": document.working_directory,
                 "empty": not (document.messages or document.turns or document.title),
+                "question": cls._awaits_answer(document.messages, document.workspace_context_start),
                 "activity_at": document.messages[-1].timestamp if document.messages else document.created_at,
                 "status": str(last.outcome.status) if last and last.outcome else ("interrupted" if last else "idle")}
 
@@ -1683,6 +1703,9 @@ class ConversationStore:
         outcome = last.get("outcome") if isinstance(last, dict) else None
         status = outcome.get("status") if isinstance(outcome, dict) else ("interrupted" if last else "idle")
         summary["status"] = status if isinstance(status, str) else "unavailable"
+        start = value.get("workspace_context_start")
+        summary["question"] = (all(isinstance(message, dict) for message in messages)
+                               and cls._awaits_answer(messages, start if isinstance(start, int) else 0))
         if header.title:
             return summary
         for message in value["messages"]:
