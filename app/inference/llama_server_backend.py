@@ -634,21 +634,37 @@ def _llama_server_function_tools(
     tools = native_function_tools(definitions)
     for tool in tools:
         parameters = tool["function"]["parameters"]
-        tool["function"]["parameters"] = _server_schema_node(parameters)
+        tool["function"]["parameters"] = _server_schema_node(parameters, parameters.get("$defs", {}))
     return tools
 
 
-def _server_schema_node(value: Any, *, properties: bool = False) -> Any:
+def _server_schema_node(value: Any, shared: dict[str, Any], *, properties: bool = False,
+                        resolving: tuple[str, ...] = ()) -> Any:
     if isinstance(value, list):
-        return [_server_schema_node(item) for item in value]
+        return [_server_schema_node(item, shared, resolving=resolving) for item in value]
     if not isinstance(value, dict):
         return deepcopy(value)
+    if not properties and "$ref" in value:
+        # Pydantic shares nested models through local references. The server
+        # grammar receives each one in place.
+        reference = value["$ref"]
+        name = reference.removeprefix("#/$defs/") if isinstance(reference, str) else ""
+        if name not in shared or reference != "#/$defs/" + name or name in resolving:
+            raise ValueError("llama-server requires acyclic local JSON-schema references.")
+        value = {**shared[name], **{key: item for key, item in value.items() if key != "$ref"}}
+        resolving = (*resolving, name)
+        if "$ref" in value:
+            return _server_schema_node(value, shared, resolving=resolving)
     projected: dict[str, Any] = {}
     for key, item in value.items():
+        if not properties and key == "$defs":
+            continue  # Every use was resolved in place.
         if not properties and key in {
             "title",
             "minLength",
             "maxLength",
+            "minItems",
+            "maxItems",
             "minimum",
             "maximum",
             "exclusiveMinimum",
@@ -674,7 +690,9 @@ def _server_schema_node(value: Any, *, properties: bool = False) -> Any:
             )
         projected[key] = _server_schema_node(
             item,
+            shared,
             properties=not properties and key == "properties",
+            resolving=resolving,
         )
     return projected
 

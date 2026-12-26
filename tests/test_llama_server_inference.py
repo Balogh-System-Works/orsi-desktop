@@ -185,6 +185,60 @@ def test_server_schema_projection_drops_only_unsupported_validation_hints():
     assert constrained.input_schema["properties"]["cursor"]["default"] is None
 
 
+def test_shared_models_are_resolved_in_place_for_the_server_grammar():
+    shared = definition().model_copy(update={"input_schema": {
+        "type": "object",
+        "$defs": {"Edit": {"title": "Edit", "type": "object", "additionalProperties": False,
+                            "properties": {"text": {"type": "string", "maxLength": 9}}, "required": ["text"]}},
+        "properties": {"edits": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"$ref": "#/$defs/Edit"}},
+                       "one": {"$ref": "#/$defs/Edit", "description": "A single edit."}},
+        "required": ["edits"],
+        "additionalProperties": False,
+    }})
+    edit = {"type": "object", "additionalProperties": False,
+            "properties": {"text": {"type": "string"}}, "required": ["text"]}
+
+    parameters = _llama_server_function_tools((shared,))[0]["function"]["parameters"]
+
+    assert parameters["properties"] == {
+        "edits": {"type": "array", "items": edit}, "one": {**edit, "description": "A single edit."}}
+    assert "$defs" not in parameters and "$defs" in shared.input_schema
+
+
+@pytest.mark.parametrize("schema", [
+    {"$ref": "https://example.test/schema"},
+    {"$ref": "#/$defs/Missing"},
+    {"$ref": "#/$defs/Loop"},
+    {"type": "object", "patternProperties": {}},
+])
+def test_unresolvable_or_unknown_schema_is_rejected_instead_of_weakened(schema):
+    unsupported = definition().model_copy(update={"input_schema": {
+        "type": "object", "$defs": {"Loop": {"type": "array", "items": {"$ref": "#/$defs/Loop"}}},
+        "properties": {"path": schema}, "required": ["path"], "additionalProperties": False}})
+    with pytest.raises(ValueError):
+        _llama_server_function_tools((unsupported,))
+
+
+def test_every_shipped_tool_is_accepted_by_the_local_server_projection(tmp_path):
+    from app.agent.bootstrap import build_agent_runtime
+    from app.settings.agent import load_agent_feature_config
+    from tests.support.engines import CancellableEngine
+
+    class Engine(CancellableEngine):
+        def respond(self, messages):
+            raise AssertionError("Only the tool catalog is inspected.")
+
+    config = load_agent_feature_config().model_copy(update={"full_local_read_enabled": False})
+    runtime = build_agent_runtime(Engine(), config=config, portable_root=tmp_path, state_directory=tmp_path / "state")
+    try:
+        definitions = runtime.registry.model_definitions()
+        assert {"filesystem.edit_text", "filesystem.write_text", "project.verify", "project.inspect"} <= {
+            item.name for item in definitions}
+        assert len(_llama_server_function_tools(definitions)) == len(definitions)
+    finally:
+        runtime.shutdown()
+
+
 def test_ordinary_conversation_with_advertised_tool_returns_zero_calls():
     engine, _requests = scripted_engine(
         [completion({"role": "assistant", "content": "Hello there."})]
