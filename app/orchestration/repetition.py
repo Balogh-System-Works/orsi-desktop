@@ -10,6 +10,7 @@ from pathlib import Path, PureWindowsPath
 import re
 
 from app.agent.feedback import call_fingerprint
+from app.agent.prerequisite_retries import repetition_fingerprint
 from app.capabilities.contracts import CapabilityArgumentError
 
 _UNKNOWN = object()
@@ -142,3 +143,71 @@ class CommandReplayGuard:
             self.commands[fingerprint or call_fingerprint(call)] = (root, len(self.changes), self._revision)
         elif name in {"project.verify", "project.inspect", "shell.run"} and not is_shell_observation(call):
             self.commands.pop(fingerprint or call_fingerprint(call), None)
+
+
+REPEATED_FAILURE_GUIDANCE = (
+    "The same tool call has now failed repeatedly in the same way, and nothing relevant changed in between. "
+    "Do not submit it again. Use a different approach based on the reported error, or tell the user what is blocking the task. "
+    "To wait for something, use one command that waits until it is ready.")
+
+
+def failure_reason(call, result):
+    """Name a failed call or a finished command or check that did not succeed, otherwise None."""
+    if not result.success:
+        return result.error.code.value.replace("_", " ")
+    output = result.output or {}
+    if call.capability in {"project.verify", "project.inspect"}:
+        return "check did not pass" if output.get("passed") is False else None
+    if call.capability != "shell.run" or is_shell_observation(call) or output.get("command_succeeded") is not False:
+        return None
+    # Output is left out: test runners print a new duration on every run.
+    if output.get("stop_reason") not in {None, "exited"}:
+        return str(output["stop_reason"]).replace("_", " ")
+    code = output.get("exit_code")
+    return f"exit code {code}" if type(code) is int and code != 0 else None
+
+
+class FailedCallGuard:
+    """Bound a call that keeps failing the same way while nothing changes.
+
+    Every proposal still runs normally. After ``allowed`` failures the model is
+    told to change its approach, and a turn ends at ``stop_at``. Reads never
+    renew the allowance. A successful operation the turn has not performed
+    before does, because the failed call may then have a different outcome.
+    Rebuild the counts from settled receipts after a restart.
+    """
+    STOP_FACTOR = 3
+
+    def __init__(self, allowed):
+        self.allowed = allowed
+        self.stop_at = allowed * self.STOP_FACTOR
+        self._failures = {}
+        self._effects = set()
+        self._rejection = (None, 0)
+
+    def observe(self, call, result, *, step, changes_state):
+        """Return how often this call has failed, or 0 when it does not count again."""
+        self._rejection = (None, 0)
+        if result.is_undispatched_refusal:
+            return 0
+        fingerprint = repetition_fingerprint(call)
+        reason = failure_reason(call, result)
+        if reason is None:
+            if changes_state and not is_shell_observation(call) and fingerprint not in self._effects:
+                self._effects.add(fingerprint)
+                self._failures.clear()
+            else:
+                self._failures = {key: value for key, value in self._failures.items() if key[0] != fingerprint}
+            return 0
+        key = fingerprint, reason
+        count, last_step = self._failures.get(key, (0, None))
+        if last_step == step:
+            return 0  # Duplicates in one reply came before the model saw any failure.
+        self._failures[key] = count + 1, step
+        return count + 1
+
+    def reject(self, *key):
+        """Count consecutive proposals refused for the same reason before any tool ran."""
+        count = self._rejection[1] + 1 if self._rejection[0] == key else 1
+        self._rejection = key, count
+        return count

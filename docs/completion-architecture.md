@@ -121,6 +121,7 @@ Line numbers are from the commit that added this document.
 | Completion report, `runtime.py:987-1006` | No. Adds notes | One per run | The only verification decision |
 | Denied restoration, `task_outcome.py:32`, `runtime.py:988` | Ends `unfinished`, reply kept | No | An approval boundary, not a check |
 | Tool or format errors, `runtime.py:967` | Stops at the consecutive limit | Yes, to correct the call | Applies to malformed tool calls |
+| Repeated failures, `repetition.py` | Stops as `repeated_call`, results kept | Yes, until the limit | Added later. See below |
 | Transport and context retry, `runtime.py:533` | No | Yes, bounded | Provider faults only |
 | Continuation guard, `runtime.py:549` | Can stop a referenced-skill run | No | Unchanged |
 | Inspection argument repair, `runtime.py:1227` | No | Adds advice to the next normal request | One hint |
@@ -129,6 +130,25 @@ Line numbers are from the commit that added this document.
 | `_settled_partial_text`, `orchestrator.py:168` | Adds "Task unfinished" to `unfinished` runs | No | Now reached only through a denied restoration and old records |
 | Grounded text and question forms, `orchestrator.py:926-930`, `:1252` | Can format or correct a reply about a file read | No | Unchanged |
 | `observe_goal`, `goals.py:91` | No | No | Still marks metadata stale. Saved histories depend on these exact rules |
+
+### Repeated failures
+
+A call counts as failed when the tool returns an error, a command ends with a
+nonzero exit code or times out, or a project check does not pass. Failures count
+together when the call and the kind of failure are the same.
+
+- After `max_identical_calls` failures (2 as shipped) the model is told once to
+  change its approach.
+- After three times that number (6 as shipped) the turn ends as `repeated_call`.
+  Every settled result is kept, and a new message starts a new count.
+- A successful change or command that this turn has not run before resets the
+  count. Reads, status checks and repeats of the same change do not.
+- Tool calls and edit batches refused before anything ran stop after the same
+  number of refusals in a row for the same reason.
+
+Successful calls may repeat without a limit. A command that polls for something
+by failing until it is ready can reach this limit. Waiting inside one command
+does not.
 
 ## How other agents handle this
 

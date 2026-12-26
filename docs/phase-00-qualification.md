@@ -90,9 +90,10 @@ product owner asked for these leftovers to be removed:
 
 ## Findings not changed here
 
-- `max_identical_calls` is configurable but unused, and the shipped step limits
-  are empty. A model that repeats a failing call stops only at the
-  conversation-size limit.
+- `max_identical_calls` was configurable but unused, and the shipped step limits
+  are empty. A model that repeated a failing call stopped only at the
+  conversation-size limit. Changed after this qualification: see
+  [Repeated failures](completion-architecture.md#repeated-failures).
 - `project_verification.py` can replace an accurate inspection result with a
   general failure when Windows still holds a file in its temporary folder.
   Seen only under heavy load.

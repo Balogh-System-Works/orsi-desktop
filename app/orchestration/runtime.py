@@ -23,6 +23,7 @@ from app.agent.verification_summary import verification_summary
 from app.agent.inspection_images import (inspection_guidance, inspection_image_message,
                                          submitted_inspections, without_inspection_pixels)
 from app.capabilities.contracts import PermissionClass, CapabilityErrorCode, CapabilityFailure
+from app.capabilities.registry import CapabilityLookupError
 from app.inference.attachments import AttachmentError, has_attachments
 from app.inference.cloud_errors import CLOUD_ACCESS_DENIED, CLOUD_INPUT_BLOCKED, CloudErrorCode
 from app.inference.local_images import has_image_inputs
@@ -37,6 +38,7 @@ from app.runtime.cancellation import CancellationSource, CancellationToken, Link
 from app.security.host_access import HostReadScope
 from app.orchestration.store import RunStore, RunStateUnavailable, UnresolvedToolWork, command_identity
 from app.orchestration.provider_turn import ProviderTurn, ProviderTurnFailure
+from app.orchestration.repetition import REPEATED_FAILURE_GUIDANCE, FailedCallGuard, failure_reason
 from app.orchestration.inspection import (DOCUMENT_GUIDANCE, INSPECTION_REPAIR_GUIDANCE,
                                           document_followup, needs_inspection_repair)
 from app.orchestration.task_outcome import unresolved_denied_reversal
@@ -74,7 +76,7 @@ _REPLY_TRANSPORT_LOSSES = {"stream_connection", "stream_timeout", "stream_ended"
 _REPLY_CONTEXT_REJECTIONS = {"context_overflow", "provider_context_overflow"}
 _CHECK_CAPABILITIES = PARALLEL_READ_CAPABILITIES | {"project.verify", "project.inspect", "project.assess"}
 _LOST_FOLLOW_UPS = {AgentRunStatus.MODEL_UNAVAILABLE, AgentRunStatus.TIMED_OUT, AgentRunStatus.CONTEXT_LIMIT,
-                    AgentRunStatus.TRANSCRIPT_LIMIT, AgentRunStatus.PROTOCOL_FAILURE_LIMIT}
+                    AgentRunStatus.TRANSCRIPT_LIMIT, AgentRunStatus.PROTOCOL_FAILURE_LIMIT, AgentRunStatus.REPEATED_CALL}
 
 
 class AgentRuntime(ToolHost):
@@ -338,6 +340,26 @@ class AgentRuntime(ToolHost):
         transport_retry_used = context_retry_used = force_context_compaction = False
         reconnect_attempts = None
         edit_progress = EditProgressTracker()
+        failed_calls = FailedCallGuard(self.limits.max_identical_calls)
+        repeated_failure = None
+
+        def observe_repetition(operation, tool_result, step):
+            """Return guidance for a call that keeps failing, and record when it must stop."""
+            nonlocal repeated_failure
+            try:
+                changes_state = self.registry.resolve(operation.capability).permission != PermissionClass.READ
+            except CapabilityLookupError:
+                changes_state = False
+            count = failed_calls.observe(operation, tool_result, step=step, changes_state=changes_state)
+            if count >= failed_calls.stop_at:
+                repeated_failure = operation.capability, count, failure_reason(operation, tool_result)
+            return [{"role": "system", "content": REPEATED_FAILURE_GUIDANCE}] if count == failed_calls.allowed else []
+
+        def stop_repeated_failure():
+            capability, count, reason = repeated_failure
+            return result(AgentRunStatus.REPEATED_CALL,
+                f"The same {capability} call failed {count} times ({reason}) with no relevant "
+                "change in between. The task was stopped to avoid more requests. Settled results are preserved.")
 
         def record_tool_correction(tool_result):
             nonlocal semantic_corrections
@@ -424,6 +446,8 @@ class AgentRuntime(ToolHost):
                     tool_batch += 1
                     prior_message_id = item.provider_message_id
                 edit_progress.observe(operation, item.result, step=tool_batch)
+                observe_repetition(operation, item.result, tool_batch)
+            repeated_failure = None  # Only a new failure can end the resumed turn.
             started -= p["elapsed_seconds"]
             if deadline._deadline is not None:
                 deadline._deadline -= p["elapsed_seconds"]
@@ -977,6 +1001,11 @@ class AgentRuntime(ToolHost):
                             return result(AgentRunStatus.PROTOCOL_FAILURE_LIMIT,
                                 f"The model returned {consecutive_format_failures} consecutive invalid tool responses. "
                                 f"The latest rejection was {reason}{scope}.")
+                    if failed_calls.reject(code, failure.capability) >= failed_calls.stop_at:
+                        return result(AgentRunStatus.REPEATED_CALL,
+                            f"The model's tool calls were rejected {failed_calls.stop_at} times in a row for the same "
+                            f"reason ({code.value.replace('_', ' ')}). The task was stopped to avoid more requests. "
+                            "Settled results are preserved.")
                     transcript.append(protocol_feedback(code, capabilities=affected))
                     if bounded_level:
                         set_generation_bounds(bounded_level)
@@ -1035,6 +1064,11 @@ class AgentRuntime(ToolHost):
                                 "This rejected proposal does not verify current file contents or task completion; "
                                 "read current source before claiming the requested text is already present.")
                         report_activity(activity_observer, f"Edit batch rejected ({reason}).")
+                        if failed_calls.reject("edit_batch", reason) >= failed_calls.stop_at:
+                            return result(AgentRunStatus.REPEATED_CALL,
+                                f"The model's edit batches were rejected {failed_calls.stop_at} times in a row for the "
+                                f"same reason ({reason.replace('_', ' ')}). The task was stopped to avoid more requests. "
+                                "Settled results are preserved.")
                         transcript.append({"role": "system", "content":
                             f"The last edit batch was rejected ({reason}). None of its calls executed. "
                             f"{rule} Submit a corrected batch or one edit for the remaining work. "
@@ -1167,6 +1201,9 @@ class AgentRuntime(ToolHost):
                             edit_observation = edit_progress.observe(operation, outcome.result, step=requests)
                             if edit_observation.feedback:
                                 supplements.append({"role": "system", "content": edit_observation.feedback})
+                            advice = observe_repetition(operation, outcome.result, requests)
+                            # Specific edit advice already covers this failure.
+                            supplements.extend([] if edit_observation.feedback else advice)
                         elif not batch_persistence:
                             store.stop_tool(node_id)
                         if outcome.stop_status is not None and read_stop is None:
@@ -1190,6 +1227,8 @@ class AgentRuntime(ToolHost):
                         f"phase totals: {phase_summary}")
                     if read_stop is not None:
                         return result(*read_stop)
+                    if repeated_failure is not None:
+                        return stop_repeated_failure()
                     transcript.extend(supplements)
                     continue
                 for index, (call, operation, node_id) in enumerate(
@@ -1224,6 +1263,9 @@ class AgentRuntime(ToolHost):
                         edit_observation = edit_progress.observe(operation, outcome.result, step=requests)
                         if edit_observation.feedback:
                             supplements.append({"role": "system", "content": edit_observation.feedback})
+                        advice = observe_repetition(operation, outcome.result, requests)
+                        # Specific edit advice already covers this failure.
+                        supplements.extend([] if edit_observation.feedback else advice)
                         transcript.append(model_capability_result_message(call,outcome.result.model_dump(mode="json"),
                             provider_message_id=message_id))
                         if call.capability == "project.inspect":
@@ -1267,6 +1309,8 @@ class AgentRuntime(ToolHost):
                                 "Preserve successful edits and do not repeat them. Report any work that remains blocked."})
                             report_activity(activity_observer, "Refreshing source for the remaining edits…")
                         break
+                if repeated_failure is not None:
+                    return stop_repeated_failure()
                 reminder = document_followup(settled[batch_start:], advertised, document_signals)
                 if reminder:
                     supplements.append({"role": "system", "content": reminder})
