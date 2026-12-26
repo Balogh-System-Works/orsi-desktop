@@ -21,6 +21,7 @@ def test_generation_reopen_and_viewer_edit_with_agent_enabled(presentation_app, 
     payload = image_payload(count=2)
     payload["output"][1]["result"] = base64.b64encode(image_bytes("green", 640, 480)).decode()
     engine, _, first_bodies, _ = native_sdk(payloads=[payload])
+    engine.set_saved_api_key("fake-never-live", "saved-key-1")  # The same saved account after a restart.
     runtime = build_agent_runtime(engine, config=AgentFeatureConfig(filesystem_stat_enabled=True),
                                   portable_root=tmp_path, state_directory=tmp_path / "state")
     first = ConversationService(engine, ConversationStore(tmp_path / "chat.json"),
@@ -37,6 +38,7 @@ def test_generation_reopen_and_viewer_edit_with_agent_enabled(presentation_app, 
         first.shutdown()
 
     engine, _, bodies, _ = native_sdk(payloads=[image_payload()])
+    engine.set_saved_api_key("fake-never-live", "saved-key-1")
     hybrid = HybridInferenceEngine(local=None, cloud=engine, default_mode="cloud", fallback_to_local=False)
     runtime = build_agent_runtime(hybrid, config=AgentFeatureConfig(filesystem_stat_enabled=True),
                                   portable_root=tmp_path, state_directory=tmp_path / "state")
@@ -100,6 +102,7 @@ def test_application_restart_starts_empty_and_archives_generated_image_chat(pres
         agent_config_override=AgentFeatureConfig(filesystem_stat_enabled=True),
         skill_registry_override=SkillRegistry(global_root=tmp_path / "skills"))
     assert error is None and service is not None
+    service.titles = None  # Thread titles are separate requests. This fixture scripts only the image reply.
     window = None
     try:
         assert service.store.session_id != session_id
@@ -117,15 +120,17 @@ def test_application_restart_starts_empty_and_archives_generated_image_chat(pres
         assert not window.chat._messages and window.startup_greeting.isVisible()
         window.attachment_tray.add_references(original)
         wait_for(lambda: window.attachment_tray.ready)
-        window.input.setPlainText("Make the background darker")
+        window.input.setPlainText("Make the background of this image darker")
         window.submit()
         wait_for(lambda: len(bodies) == 1 and window.thread is None)
-        assert service.store.visible_messages()[-2].attachments == original
+        # The new chat owns its copy; the pixels are those of the archived image.
+        attached, = service.store.visible_messages()[-2].attachments
+        assert attached.sha256 == original[0].sha256 and attached.id != original[0].id
         assert service.store.visible_messages()[-1].generated_images
         assert inputs(bodies[0], "input_image")
         window.create_new_session()
         wait_for(lambda: window.thread is None)
-        assert not service.store.visible_messages()
+        assert window._pending_new_chat and not window.chat._messages  # Created when its first message is sent.
     finally:
         if window is not None:
             window.close()
@@ -188,6 +193,7 @@ def test_editorial_photograph_request_uses_images_with_agent_enabled(native_sdk,
 def test_visual_creation_requests_generate_through_composer(
         presentation_app, native_sdk, tmp_path, monkeypatch, prompt, skill_name):
     engine, _, bodies, _ = native_sdk(payloads=[image_payload()])
+    engine.set_saved_api_key("fake-never-live", "saved-key-1")
     hybrid = HybridInferenceEngine(local=None, cloud=engine, default_mode="cloud", fallback_to_local=False)
     runtime = build_agent_runtime(hybrid, config=AgentFeatureConfig(filesystem_stat_enabled=True),
                                   portable_root=tmp_path, state_directory=tmp_path / "state")

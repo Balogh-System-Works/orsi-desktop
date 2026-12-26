@@ -50,7 +50,7 @@ def test_approved_edit_then_model_failure_is_known_to_next_turn_without_replay(t
     service, approvals = edit_service(tmp_path, [edit_call(target), InferenceUnavailable("provider disconnected"),
                                                ModelResponse.text("The edit already succeeded.")])
     try:
-        with pytest.raises(RuntimeError, match="provider disconnected"):
+        with pytest.raises(RuntimeError, match="model request stopped: provider"):
             service.run("Edit the text file")
         assert target.read_bytes() == b"new\r\nkeep\r\n"
         assert len(approvals) == 1 and service.approval_status(approvals[0].approval_id) == "consumed"
@@ -93,18 +93,19 @@ def test_approved_edit_then_model_failure_is_known_to_next_turn_without_replay(t
 
 @pytest.mark.parametrize("later, expected", [
     (InferenceUnavailable("offline"), AgentRunStatus.MODEL_UNAVAILABLE),
-    (RuntimeError("model failure"), AgentRunStatus.INTERNAL_FAILURE),
-    (ModelResponse.failure(ModelProtocolFailureCode.OUTPUT_TRUNCATED, "cut off"), AgentRunStatus.INCOMPLETE),
+    (RuntimeError("model failure"), AgentRunStatus.MODEL_UNAVAILABLE),
+    (ModelResponse.failure(ModelProtocolFailureCode.OUTPUT_TRUNCATED, "cut off"), AgentRunStatus.PROTOCOL_FAILURE_LIMIT),
 ])
 def test_runtime_retains_settled_result_on_later_model_stop(tmp_path, later, expected):
-    runtime, model, capability, journal, _ = build_runtime(tmp_path, [capability_call(1), later])
+    # A rejected response gets one correction request before the run stops.
+    runtime, model, capability, journal, _ = build_runtime(tmp_path, [capability_call(1), later, later])
     observed = []
     try:
         result = runtime.run([{"role": "user", "content": "Run a call"}], session_id="session", turn_id="turn",
             portable_root=tmp_path, allowed_read_roots=(tmp_path,), settled_observer=observed.append)
         assert result.status == expected and len(result.settled_calls) == len(observed) == 1
         assert result.settled_calls[0].result.success and capability.values == ["hello"]
-        assert journal.records[0].state == CallLifecycleState.COMPLETED
+        assert not journal.records  # Reads have no crash-journal entry. Their receipt is the settled call.
     finally:
         runtime.shutdown()
 
@@ -160,12 +161,12 @@ def test_later_batch_failure_cannot_discard_the_first_settled_call(tmp_path, mon
     try:
         result = runtime.run([{"role": "user", "content": "Run a batch"}], session_id="session", turn_id="turn",
             portable_root=tmp_path, allowed_read_roots=(tmp_path,),
-            result_observer=lambda calls, results: observed.extend(results))
-        assert result.status == AgentRunStatus.INTERNAL_FAILURE
-        assert capability.values == ["1"] and len(journal.records) == 1
-        assert result.settled_calls[0].result.success and len(observed) == 2
-        assert not result.settled_calls[1].result.success
-        assert len(result.settled_calls) == 2  # Third call was never started or invented.
+            settled_observer=observed.append)
+        assert result.status == AgentRunStatus.INTERNAL_FAILURE and result.message == "second call stopped"
+        assert capability.values == ["1"] and not journal.records
+        assert result.settled_calls[0].result.success
+        # The stopped call has no invented result, and the third never started.
+        assert len(result.settled_calls) == len(observed) == 1
     finally:
         runtime.shutdown()
 
@@ -187,19 +188,22 @@ def test_observer_failure_stops_continuation_but_result_remains_in_terminal_outc
 def test_history_write_gap_recovers_journal_success_and_never_replays_edit(tmp_path, monkeypatch):
     target = tmp_path / "note.txt"
     target.write_bytes(b"old")
-    service, approvals = edit_service(tmp_path, [edit_call(target), ModelResponse.text("unused")])
+    service, approvals = edit_service(tmp_path, [edit_call(target), ModelResponse.text("The edit is done."),
+                                               ModelResponse.text("must not run")])
     original_save = service.store._save_document
     def fail_save(path, document):
         raise PermissionError("injected history write failure")
     service.inference.before_request[0] = lambda *args: monkeypatch.setattr(service.store, "_save_document", fail_save)
     try:
-        with pytest.raises(RuntimeError, match="retained durably"):
+        with pytest.raises(RuntimeError, match="could not be saved. Review retained results"):
             service.run("Edit the text file")
         assert target.read_bytes() == b"new" and len(approvals) == 1
         assert any(item.get("result", {}).get("success") for item in service._agent_history)
         with pytest.raises(TurnHistoryError, match="retained safely"):
             service.run("Try again")
-        assert len(service.inference.requests) == 1
+        # The first turn finished its reply. The refused turn reached neither the model nor the file.
+        assert len(service.inference.requests) == 2 and len(approvals) == 1
+        assert target.read_bytes() == b"new"
         monkeypatch.setattr(service.store, "_save_document", original_save)
         service.shutdown()
         service, resumed_approvals = edit_service(tmp_path, [ModelResponse.text("The recovered edit succeeded.")])
@@ -229,9 +233,9 @@ def test_unknown_mutation_is_retained_and_blocks_further_changes_across_restart(
     monkeypatch.setattr(editor, "atomic_write_text_file", unknown)
     service, approvals = edit_service(tmp_path, [edit_call(target), edit_call(target)])
     try:
-        with pytest.raises(RuntimeError, match="(?i)review"):
-            service.run("Edit the text file")
+        assert "review" in service.run("Edit the text file").lower()
         turn = service.store.turns()[0]
+        assert turn.outcome.status == AgentRunStatus.ACTION_OUTCOME_UNKNOWN
         assert turn.settled_calls[0].result.error.code.value == "outcome_unknown"
         assert service.agent_runtime.executor.journal.review_required
         assert target.read_bytes() == b"new"
@@ -290,7 +294,7 @@ def test_reused_provider_id_across_service_turns_has_durable_message_scopes(tmp_
     try:
         service.run("Inspect one.txt")
         service.run("Inspect two.txt")
-        assert len(runtime.executor.journal.records) == 2
+        assert not runtime.executor.journal.records  # Reads are retained as settled calls.
         calls = [turn.settled_calls[0] for turn in store.turns()]
         assert calls[0].call.provider_call_id == calls[1].call.provider_call_id
         assert calls[0].provider_message_id != calls[1].provider_message_id
@@ -322,7 +326,9 @@ def test_chat_stopped_turn_is_durable_and_visible_to_next_turn(tmp_path, failure
                 service.run("Hello")
         assert ConversationStore(service.store.path).turns()[0].outcome.status == expected
         service.run("Continue")
-        assert any(expected.value in item["content"] for item in service.inference.calls[1])
+        # A stop the user asked for is replayed as the notice shown in the chat.
+        notice = "The response was stopped." if expected == AgentRunStatus.CANCELLED else expected.value
+        assert any(item["role"] == "assistant" and notice in item["content"] for item in service.inference.calls[1])
     finally:
         service.shutdown()
 
@@ -343,7 +349,7 @@ def test_restore_with_tools_disabled_keeps_edit_outcome_as_plain_context(tmp_pat
     target.write_bytes(b"old")
     service, _ = edit_service(tmp_path, [edit_call(target), InferenceUnavailable("offline")])
     try:
-        with pytest.raises(RuntimeError, match="offline"):
+        with pytest.raises(RuntimeError, match="model request stopped: provider"):
             service.run("Edit the text file")
         service.shutdown()
         model = RecordingInference()

@@ -269,7 +269,7 @@ def test_stale_review_uses_only_prefix_pixels_and_still_rejects_unrecorded_deliv
         assert restored.completion_review == review and not restored.completion_review_current
 
 
-def test_repeated_edit_without_changed_prerequisites_stops_before_dispatch_with_exact_reason(tmp_path,monkeypatch,recovery_runtime):
+def test_repeated_edit_without_changed_prerequisites_changes_the_file_only_once(tmp_path,monkeypatch,recovery_runtime):
     path = tmp_path/'App.tsx'; path.write_text('old')
     model,run = recovery_runtime
     monkeypatch.setattr(ProjectInspectCapability,'execute',lambda self,args,ctx: check(tmp_path,'unused')[1].output)
@@ -278,11 +278,13 @@ def test_repeated_edit_without_changed_prerequisites_stops_before_dispatch_with_
     def ground(messages,definitions):
         receipt = next(m['result']['call_id'] for m in messages if m.get('role')=='capability')
         model.responses = [edit(i,path,'old','new',repair_diagnosis=diagnosis(receipt)) for i in range(2,5)]
+        from app.inference.protocol import ModelResponse
+        model.responses.append(ModelResponse.text('The file was changed once.'))
     model.before_request[1] = ground
     outcome = run()
-    assert outcome.status == AgentRunStatus.REPEATED_CALL and path.read_text() == 'old'
-    assert len(outcome.settled_calls) == 3 and not model.responses
-    assert outcome.blocked_attempt.capability == 'filesystem.edit_text'
-    assert outcome.blocked_attempt.prerequisite_reason == 'source_read_required'
-    assert outcome.blocked_attempt.evidence_receipt == outcome.settled_calls[0].result.call_id
-    assert 'This call was not dispatched.' in outcome.partial_text
+    # An exact match can be edited once. Repeats find no match and never reach the file.
+    assert outcome.status == AgentRunStatus.COMPLETED and path.read_text() == 'new'
+    edits = [item.result for item in outcome.settled_calls[1:]]
+    assert [item.success for item in edits] == [True, False, False]
+    assert all(item.error.code.value == 'invalid_arguments' for item in edits[1:])
+    assert edits[2].metadata['edit_recovery'] == 'fresh_source_required'

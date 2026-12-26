@@ -115,8 +115,11 @@ def test_application_startup_explicitly_disables_automatic_skills(tmp_path, monk
         assert service.skill_selection.reason == "disabled"
         assert not local.router_requests and not cloud.router_requests
         backend = local if mode == "local" else cloud
-        assert len(backend.answer_requests) == 1
-        assert "\nACTIVE SKILL\n" not in backend.answer_requests[0][0][0]["content"]
+        # A local thread title is a separate tool-free request.
+        answers = [request for request, _ in backend.answer_requests
+                   if not request[0]["content"].startswith("Name a conversation")]
+        assert len(answers) == 1
+        assert "\nACTIVE SKILL\n" not in answers[0][0]["content"]
     finally:
         if service is not None:
             service.shutdown()

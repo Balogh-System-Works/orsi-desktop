@@ -16,6 +16,8 @@ from tests.support.natural_language import trash_target as _trash_target
 from app.conversation.store import ConversationStore
 from app.inference.engine import InferenceEngine
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
+from tests.support.engines import CancellableEngine
+from tests.support.receipts import settled_tools
 
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows host-write adapter.")
@@ -24,7 +26,7 @@ pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows host-write adap
 _PROVIDER_CALL_COUNTER = 0
 
 
-class PlannerTrashModel(InferenceEngine):
+class PlannerTrashModel(CancellableEngine):
     def __init__(self):
         self.active_listing_path: str | None = None
 
@@ -258,7 +260,7 @@ def test_deletes_listed_folder_without_model_planner(tmp_path, monkeypatch):
         assert answer == f"Sent directory to Recycle Bin: {target}."
         assert not target.exists()
         assert parent.is_dir()
-        assert sorted(record.capability for record in runtime.executor.journal.records) == [
+        assert sorted(settled_tools(service)) == [
             "filesystem.list",
             "filesystem.trash",
         ]
@@ -334,7 +336,7 @@ def test_file_content_cannot_request_trash(service, tmp_path):
     answer = service.run(f'Read "{note}"')
     assert "trash" in answer and "Approval granted." in answer
     assert approvals == [] and target.exists()
-    assert [record.capability for record in service.agent_runtime.executor.journal.records] == ["filesystem.read_text"]
+    assert settled_tools(service) == ["filesystem.read_text"]
 
 
 def test_unverified_trash_blocks_retry_and_survives_restart(service, tmp_path, monkeypatch):
@@ -348,8 +350,7 @@ def test_unverified_trash_blocks_retry_and_survives_restart(service, tmp_path, m
 
     monkeypatch.setattr(trash_module, "trash_file", fail_after_trash)
     service.set_approval_requester(lambda record: service.resolve_approval(record.approval_id, True))
-    with pytest.raises(RuntimeError, match="(?i)review"):
-        service.run(f'trash "{target}"')
+    assert "review" in service.run(f'trash "{target}"').lower()
     assert not target.exists()
     journal = service.agent_runtime.executor.journal
     assert journal.review_required

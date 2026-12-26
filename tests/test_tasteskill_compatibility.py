@@ -8,9 +8,9 @@ import pytest
 
 from app.conversation.orchestrator import ConversationService
 from app.conversation.store import ConversationStore
-from app.inference.engine import InferenceEngine
 from app.runtime.skills import SkillInstaller, SkillRegistry, SkillActivationError, with_active_skill, parse_skill
 from tests.fixtures.tasteskill_cases import FRONTEND_TASKS
+from tests.support.engines import CancellableEngine
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "tasteskill"
@@ -54,7 +54,7 @@ def test_pinned_bundle_installs_reinstalls_and_removes_without_resources(tmp_pat
     installer.storage_root.rename(tmp_path / "handles-released")
 
 
-class BoundedBackend(InferenceEngine):
+class BoundedBackend(CancellableEngine):
     context_length = 16384
     max_response_tokens = 4096
 
@@ -92,18 +92,3 @@ def test_large_upstream_skill_is_dropped_automatically_and_rejected_explicitly(t
         assert len(backend.requests) == before
     finally:
         service.shutdown()
-
-
-@pytest.mark.parametrize("mode_fields", [
-    {"routing_passed": False, "automatic_frontend_passed": False},
-    {"tool_catalog_unchanged": True, "smaller_skill_tool_probe_passed": True},
-])
-def test_live_audit_report_supports_both_modes_without_raw_content(mode_fields, capsys):
-    from tests.tasteskill_live_validation import print_summary
-    report = {"qualification_passed": False, "owned_server_exited": True,
-              "raw_reply": "PRIVATE", "raw_skill_body": "PRIVATE", **mode_fields}
-    print_summary(report)
-    output = capsys.readouterr().out
-    result = json.loads(output)
-    assert result == {key: value for key, value in report.items() if not key.startswith("raw_")}
-    assert "PRIVATE" not in output

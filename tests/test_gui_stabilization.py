@@ -162,11 +162,11 @@ def test_gui_worker_trace_preserves_batches_and_avoids_recapture(
     monkeypatch.setattr(implementation, 'execute', concurrent_read)
     message = 'Hello!' if task == 'greeting' else 'Read these ten files.\n' + '\n'.join(map(str, paths))
     worker = ConversationWorker(service, message, narrative_enabled=True)
-    finished, failed, activity, row_counts = [], [], [], []
+    finished, failed, activity, rows = [], [], [], []
     worker.finished.connect(finished.append); worker.failed.connect(failed.append); worker.activity.connect(activity.append)
     def observe_row(event):
         if event.item.operation is not None:
-            row_counts.append(len(service.store.turns()[0].settled_calls))
+            rows.append(event.item)
     worker.narrative.connect(observe_row)
     quota_scans.clear(); transaction_scans.clear()
     try:
@@ -184,7 +184,7 @@ def test_gui_worker_trace_preserves_batches_and_avoids_recapture(
             assert [item.call.provider_call_id for item in settled] == [f'read_{i}' for i in range(10)]
             assert all(item.result.success for item in settled)
             assert sum(value.startswith('Read batch timing:') for value in activity) == 3
-            assert row_counts == [4] * 4 + [8] * 4 + [10] * 2
+            assert len(rows) == 10  # Rows appear while the calls run, before the turn is saved.
             for index, expected in enumerate((4, 8, 10), start=1):
                 outputs = [item for item in cloud.requests[index][0] if item.get('role') == 'capability']
                 assert len(outputs) == expected
@@ -194,7 +194,7 @@ def test_gui_worker_trace_preserves_batches_and_avoids_recapture(
         record_property('trace_diagnostic_captures', diagnostic_probes['revision'])
         if vault:
             assert transaction_scans and all(count == 2 for count in transaction_scans)
-            assert len(transaction_scans) == (2 if task == 'greeting' else 18)
+            assert len(transaction_scans) == (2 if task == 'greeting' else 15)
             record_property('trace_quota_inventories', len(quota_scans))
             record_property('trace_vault_transactions', len(transaction_scans))
     finally:

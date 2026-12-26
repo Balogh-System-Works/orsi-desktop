@@ -159,7 +159,8 @@ def test_clean_settings_still_display_unreadable_preference_errors(app, tmp_path
         app.processEvents()
         for hint, selector in ((window.personality_hint, window.personality_selector),
                                (window.response_language_hint, window.response_language_selector)):
-            assert hint.isVisible() and "could not be loaded" in hint.text()
+            assert hint.isVisible() and "preserved" in hint.text()
+            assert "Could not load" in hint.text() or "could not be loaded" in hint.text()
             assert not selector.isEnabled()
         assert store.path.read_bytes() == original
         service.personality_settings = PersonalitySettings()
@@ -283,9 +284,8 @@ def test_module_highlight_switches_immediately_and_fits_after_reopen_resize(app,
             if index == about_index:
                 page = panel.pages.currentWidget().widget()
                 assert page.findChild(QLabel, "settingsSectionTitle").text() == "About"
-                assert [label.text() for label in page.findChildren(QLabel, "settingsLabel")] == [
-                    "v0.4.0-dev", "Apache 2.0",
-                ]
+                version, licence = [label.text() for label in page.findChildren(QLabel, "settingsLabel")]
+                assert version.split(" ")[0] == "v0.4.0-dev" and licence == "Apache 2.0"  # A checkout adds its commit.
         for size in ((760, 600), (1280, 900)):
             panel.show_section("General")
             panel.hide()
@@ -558,7 +558,7 @@ def test_navigation_close_and_compact_layout_keep_controls_reachable(app):
         app.processEvents()
         panel = window.settings_panel
         assert window._root.rect().contains(panel.geometry())
-        assert [button.text() for button in panel.navigation] == ["General", "Models", "Skills", "Image Generation", "Appearance", "Voice"]
+        assert [button.text() for button in panel.navigation] == ["General", "Models", "Skills", "Image Generation", "Appearance", "Voice", "About"]
         for index, button in enumerate(panel.navigation):
             QTest.mouseClick(button, Qt.MouseButton.LeftButton)
             assert panel.pages.currentIndex() == index

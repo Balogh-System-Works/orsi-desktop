@@ -11,12 +11,12 @@ from app.capabilities.filesystem_read_text import FilesystemReadTextCapability
 from app.conversation.orchestrator import ConversationService
 from app.conversation.recovery import recover_context_request
 from app.conversation.store import ConversationStore
-from app.inference.engine import InferenceEngine
 from app.inference.hybrid import HybridInferenceEngine
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
 from app.runtime.cancellation import CancellationSource
 from app.security.host_access import HostAccessPolicy
 from app.settings.agent import AgentFeatureConfig
+from tests.support.engines import CancellableEngine
 from tests.fixtures.source_reads import python_source_fixture
 
 
@@ -133,7 +133,7 @@ def test_source_read_preserves_existing_default_and_ceiling_contract():
     assert "max_bytes=65536 and max_lines=1000" in FilesystemReadTextCapability.description
 
 
-class GroundedEditModel(InferenceEngine):
+class GroundedEditModel(CancellableEngine):
     # These are adapter/approval checks, not a real local-model context qualification.
     context_length = 200000
     max_response_tokens = 4096
@@ -149,11 +149,10 @@ class GroundedEditModel(InferenceEngine):
     def respond_with_capabilities(self, messages, capabilities):
         self.requests.append(deepcopy(messages))
         self.counter += 1
-        latest = messages[-1]
-        if latest.get("role") != "capability":
+        # Recovery guidance follows the tool result it refers to, so plan from the latest result.
+        latest = next((message for message in reversed(messages) if message.get("role") == "capability"), None)
+        if latest is None:
             tool, arguments = "filesystem.read_text", {"path": str(self.target)}
-            if latest.get("content", "").startswith("The current request remains unfinished"):
-                arguments.update(max_bytes=65536, max_lines=1000)
         elif latest["result"]["capability"] == "filesystem.read_text":
             output = latest["result"]["output"]
             if not output["source_complete"]:

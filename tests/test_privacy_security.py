@@ -602,7 +602,9 @@ def test_delete_archive_cascades_run_nodes_and_handles_managed_backup_choice(tmp
                                 output={"text": SYNTHETIC_MARKER}, duration_ms=0))
     run.settle_tool(node_id, settled.result, evidence=settled)
     run.finish(result)
-    assert SYNTHETIC_MARKER.encode() in vault.read(run_path.key + "/nodes/0")
+    # A finished run packs its tool receipts into the run record.
+    assert SYNTHETIC_MARKER.encode() in vault.read(run_path.key)
+    assert not vault.record_exists(run_path.key + "/nodes/0")
     unrelated = "state/runs_v2/" + "0" * 64 + ".json"
     vault.put(unrelated, b"Unrelated audit fixture")
     store.new_session(preserve_history=True)
@@ -654,7 +656,7 @@ def test_real_conversation_run_stays_linked_or_is_removed_on_reset(tmp_path, mon
         root = f"state/runs_v2/{identity}.json"
         node = root + "/nodes/0"
         vault = manager.vault()
-        assert vault.record_exists(root) and vault.record_exists(node)
+        assert vault.record_exists(root) and not vault.record_exists(node)  # Packed into the run record.
         if not preserve_history:
             write_batch = vault.write_batch
 
@@ -668,11 +670,11 @@ def test_real_conversation_run_stays_linked_or_is_removed_on_reset(tmp_path, mon
                     service.new_session()
             assert vault.write_batch == write_batch
             assert history.turns()[0].turn_id == turn.turn_id
-            assert vault.record_exists(root) and vault.record_exists(node)
+            assert vault.record_exists(root)
         service.new_session(preserve_history=preserve_history)
         assert vault.record_exists(archive.key) is preserve_history
         assert vault.record_exists(root) is preserve_history
-        assert vault.record_exists(node) is preserve_history
+        assert not vault.record_exists(node)
         if preserve_history:
             archived_id = history._read_archive(archive).conversation_id
             service.restore_session(archived_id)

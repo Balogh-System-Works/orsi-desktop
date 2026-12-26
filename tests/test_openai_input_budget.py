@@ -61,7 +61,7 @@ def test_exact_cloud_input_boundary_and_safety_margin(monkeypatch, model_id):
 
 
 def test_real_local_cloud_mode_switch_restores_local_limits():
-    settings = load_cloud_config()
+    settings = load_cloud_config().model_copy(update={"default_model": "gpt-6-luna"})
     cloud = OpenAIResponsesInferenceEngine(settings)
     released = []
     local = LazyInferenceEngine(lambda: SimpleNamespace(context_length=16384, max_response_tokens=4096,

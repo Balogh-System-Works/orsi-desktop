@@ -10,7 +10,6 @@ import app.settings.agent as agent_config_module
 from app.agent.bootstrap import build_agent_runtime
 from app.settings.agent import AgentFeatureConfig, load_agent_feature_config
 from app.agent.runtime import AgentRuntime
-from app.execution.audit import CallLifecycleState
 from app.security.host_access import HostAccessPolicy, HostReadScope
 from app.conversation.orchestrator import ConversationService
 from tests.support.natural_language import (
@@ -21,6 +20,8 @@ from tests.support.natural_language import (
 from app.conversation.store import ConversationStore
 from app.inference.engine import InferenceEngine
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
+from tests.support.engines import CancellableEngine
+from tests.support.receipts import settled_calls, settled_tools
 
 
 pytestmark = pytest.mark.skipif(
@@ -29,7 +30,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-class DeterministicFindModel(InferenceEngine):
+class DeterministicFindModel(CancellableEngine):
     def __init__(self, conversation_response: str = "No tool needed."):
         self.conversation_response = conversation_response
         self.text_requests: list[list[dict]] = []
@@ -98,7 +99,7 @@ class ReluctantThereListingModel(DeterministicFindModel):
         return super().respond_with_capabilities(messages, capabilities)
 
 
-class PathClarifyingReadModel(InferenceEngine):
+class PathClarifyingReadModel(CancellableEngine):
     def __init__(self):
         self.requests: list[list[dict]] = []
         self.host_policy: HostAccessPolicy | None = None
@@ -114,11 +115,11 @@ class PathClarifyingReadModel(InferenceEngine):
         )
 
 
-class DirectExtensionlessReadModel(InferenceEngine):
-    def __init__(self, final_text: str | None = None):
+class DirectExtensionlessReadModel(CancellableEngine):
+    def __init__(self, final_text: str | None = None, path: str = "Desktop\\atiflix css"):
         self.requests: list[list[dict]] = []
         self.final_text = final_text
-        self.confirm_before_read = False
+        self.path = path
         self.host_policy: HostAccessPolicy | None = None
         self.next_call = 1
 
@@ -129,34 +130,12 @@ class DirectExtensionlessReadModel(InferenceEngine):
         del capabilities
         self.requests.append(messages)
         latest = messages[-1]
-        if self.confirm_before_read and latest.get("role") == "system" and "filesystem.read_text" in latest.get("content", ""):
-            return ModelResponse.text('I found the file "atiflix css.txt". Would you like to see the contents now?')
-        if latest.get("role") == "system" and "filesystem.list" in latest.get("content", ""):
-            return self._call("filesystem.list", {"path": "Desktop"})
-        if latest.get("role") == "system" and "filesystem.read_text" in latest.get("content", ""):
-            listing = next(
-                message["result"]["output"]
-                for message in reversed(messages)
-                if message.get("role") == "capability"
-                and message.get("capability") == "filesystem.list"
-            )
-            candidates = _disambiguated_file_candidates(
-                "atiflix css",
-                list(listing.get("entries") or []),
-            )
-            assert len(candidates) == 1
-            return self._call(
-                "filesystem.read_text",
-                {"path": str(Path(listing["path"]) / candidates[0])},
-            )
         if latest.get("role") == "capability":
             result = latest["result"]
-            if result.get("capability") == "filesystem.read_text" and result.get("success") is True:
-                if self.final_text is not None:
-                    return ModelResponse.text(self.final_text)
-                return ModelResponse.text(result["output"]["text"])
+            if result.get("success") is True:
+                return ModelResponse.text(self.final_text or result["output"]["text"])
             return ModelResponse.text("I could not find that file on your desktop.")
-        return self._call("filesystem.read_text", {"path": "Desktop\\atiflix css"})
+        return self._call("filesystem.read_text", {"path": self.path})
 
     def _call(self, capability: str, arguments: dict) -> ModelResponse:
         call_id = f"direct-extensionless-read-{self.next_call}"
@@ -172,7 +151,7 @@ class DirectExtensionlessReadModel(InferenceEngine):
         )
 
 
-class ReluctantFilenameDisambiguationModel(InferenceEngine):
+class ReluctantFilenameDisambiguationModel(CancellableEngine):
     def __init__(self):
         self.requests: list[list[dict]] = []
         self.host_policy: HostAccessPolicy | None = None
@@ -185,27 +164,6 @@ class ReluctantFilenameDisambiguationModel(InferenceEngine):
         del capabilities
         self.requests.append(messages)
         latest = messages[-1]
-        if latest.get("role") == "system" and "filesystem.list" in latest.get("content", ""):
-            pending = _pending_failed_file_lookup(messages)
-            assert pending is not None
-            directory, _requested_name = pending
-            return self._call("filesystem.list", {"path": directory})
-        if latest.get("role") == "system" and "filesystem.read_text" in latest.get("content", ""):
-            pending = _pending_failed_file_lookup(messages)
-            assert pending is not None
-            directory, requested_name = pending
-            listing = next(
-                message["result"]["output"]
-                for message in reversed(messages)
-                if message.get("role") == "capability"
-                and message.get("capability") == "filesystem.list"
-            )
-            candidates = _disambiguated_file_candidates(
-                requested_name,
-                list(listing.get("entries") or []),
-            )
-            assert len(candidates) == 1
-            return self._call("filesystem.read_text", {"path": str(Path(directory) / candidates[0])})
         if latest.get("role") == "capability":
             result = latest["result"]
             if result.get("capability") == "filesystem.read_text":
@@ -575,9 +533,9 @@ def test_desktop_folder_request_finds_actual_directory_without_model_tool_select
         assert str(lab.resolve()) in answer
         assert model.capability_requests
         assert model.text_requests == []
-        records = runtime.executor.journal.records
-        assert [record.capability for record in records] == ["filesystem.find"]
-        assert records[0].state == CallLifecycleState.COMPLETED
+        records = settled_calls(service)
+        assert settled_tools(service) == ["filesystem.find"]
+        assert records[0].result.success
     finally:
         service.shutdown()
 
@@ -599,9 +557,9 @@ def test_named_desktop_folder_listing_routes_to_directory_contents(tmp_path: Pat
         assert "PRIVATE ALPHA CONTENT" not in answer
         assert model.capability_requests
         assert model.text_requests == []
-        records = runtime.executor.journal.records
-        assert [record.capability for record in records] == ["filesystem.list"]
-        assert records[0].state == CallLifecycleState.COMPLETED
+        records = settled_calls(service)
+        assert settled_tools(service) == ["filesystem.list"]
+        assert records[0].result.success
     finally:
         service.shutdown()
 
@@ -632,7 +590,7 @@ def test_known_documents_listing_is_forced_without_model_tool_selection(
         assert "PRIVATE NOTES" not in answer
         assert model.capability_requests
         assert model.text_requests == []
-        assert [record.capability for record in runtime.executor.journal.records] == [
+        assert settled_tools(service) == [
             "filesystem.list"
         ]
     finally:
@@ -662,7 +620,7 @@ def test_whats_in_named_desktop_folder_lists_contents_in_one_turn(
         assert "PRIVATE NOTE CONTENT" not in answer
         assert model.capability_requests
         assert model.text_requests == []
-        assert [record.capability for record in runtime.executor.journal.records] == [
+        assert settled_tools(service) == [
             "filesystem.list"
         ]
     finally:
@@ -678,15 +636,15 @@ def test_ordinary_chat_keeps_catalog_and_respects_context_admission(tmp_path: Pa
     try:
         if context_limit == 4096:
             with pytest.raises(RuntimeError, match="cannot fit"):
-                service.run("hey")
+                service.run("Explain how tides work")
             assert service.store.turns()[-1].outcome.status.value == "context_limit"
             assert not service.context_budget().fits
             assert not model.capability_requests
         else:
-            assert service.run("hey") == "hello"
+            assert service.run("Explain how tides work") == "hello"
             assert service.estimated_context_tokens() < context_limit
             assert model.capability_requests
-        assert service._turn_capabilities("hey") == service.agent_capabilities
+        assert service._turn_capabilities("Explain how tides work") == service.agent_capabilities
         assert model.text_requests == []
     finally:
         service.shutdown()
@@ -706,7 +664,7 @@ def test_found_directory_remains_active_for_there_followup(tmp_path: Path):
         assert "followup.txt (file)" in answer
         assert model.capability_requests
         assert model.text_requests == []
-        capabilities = [record.capability for record in runtime.executor.journal.records]
+        capabilities = settled_tools(service)
         assert capabilities.count("filesystem.find") == 1
         assert capabilities.count("filesystem.list") == 1
     finally:
@@ -777,32 +735,7 @@ def test_persisted_prose_is_not_restored_as_a_synthetic_tool_result(tmp_path: Pa
 
         assert answer == "No tool needed."
         assert model.capability_requests
-        assert runtime.executor.journal.records == ()
-    finally:
-        service.shutdown()
-
-
-def test_model_confirmation_after_extensionless_lookup_is_preserved(
-    tmp_path: Path,
-):
-    model = DirectExtensionlessReadModel()
-    model.confirm_before_read = True
-    service, runtime, user_home, _policy = build_service(tmp_path, model)
-    desktop = user_home / "Desktop"
-    target = desktop / "atiflix css.txt"
-    desktop.mkdir()
-    target.write_text("REAL CSS CONTENT", encoding="utf-8")
-    try:
-        answer = service.run(
-            "i have a file on my desktop called atiflix can you read it please"
-        )
-
-        assert "Would you like to see the contents now?" in answer
-        assert model.requests
-        journaled_capabilities = [record.capability for record in runtime.executor.journal.records]
-        assert journaled_capabilities.count("filesystem.find") == 0
-        assert journaled_capabilities.count("filesystem.read_text") == 1
-        assert journaled_capabilities.count("filesystem.list") == 1
+        assert settled_tools(service) == []
     finally:
         service.shutdown()
 
@@ -886,7 +819,7 @@ def test_active_listing_there_followup_forces_listing_when_model_clarifies(tmp_p
 
         assert "specify a directory" in answer.casefold()
         assert len(model.capability_requests) > before_requests
-        assert [record.capability for record in runtime.executor.journal.records] == [
+        assert settled_tools(service) == [
             "filesystem.list",
         ]
         assert "atiflix css.txt" in first
@@ -905,7 +838,7 @@ def test_yes_after_found_directory_lists_active_directory(tmp_path: Path):
         answer = service.run("yes")
 
         assert "yes.txt (file)" in answer
-        capabilities = [record.capability for record in runtime.executor.journal.records]
+        capabilities = settled_tools(service)
         assert capabilities.count("filesystem.find") == 1
         assert capabilities.count("filesystem.list") == 1
     finally:
@@ -925,7 +858,7 @@ def test_downloads_file_request_finds_actual_file(tmp_path: Path):
         assert "file:" in answer
         assert str(target.resolve()) in answer
         assert "PRIVATE REPORT CONTENT" not in answer
-        assert [record.capability for record in runtime.executor.journal.records] == [
+        assert settled_tools(service) == [
             "filesystem.find"
         ]
     finally:
@@ -946,7 +879,7 @@ def test_named_desktop_file_read_recovers_when_model_asks_for_full_path(
 
         assert "full path" in answer.casefold()
         assert model.requests
-        assert runtime.executor.journal.records == ()
+        assert settled_tools(service) == []
     finally:
         service.shutdown()
 
@@ -964,7 +897,7 @@ def test_failed_desktop_file_lookup_disambiguates_single_obvious_match_then_read
         answer = service.run("there is a file on my desktop called atiflix css, can you read it?")
 
         assert "REAL CSS CONTENT" in answer
-        assert sorted(record.capability for record in runtime.executor.journal.records) == [
+        assert sorted(settled_tools(service)) == [
             "filesystem.find",
             "filesystem.list",
             "filesystem.read_text",
@@ -989,7 +922,7 @@ def test_failed_desktop_file_lookup_asks_when_disambiguation_is_ambiguous(
         lowered = answer.casefold()
         assert "multiple possible files" in lowered
         assert "report.md" in answer and "report.txt" in answer
-        assert sorted(record.capability for record in runtime.executor.journal.records) == [
+        assert sorted(settled_tools(service)) == [
             "filesystem.find",
             "filesystem.list",
         ]
@@ -998,7 +931,7 @@ def test_failed_desktop_file_lookup_asks_when_disambiguation_is_ambiguous(
         service.shutdown()
 
 
-def test_runtime_feedback_recovers_when_model_answers_after_failed_filename_lookup(
+def test_failed_filename_lookup_keeps_the_models_answer_without_guessing(
     tmp_path: Path,
 ):
     model = ReluctantFilenameDisambiguationModel()
@@ -1010,18 +943,15 @@ def test_runtime_feedback_recovers_when_model_answers_after_failed_filename_look
     try:
         answer = service.run("there is a file on my desktop called atiflix css, can you read it?")
 
-        assert answer == "REAL CSS CONTENT"
-        assert sorted(record.capability for record in runtime.executor.journal.records) == [
-            "filesystem.find",
-            "filesystem.list",
-            "filesystem.read_text",
-        ]
-        assert model.requests
+        # The similarly named file is never opened on a guess.
+        assert answer == "I could not find that file on your desktop."
+        assert settled_tools(service) == ["filesystem.find"]
+        assert "REAL CSS CONTENT" not in str(model.requests)
     finally:
         service.shutdown()
 
 
-def test_runtime_feedback_recovers_when_model_directly_reads_extensionless_name(
+def test_failed_extensionless_read_keeps_the_models_answer_without_guessing(
     tmp_path: Path,
 ):
     model = DirectExtensionlessReadModel()
@@ -1033,12 +963,11 @@ def test_runtime_feedback_recovers_when_model_directly_reads_extensionless_name(
     try:
         answer = service.run("there is a file on my desktop called atiflix css, can you read it?")
 
-        assert answer == "REAL CSS CONTENT"
-        assert model.requests
-        journaled_capabilities = [record.capability for record in runtime.executor.journal.records]
-        assert journaled_capabilities.count("filesystem.find") == 0
-        assert journaled_capabilities.count("filesystem.read_text") == 2
-        assert journaled_capabilities.count("filesystem.list") == 1
+        # The similarly named file is never opened on a guess.
+        assert answer == "I could not find that file on your desktop."
+        receipt, = settled_calls(service)
+        assert receipt.call.capability == "filesystem.read_text" and not receipt.result.success
+        assert "REAL CSS CONTENT" not in str(model.requests)
     finally:
         service.shutdown()
 
@@ -1047,6 +976,7 @@ def test_successful_read_answer_replaces_model_snippet_claim(
     tmp_path: Path,
 ):
     model = DirectExtensionlessReadModel(
+        path="Desktop\\atiflix css.txt",
         final_text=(
             'I have read the first 43 bytes of the file "atiflix css.txt" on your '
             "desktop. Here is a snippet of the content:\n\n"
@@ -1063,7 +993,7 @@ def test_successful_read_answer_replaces_model_snippet_claim(
     desktop.mkdir()
     target.write_bytes(b"REAL CSS CONTENT\nbody { color: #f4f4f4; }")
     try:
-        answer = service.run("there is a file on my desktop called atiflix css, can you read it?")
+        answer = service.run("there is a file on my desktop called atiflix css.txt, can you read it?")
 
         assert answer == (
             "Here is the content of atiflix css.txt:\n\n"
@@ -1085,7 +1015,7 @@ def test_find_reports_no_match_without_guessing(tmp_path: Path):
             f"No directory named missing was found in {(user_home / 'Desktop').resolve()}."
         )
         assert model.capability_requests
-        assert [record.capability for record in runtime.executor.journal.records] == [
+        assert settled_tools(service) == [
             "filesystem.find"
         ]
     finally:
@@ -1102,7 +1032,7 @@ def test_content_search_still_routes_to_filesystem_search(tmp_path: Path):
         answer = service.run(f"Find REAL-NEEDLE inside {directory.resolve()}")
 
         assert "REAL-NEEDLE" in answer
-        assert [record.capability for record in runtime.executor.journal.records] == [
+        assert settled_tools(service) == [
             "filesystem.search"
         ]
         assert model.capability_requests
@@ -1119,7 +1049,7 @@ def test_find_enabled_agent_preserves_ordinary_conversation(tmp_path: Path):
         assert answer.startswith("Pancakes")
         assert model.capability_requests
         assert model.text_requests == []
-        assert runtime.executor.journal.records == ()
+        assert settled_tools(service) == []
     finally:
         service.shutdown()
 

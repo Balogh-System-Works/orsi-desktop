@@ -216,7 +216,10 @@ def test_saved_off_runs_native_write_with_status_and_no_composer_review(tmp_path
     from app.state.storage import JsonStore
     from tests.test_tool_approval_preferences import native_runtime
 
+    from app.conversation.language_detection import prepare_language_detector
+
     app = QApplication.instance() or QApplication([])
+    prepare_language_detector()  # Loaded before the window at startup. The polling below starves a cold load.
     target = tmp_path / "xyz.py"
     runtime = native_runtime(tmp_path, "filesystem.write_text", {"path": str(target), "text": "saved\n"})
     runtime.set_tool_approval_required(True)
@@ -241,7 +244,6 @@ def test_saved_off_runs_native_write_with_status_and_no_composer_review(tmp_path
         window.show()
         window.input.setPlainText(f'Write text to "{target}":\nsaved')
         window.submit()
-        # Cold language-detection imports can outlast the filesystem operation.
         # Keep Qt responsive while waiting for the worker and its status signals.
         deadline = monotonic() + 10
         while not entered.is_set() and monotonic() < deadline:

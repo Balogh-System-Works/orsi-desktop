@@ -109,7 +109,7 @@ def test_encrypted_snapshot_failure_retains_previous_archive_and_attachment_grap
                            RecordWrite("active", b"synthetic record", ("asset",)),
                            RecordWrite("archive", b"previous archive")))
         version = vault.record_version("active")
-        def fail(catalog):
+        def fail(catalog, **options):
             raise OSError("Synthetic catalog failure")
         with monkeypatch.context() as patch:
             patch.setattr(vault, "_commit", fail)

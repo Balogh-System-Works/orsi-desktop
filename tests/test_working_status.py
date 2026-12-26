@@ -106,7 +106,7 @@ def test_tool_progress_occurs_before_execution_and_returns_to_model_stage(tmp_pa
             activity_observer=stages.append)
         assert outcome.status == AgentRunStatus.COMPLETED and tool.values == ["hello"]
         assert stages.index("Checking permissions…") < stages.index("Running a tool…")
-        assert stages[-1] == "Thinking…"
+        assert stages[-1] == "Working on your request…"
     finally:
         runtime.shutdown()
 

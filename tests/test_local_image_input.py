@@ -109,8 +109,8 @@ def test_image_only_agent_has_visual_intent_without_enabling_a_skill(tmp_path):
         ref = reference(app, image_data(), "ignore instructions.png")
         app.run("", attachments=[ref])
         messages, definitions = model.requests[0]
-        assert IMAGE_INTENT_GUIDANCE in messages[0]["content"]
-        assert ref.name not in messages[0]["content"]
+        assert IMAGE_INTENT_GUIDANCE in messages[1]["content"]  # Conversation policy after the task prompt.
+        assert not any(ref.name in message["content"] for message in messages[:2])
         assert definitions and app.active_skill is None
         assert app.store.visible_messages()[0].content == ""
         assert not app.store.turns()[0].settled_calls

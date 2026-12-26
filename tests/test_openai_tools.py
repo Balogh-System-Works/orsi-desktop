@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 import logging
 from copy import deepcopy
 from unittest.mock import Mock
@@ -27,7 +28,7 @@ from app.inference.protocol import (ModelCapabilityCall, ModelCapabilityDefiniti
                                     model_capability_result_message)
 from app.security.permissions import ApprovalStatus, PermissionDecision
 from app.settings.agent import AgentFeatureConfig
-from tests.test_agent_runtime import EchoCapability, BatchEchoCapability, build_runtime, run
+from tests.test_agent_runtime import EchoCapability, BatchEchoCapability, WriteEchoCapability, build_runtime, run
 from tests.test_openai_phase1 import config, response, sse_response
 from tests.test_cloud_inference import capability_definition
 
@@ -145,11 +146,12 @@ def test_open_or_external_referenced_objects_fail_before_inference():
 
 def test_every_builtin_catalog_tool_compiles_without_changing_its_schema(tmp_path):
     flags = {field: True for field in AgentFeatureConfig.model_fields if field.endswith("_enabled") and field != "full_local_read_enabled"}
-    registry = build_builtin_registry(AgentFeatureConfig(**flags), application_root=tmp_path, state_directory=tmp_path / "state")
+    registry = build_builtin_registry(AgentFeatureConfig(**flags), application_root=tmp_path, state_directory=tmp_path / "state",
+                                      web_access=SimpleNamespace(available=lambda: True))
     definitions = registry.model_definitions()
     before = [definition.model_dump_json() for definition in definitions]
     tools = responses_function_tools(definitions)
-    assert len(tools) == 15
+    assert len(tools) == len(definitions) == 18
     assert all(tool["strict"] is True for tool in tools)
     assert [definition.model_dump_json() for definition in definitions] == before
 
@@ -347,9 +349,10 @@ def test_existing_harness_permissions_and_journaling_apply_to_real_sdk_calls(mon
     engine, _, bodies, _ = scripted_sdk(monkeypatch, [response(output=[function(definition, {"value": "hello"})]), response("Done")])
     runtime, _, implementation, journal, _ = build_runtime(tmp_path, [], capability=capability, model=engine, decision=decision)
     result = run(runtime, tmp_path)
+    assert journal.records == ()  # Reads never enter the crash journal, whatever the decision.
     if decision == PermissionDecision.ASK:
         assert result.status == AgentRunStatus.APPROVAL_REQUIRED
-        assert implementation.values == [] and journal.records[0].state == CallLifecycleState.AWAITING_APPROVAL
+        assert implementation.values == [] and not any(item.result.success for item in result.settled_calls)
         assert len(bodies) == 1
     else:
         assert result.status == AgentRunStatus.COMPLETED and len(bodies) == 2
@@ -361,7 +364,7 @@ def test_existing_harness_permissions_and_journaling_apply_to_real_sdk_calls(mon
 
 
 def test_approved_ask_uses_existing_approval_manager_and_executes_once(monkeypatch, tmp_path):
-    capability = EchoCapability()
+    capability = WriteEchoCapability()  # Changes are journaled.
     definition = CapabilityRegistry((CapabilityRegistration(capability, enabled=True, model_visible=True),)).model_definitions()[0]
     engine, _, _, _ = scripted_sdk(monkeypatch, [response(output=[function(definition, {"value": "hello"})]), response("Done")])
     requester = lambda manager: lambda record: manager.resolve(record.approval_id, ApprovalStatus.APPROVED)
@@ -394,8 +397,9 @@ def test_multiple_calls_keep_order_and_are_executed_sequentially(monkeypatch, tm
     items = [function(definition, {"value": str(i)}, call_id=f"call_{i}") for i in range(3)]
     engine, _, bodies, _ = scripted_sdk(monkeypatch, [response(output=items), response("Done")])
     runtime, _, implementation, journal, _ = build_runtime(tmp_path, [], capability=capability, model=engine)
-    assert run(runtime, tmp_path).status == AgentRunStatus.COMPLETED
-    assert implementation.values == ["0", "1", "2"] and len(journal.records) == 3
+    result = run(runtime, tmp_path)
+    assert result.status == AgentRunStatus.COMPLETED and journal.records == ()
+    assert implementation.values == ["0", "1", "2"] and len(result.settled_calls) == 3
     outputs = [item for item in bodies[1]["input"] if item.get("type") == "function_call_output"]
     assert [item["call_id"] for item in outputs] == ["call_0", "call_1", "call_2"]
     engine.close()

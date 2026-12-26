@@ -115,8 +115,14 @@ def test_rejected_tool_proposals_never_enter_public_history(tmp_path, rejected):
     model.responses = [response]
     items = []
     try:
-        with pytest.raises(IncompleteResponseError, match="incomplete|duplicate"):
-            service.run("Inspect the two supplied files", narrative_observer=items.append)
+        if rejected == "incomplete":
+            # Readable text from the cut-off reply stays visible, marked as incomplete.
+            answer = service.run("Inspect the two supplied files", narrative_observer=items.append)
+            assert "no calls from that response were dispatched" in answer.status_message
+            assert service.turn_status == "incomplete"
+        else:
+            with pytest.raises(IncompleteResponseError, match="duplicate"):
+                service.run("Inspect the two supplied files", narrative_observer=items.append)
         assert items == []
         assert not service.store.turns()[0].settled_calls
         assert len(model.requests) == 1

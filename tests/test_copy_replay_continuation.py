@@ -329,6 +329,6 @@ def test_uncertain_copy_still_stops_before_remaining_work(copy_task, monkeypatch
 
     monkeypatch.setattr(capability, "execute", report_uncertainty)
     result = runtime.run(MESSAGES, **args)
-    assert result.status == AgentRunStatus.INTERNAL_FAILURE and len(approvals) == 2
+    assert result.status == AgentRunStatus.ACTION_OUTCOME_UNKNOWN and len(approvals) == 2
     assert result.settled_calls[-1].result.error.code == CapabilityErrorCode.OUTCOME_UNKNOWN
     assert destination.read_bytes() == b"changed" and not pending.exists()

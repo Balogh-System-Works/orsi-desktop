@@ -43,7 +43,7 @@ def test_truncated_tool_generation_repairs_once_and_preserves_settled_receipts(t
     try:
         result = run(runtime, tmp_path)
         assert result.status == AgentRunStatus.COMPLETED and result.output_repairs == 1
-        assert echo.values == ['first', 'smaller'] and len(journal.records) == 2
+        assert echo.values == ['first', 'smaller'] and not journal.records
         assert len(result.settled_calls) == 2 and result.model_requests == result.steps == len(model.requests) == 4
         assert result.completion_history[1].failure_reason == 'output_limit'
         following = json.dumps(model.requests[2])
@@ -86,7 +86,6 @@ def test_repair_can_continue_past_former_work_budget(tmp_path, limits):
 @pytest.mark.parametrize('fields', [
     {'observed_function_call': False}, {'observed_function_call': None},
     {'request_phase': 'completion_review'}, {'request_phase': 'image_generation'},
-    {'finish_reason': 'error', 'failure_reason': 'stream_connection'},
     {'finish_reason': 'content_filter', 'failure_reason': 'content_filter'},
     {'finish_reason': 'cancelled', 'failure_reason': 'cancelled'},
 ])
@@ -122,7 +121,8 @@ def test_cancellation_before_repair_prevents_new_request(tmp_path):
 
 
 def test_repaired_proposal_still_requires_approval(tmp_path):
-    runtime, model, echo, journal, _ = build(tmp_path, [cut(), capability_call(1)], decision=PermissionDecision.ASK)
+    runtime, model, echo, journal, _ = build(tmp_path, [cut(), capability_call(1)], decision=PermissionDecision.ASK,
+        capability=WriteEcho())
     try:
         result = run(runtime, tmp_path)
         assert result.status == AgentRunStatus.APPROVAL_REQUIRED and result.output_repairs == 1
@@ -175,7 +175,7 @@ def test_real_sdk_repair_discards_even_valid_json_from_incomplete_parent(monkeyp
     try:
         result = run(runtime, tmp_path)
         assert result.status == AgentRunStatus.COMPLETED and result.output_repairs == 1
-        assert echo.values == ['small'] and len(journal.records) == 1 and len(bodies) == 3
+        assert echo.values == ['small'] and len(result.settled_calls) == 1 and len(bodies) == 3
         assert 'never-execute' not in json.dumps(bodies[1]['input'])
         assert [m.request_metrics.terminal_reason for m in result.completion_history] == ['output_limit', 'none', 'none']
     finally:
@@ -239,3 +239,14 @@ def test_sdk_website_file_sequence_finishes_after_discarded_css_proposal(tmp_pat
         assert sum(c.failure_reason == 'output_limit' for c in restored.outcome.completion_history) == 1
     finally:
         service.shutdown()
+
+
+def test_lost_reply_connection_is_resent_without_an_output_repair(tmp_path):
+    runtime, model, echo, _, _ = build(tmp_path, [
+        cut(finish_reason='error', failure_reason='stream_connection'), capability_call(1), ModelResponse.text('Done')])
+    try:
+        result = run(runtime, tmp_path)
+        assert result.status == AgentRunStatus.COMPLETED and result.output_repairs == 0
+        assert model.requests[0] == model.requests[1] and echo.values == ['hello']
+    finally:
+        runtime.shutdown()

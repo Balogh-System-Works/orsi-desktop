@@ -8,23 +8,28 @@ import pytest
 from app.agent.bootstrap import build_agent_runtime
 from app.conversation.orchestrator import ConversationService
 from app.conversation.store import ConversationStore
-from app.inference.engine import InferenceEngine
+from app.inference.llama_server_backend import LlamaServerInferenceEngine
 from app.inference.protocol import ModelResponse
 from app.settings.agent import load_agent_feature_config
 from app.settings.local_models import LocalModelCatalog
 from app.settings.model import load_model_config
 from app.settings.paths import PATHS
 from tests.test_local_models import write_model
+from tests.support.engines import CancellableEngine
 
 
 MODEL_ID = "Qwen314BQ4KM.gguf"
 
 
-class AdmissionRecorder(InferenceEngine):
+class AdmissionRecorder(CancellableEngine):
     def __init__(self, config):
         self.context_length = config.context_length
         self.max_response_tokens = config.max_tokens
         self.requests = []
+
+    # The shipped local engine sizes the tool schemas it actually submits.
+    count_capability_schema_tokens = LlamaServerInferenceEngine.count_capability_schema_tokens
+    _live_token_count = LlamaServerInferenceEngine._live_token_count
 
     def respond(self, messages):
         return "Hello."
@@ -67,12 +72,12 @@ def test_default_keeps_full_catalog_and_current_request_under_memory_pressure(
     service = ConversationService(backend, ConversationStore(tmp_path / "conversation.json"),
                                   agent_runtime=runtime, portable_root=tmp_path, automatic_skills_enabled=False)
     try:
-        assert service.run("hey") == "Hello."
+        assert service.run("Explain tides") == "Hello."
         assert service._turn_result.status.value == "completed"
         messages, tools = backend.requests[-1]
-        assert len(tools) == 16
+        assert len(tools) == 17
         assert "shell.run" in {tool.name for tool in tools}
-        assert messages[-1] == {"role": "user", "content": "hey"}
+        assert messages[-1] == {"role": "user", "content": "Explain tides"}
         assert service.context_budget().fits
     finally:
         service.shutdown()

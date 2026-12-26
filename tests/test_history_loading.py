@@ -148,7 +148,7 @@ def test_startup_listing_failure_preserves_history_and_retries_on_open(app, tmp_
         service.shutdown()
 
 
-def test_hidden_sidebar_retries_a_listing_overtaken_by_a_new_session(app, tmp_path, monkeypatch):
+def test_open_sidebar_retries_a_listing_overtaken_by_a_new_session(app, tmp_path, monkeypatch):
     service, _ = history_service(tmp_path)
     window = MainWindow(service, "refresh")
     window.prepare_conversation_history()
@@ -165,6 +165,7 @@ def test_hidden_sidebar_retries_a_listing_overtaken_by_a_new_session(app, tmp_pa
     monkeypatch.setattr(service, "list_sessions", listing)
     try:
         window.show()
+        window.history_button.click()  # Only an open list refreshes in the background.
         window._refresh_history()
         wait_for(entered.is_set)
         window.create_new_session()
@@ -172,10 +173,11 @@ def test_hidden_sidebar_retries_a_listing_overtaken_by_a_new_session(app, tmp_pa
         window.submit()
         release.set()
         wait_for(lambda: window.thread is None and window._history_list_thread is None)
-        assert len(calls) == 2 and window.history_sidebar.isHidden()
+        assert len(calls) == 2 and not window.history_sidebar.isHidden()
         assert window.history_sidebar.list.count() == 3
         assert window.history_sidebar.list.currentItem().data(Qt.ItemDataRole.UserRole) == service.store.session_id
         window.history_button.click()
+        window.history_button.click()  # Reopening reuses the refreshed list.
         assert window._history_list_thread is None and len(calls) == 2
     finally:
         release.set()

@@ -1266,7 +1266,9 @@ def test_live_requests_clarification_for_skill_outside_catalog(live_window, inst
     wait_for(lambda: bool(voice.tasks.recent()))
     task = voice.tasks.recent()[-1]
     assert task.state == TaskState.INPUT_REQUIRED and "unavailable in this profile" in task.result
-    wait_for(lambda: any(task.result in message and speak for _, message, _, speak in voice.transport.updates))
+    # Live announces the state only. The reason stays with the task and is never handed over as an answer.
+    wait_for(lambda: any("Needs your input" in message and speak for _, message, _, speak in voice.transport.updates))
+    assert not any(task.result in message for _, message, _, _ in voice.transport.updates)
     assert not model.requests and not window.service.store.messages()
     assert window.thread is None and window._pending_new_chat
 

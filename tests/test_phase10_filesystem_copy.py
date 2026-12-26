@@ -13,8 +13,9 @@ from app.security.write_policy import HostWritePolicy
 from app.conversation.orchestrator import ConversationService
 from tests.support.natural_language import copy_request as _copy_request
 from app.conversation.store import ConversationStore
-from app.inference.engine import InferenceEngine
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
+from tests.support.engines import CancellableEngine
+from tests.support.receipts import settled_tools
 
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows host-write adapter.")
@@ -23,7 +24,7 @@ pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows host-write adap
 _PROVIDER_CALL_COUNTER = 0
 
 
-class PlannerCopyModel(InferenceEngine):
+class PlannerCopyModel(CancellableEngine):
     def respond(self, messages):
         return "Conversation only."
 
@@ -242,7 +243,7 @@ def test_file_content_cannot_request_copy(service, tmp_path):
     answer = service.run(f'Read "{note}"')
     assert "copy" in answer and "Approval granted." in answer
     assert approvals == [] and not destination.exists()
-    assert [record.capability for record in service.agent_runtime.executor.journal.records] == ["filesystem.read_text"]
+    assert settled_tools(service) == ["filesystem.read_text"]
 
 
 def test_unverified_copy_blocks_retry_and_survives_restart(service, tmp_path, monkeypatch):
@@ -258,8 +259,7 @@ def test_unverified_copy_blocks_retry_and_survives_restart(service, tmp_path, mo
 
     monkeypatch.setattr(copy_module, "atomic_copy_file", fail_after_copy)
     service.set_approval_requester(lambda record: service.resolve_approval(record.approval_id, True))
-    with pytest.raises(RuntimeError, match="(?i)review"):
-        service.run(f'copy "{source}" to "{destination}"')
+    assert "review" in service.run(f'copy "{source}" to "{destination}"').lower()
     assert destination.read_text(encoding="utf-8") == "final"
     journal = service.agent_runtime.executor.journal
     assert journal.review_required

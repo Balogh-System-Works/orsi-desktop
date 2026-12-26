@@ -9,13 +9,14 @@ import app.settings.agent as agent_config_module
 from app.agent.bootstrap import build_agent_runtime
 from app.settings.agent import AgentFeatureConfig, load_agent_feature_config
 from app.agent.runtime import AgentRuntime
-from app.execution.audit import CallLifecycleState
 from app.security.host_access import HostAccessPolicy, HostReadScope
 from app.conversation.orchestrator import ConversationService
 from tests.support.natural_language import search_target_and_query as _search_target_and_query
 from app.conversation.store import ConversationStore
 from app.inference.engine import InferenceEngine
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
+from tests.support.engines import CancellableEngine
+from tests.support.receipts import settled_calls, settled_tools
 
 
 pytestmark = pytest.mark.skipif(
@@ -24,7 +25,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-class DeterministicSearchModel(InferenceEngine):
+class DeterministicSearchModel(CancellableEngine):
     def __init__(self, conversation_response: str = "Please name the directory and search text."):
         self.conversation_response = conversation_response
         self.text_requests: list[list[dict]] = []
@@ -178,9 +179,9 @@ def test_exact_path_search_returns_actual_matches_without_model_tool_selection(t
         assert "beta.txt" not in answer
         assert model.capability_requests
         assert model.text_requests == []
-        records = runtime.executor.journal.records
-        assert [record.capability for record in records] == ["filesystem.search"]
-        assert records[0].state == CallLifecycleState.COMPLETED
+        records = settled_calls(service)
+        assert settled_tools(service) == ["filesystem.search"]
+        assert records[0].result.success
     finally:
         service.shutdown()
 
@@ -196,7 +197,7 @@ def test_search_content_cannot_trigger_another_capability(tmp_path: Path):
         answer = service.run(f"Find NEEDLE inside {directory.resolve()}")
 
         assert "filesystem.stat" in answer
-        assert [record.capability for record in runtime.executor.journal.records] == [
+        assert settled_tools(service) == [
             "filesystem.search"
         ]
         assert model.capability_requests
@@ -213,7 +214,7 @@ def test_search_enabled_agent_preserves_ordinary_conversation(tmp_path: Path):
         assert answer.startswith("Pancakes")
         assert model.capability_requests
         assert model.text_requests == []
-        assert runtime.executor.journal.records == ()
+        assert settled_tools(service) == []
     finally:
         service.shutdown()
 

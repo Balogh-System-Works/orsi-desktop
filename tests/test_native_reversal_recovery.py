@@ -41,11 +41,9 @@ def test_actual_sdk_tool_only_reversal_reaches_normal_approval(monkeypatch, tmp_
     reason = "The current source does not meet the animation request; restore the baseline before correcting it."
     engine, client, bodies, _ = scripted_sdk(monkeypatch, [tool(1, read),
         tool(2, edit, old_text="disabled", new_text="broken"),
-        tool(3, edit, old_text="broken", new_text="disabled"), tool(4, read),
-        tool(5, edit, old_text="broken", new_text="disabled", reversal_reason=reason),
-        tool(6, edit, old_text="disabled", new_text="enabled"), tool(7, read),
-        response("Re-enabled the animation; source checked, runtime checks unrun.", id="resp_answer"),
-        response(json.dumps({"goal_id": "turn-1", "status": "ready", "remaining": []}), id="resp_review")])
+        tool(3, edit, old_text="broken", new_text="disabled", reversal_reason=reason),
+        tool(4, edit, old_text="disabled", new_text="enabled"), tool(5, read),
+        response("Re-enabled the animation; source checked, runtime checks unrun.", id="resp_answer")])
     portable = tmp_path / "portable"
     portable.mkdir()
     policy = HostAccessPolicy.full_local(application_root=portable, user_home=tmp_path, acknowledged=True)
@@ -66,11 +64,10 @@ def test_actual_sdk_tool_only_reversal_reaches_normal_approval(monkeypatch, tmp_
         result = service._turn_result
         assert result.status == AgentRunStatus.COMPLETED
         assert path.read_text(encoding="utf-8") == "enabled" and len(approvals) == 3
-        assert result.semantic_corrections == 1 and result.protocol_failures == 0
-        assert result.settled_calls[2].result.metadata["edit_recovery"] == "revision_reversal"
-        assert result.settled_calls[4].call.arguments["reversal_reason"] == reason
-        assert result.settled_calls[4].result.success
-        replayed = next(item for item in bodies[5]["input"] if item.get("type") == "function_call" and item.get("call_id") == "call_5")
+        assert result.semantic_corrections == result.protocol_failures == 0
+        assert result.settled_calls[2].call.arguments["reversal_reason"] == reason
+        assert result.settled_calls[2].result.success
+        replayed = next(item for item in bodies[3]["input"] if item.get("type") == "function_call" and item.get("call_id") == "call_3")
         assert json.loads(replayed["arguments"])["reversal_reason"] == reason
         assert "reversal_reason" in next(tool for tool in bodies[0]["tools"] if tool["name"] == name(edit))["parameters"]["properties"]
     finally:

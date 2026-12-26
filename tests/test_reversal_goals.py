@@ -235,7 +235,7 @@ def test_mutation_invalidates_old_source_check_and_truncated_read_cannot_verify(
     service, _, _ = make_service([read(1, path), edit(2, path, "old", "new"), read(3, path),
         edit(4, path, "new", "final"), read(5, path, max_lines=1), ModelResponse.text("Done; tests unrun.")])
     answer = service.run("Fix main.py.")
-    goal = service._turn_result.goal
+    goal = service.store.turns()[-1].goal
     assert goal.artifacts[0].source_check_call_id is None
     assert goal.artifacts[0].saved_sha256 == sha256(path.read_bytes()).hexdigest()
     assert answer == "Done; tests unrun." and not goal.behaviour_verified
@@ -295,10 +295,10 @@ def test_external_changed_revision_invalidates_source_evidence(tmp_path, make_se
         read(4, path), ModelResponse.text("Done.")])
     model.before_request[3] = lambda *_: path.write_bytes(b"external")
     answer = service.run("Fix main.py.")
-    item = service._turn_result.goal.artifacts[0]
+    item = service.store.turns()[-1].goal.artifacts[0]
     assert item.saved_sha256 == sha256(b"new").hexdigest()
     assert item.integrity_uncertain and item.source_check_call_id is None
-    assert answer == "Done." and "require review" in evidence_report(service._turn_result.goal)
+    assert answer == "Done." and "require review" in evidence_report(service.store.turns()[-1].goal)
     assert path.read_bytes() == b"external"
 
 
@@ -311,7 +311,7 @@ def test_legacy_history_without_goals_remains_loadable(tmp_path, make_service):
     turn = raw["turns"][-1]
     del turn["goal"]
     del turn["outcome"]["goal"]
-    del turn["outcome"]["completion_review"]
+    turn["outcome"].pop("completion_review", None)
     service.store.path.write_text(json.dumps(raw), encoding="utf-8")
     restored = ConversationStore(service.store.path)
     assert restored.turns()[-1].goal is None
@@ -340,9 +340,9 @@ def test_missing_target_invalidates_previous_source_check(tmp_path, make_service
         read(4, path), ModelResponse.text("Review the missing target.")])
     model.before_request[3] = lambda *_: path.unlink()
     answer = service.run("Fix main.py.")
-    item = service._turn_result.goal.artifacts[0]
+    item = service.store.turns()[-1].goal.artifacts[0]
     assert item.integrity_uncertain and item.source_check_call_id is None
-    assert answer == "Review the missing target." and "require review" in evidence_report(service._turn_result.goal)
+    assert answer == "Review the missing target." and "require review" in evidence_report(service.store.turns()[-1].goal)
 
 
 def test_attachment_only_goal_retains_the_literal_request_and_attachment(tmp_path):

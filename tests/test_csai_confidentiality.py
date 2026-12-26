@@ -258,8 +258,12 @@ def test_research_keeps_exact_call_authorization_in_both_review_modes(tmp_path, 
 def test_unapproved_redirect_stops_after_one_http_request(monkeypatch):
     opened, _ = fake_connections(monkeypatch, [
         Response(302, {"Location": f"https://example.net/path?policy={A}"})])
-    with pytest.raises(network.WebError, match="redirect_requires_approval"):
-        worker.dispatch({"operation": "read", "arguments": {"url": "https://example.org/"}})
+    # The destination is reported for a separate approval and never contacted here.
+    result = worker.dispatch({"operation": "read", "arguments": {"url": "https://example.org/"}})
+    assert result["status"] == "redirect" and result["url"] == "https://example.org/"
+    assert result["redirect_url"] == f"https://example.net/path?policy={A}"
+    assert result["content_is_untrusted"] and "has not been read" in result["source_guidance"]
+    assert "text" not in result
     assert len(opened) == 1
     assert A not in opened[0].request_args[1]
 

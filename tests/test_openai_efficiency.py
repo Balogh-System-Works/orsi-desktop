@@ -22,6 +22,7 @@ from app.inference.openai_metrics import OpenAIRequestMetrics, RequestMeasuremen
 from app.inference.openai_replay import REPLAY_KEY
 from app.inference.openai_tools import responses_input
 from app.inference.protocol import ModelCapabilityCall
+from app.settings.compaction import CompactionConfig
 from app.settings.openai_cloud import OpenAIModelProfile
 from tests.test_agent_runtime import EchoCapability, build_runtime, run
 from tests.test_cloud_inference import capability_definition
@@ -251,7 +252,7 @@ def test_pool_reuse_updates_each_request_hook_and_prefix_is_exactly_append_only(
     assert bodies[1]["input"][:len(bodies[0]["input"])] == bodies[0]["input"]
     assert bodies[1]["input"][1] == first.openai_response.items()[0]
     for body in bodies:
-        assert not {"prompt_cache_key", "prompt_cache_retention", "prompt_cache_options", "context_management", "previous_response_id"} & body.keys()
+        assert not {"prompt_cache_retention", "prompt_cache_options", "context_management", "previous_response_id"} & body.keys()
         assert body["store"] is False and body["truncation"] == "disabled"
 
 
@@ -312,11 +313,11 @@ def test_real_runtime_projects_large_settled_output_without_reexecuting_or_mutat
         response(id="resp_final", output=[message("Done", "msg_done")])], engine_config=config(profiles=(
             OpenAIModelProfile(id="gpt-6-luna", context_length=8192, max_input_tokens=7168, max_output_tokens=1024),)))
     runtime, _, _, journal, _ = build_runtime(tmp_path, [], capability=capability, model=engine)
-    runtime.context_recovery_enabled = True  # Explicit fixture setting, no production config change.
+    runtime.auto_compaction = CompactionConfig(enabled=True)  # As shipped.
     result = run(runtime, tmp_path)
     assert result.status == AgentRunStatus.COMPLETED and capability.values == ["once"]
-    assert result.context_projections == 1 and len(journal.records) == 1 and len(bodies) == 2
-    assert bodies[1]["input"][1:3] == [reasoning(), function(definition, {"value": "once"})]
+    assert result.context_projections == 1 and not journal.records and len(bodies) == 2
+    assert bodies[1]["input"][2:4] == [reasoning(), function(definition, {"value": "once"})]
     projected = json.loads(bodies[1]["input"][-1]["output"])
     assert projected["metadata"]["context_projection"]["complete"] is False
     assert len(result.settled_calls[0].result.output["content"]) == 60_000

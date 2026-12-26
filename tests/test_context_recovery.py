@@ -11,9 +11,12 @@ from app.conversation.recovery import recover_context_request
 from app.inference.protocol import (ModelCapabilityCall, ModelResponse, model_capability_calls_message,
     model_capability_result_message, native_chat_messages)
 from app.settings.agent import AgentFeatureConfig, load_agent_feature_config
+from app.settings.compaction import CompactionConfig
 from app.capabilities.registry import CapabilityRegistry, CapabilityRegistration
 from tests.test_agent_runtime import EchoCapability, ScriptedModel, build_runtime, capability_call, run
 from tests.test_phase8_filesystem_stat import build_service
+from tests.support.engines import CancellableEngine
+from tests.test_auto_compaction import summary_value
 
 
 class CharacterModel:
@@ -129,15 +132,16 @@ def test_runtime_recovers_after_large_result_and_keeps_raw_settlement(tmp_path, 
     model.max_response_tokens = 512
     model.count_message_tokens = CharacterModel.count_message_tokens
     runtime, model, _, _, _ = build_runtime(tmp_path, [], model=model, capability=LargeEcho())
-    runtime.context_recovery_enabled = enabled
+    runtime.auto_compaction = CompactionConfig(enabled=enabled)
     result = run(runtime, tmp_path)
-    assert result.status == (AgentRunStatus.COMPLETED if enabled else AgentRunStatus.CONTEXT_LIMIT)
-    assert result.inference_requests == len(model.requests) == (2 if enabled else 1)
+    assert result.status == AgentRunStatus.COMPLETED
+    assert result.inference_requests == len(model.requests) == 2
     assert result.context_projections > 0 if enabled else result.context_projections == 0
     assert len(result.settled_calls[0].result.output["text"]) == 65_000
     assert AgentRunResult.model_validate_json(result.model_dump_json()) == result
-    if enabled:
-        assert len(model.requests[1][-1]["result"]["output"]["text"]) < 6000
+    delivered = model.requests[1][-1]["result"]["output"]["text"]
+    # Without compaction the runtime forwards the result unchanged; the provider enforces its own limit.
+    assert len(delivered) < 6000 if enabled else len(delivered) == 65_000
 
 
 @pytest.mark.parametrize("recovery_enabled", [False, True])
@@ -167,15 +171,15 @@ def test_recovery_is_fail_closed_in_config_and_enabled_in_production():
 
 
 def test_projection_failure_retains_already_settled_call_and_stops_next_model_request(tmp_path, monkeypatch):
-    import app.conversation.recovery as recovery
-    original = recovery.recover_context_request
+    import app.orchestration.runtime as orchestration
+    original = orchestration.recover_context_request
     def fail_after_settlement(inference, messages, **kwargs):
         if any(m.get("role") == "capability" for m in messages):
             raise ValueError("injected projection failure")
         return original(inference, messages, **kwargs)
-    monkeypatch.setattr(recovery, "recover_context_request", fail_after_settlement)
+    monkeypatch.setattr(orchestration, "recover_context_request", fail_after_settlement)
     runtime, model, echo, _, _ = build_runtime(tmp_path, [capability_call(1), ModelResponse.text("unused")])
-    runtime.context_recovery_enabled = True
+    runtime.auto_compaction = CompactionConfig(enabled=True)
     result = run(runtime, tmp_path)
     assert result.status == AgentRunStatus.INTERNAL_FAILURE
     assert len(result.settled_calls) == 1 and result.settled_calls[0].result.success
@@ -226,18 +230,22 @@ def test_continuous_session_keeps_standing_requirements_full_pairing_and_durable
     from app.inference.engine import InferenceEngine
     from app.inference.protocol import ModelResponseKind
 
-    class ContinuousModel(InferenceEngine):
+    class ContinuousModel(CancellableEngine):
         context_length = 16_384
         max_response_tokens = 512
         requests = []
         definitions = []
+        projected = 0
+        summaries = 0
 
         @staticmethod
         def count_message_tokens(messages):
             return max(1, ceil(sum(len(m["content"]) for m in messages) / 4) + 4 * len(messages) + 3)
 
         def respond(self, messages):
-            raise AssertionError("Continuous agent uses native boundary.")
+            # The only plain request is the compaction summary. Tool turns use the native boundary.
+            self.summaries += 1
+            return json.dumps(summary_value())
 
         def respond_with_capabilities(self, messages, definitions):
             native = native_chat_messages(messages, definitions)
@@ -250,7 +258,8 @@ def test_continuous_session_keeps_standing_requirements_full_pairing_and_durable
             self.definitions.append(tuple(definitions))
             if messages[-1].get("role") == "capability":
                 text = messages[-1]["result"]["output"]["text"]
-                assert "context_projection" in messages[-1]["result"]["metadata"]
+                # A page is shortened only when the request would otherwise not fit.
+                self.projected += "context_projection" in messages[-1]["result"]["metadata"]
                 if "SESSION_MARKER=verified" not in text:
                     continuation = messages[-1]["result"]["output"]["next_read"]
                     return ModelResponse.calls((ModelCapabilityCall(provider_call_id="call_0", capability="filesystem.read_text",
@@ -268,6 +277,7 @@ def test_continuous_session_keeps_standing_requirements_full_pairing_and_durable
     flags = AgentFeatureConfig(filesystem_stat_enabled=True, filesystem_read_text_enabled=True, context_recovery_enabled=True,
         conversation_context_enabled=True)
     runtime = build_agent_runtime(model, config=flags, portable_root=tmp_path, state_directory=tmp_path / "state")
+    runtime.auto_compaction = CompactionConfig(enabled=True)  # As shipped.
     store = ConversationStore(tmp_path / "conversation.json")
     service = ConversationService(model, store, agent_runtime=runtime, portable_root=tmp_path)
     try:
@@ -278,10 +288,11 @@ def test_continuous_session_keeps_standing_requirements_full_pairing_and_durable
         assert service.store.session_id == session_id
         turns = store.turns()
         assert len(turns) == 21 and all(t.outcome.status == AgentRunStatus.COMPLETED for t in turns)
-        assert sum(t.outcome.inference_requests for t in turns) == len(model.requests)
-        assert all(len(t.settled_calls) > 1 for t in turns[1:])
+        assert sum(t.outcome.inference_requests for t in turns) == len(model.requests) + model.summaries
         assert sum(t.outcome.context_compactions for t in turns) > 0
-        assert len(runtime.executor.journal.records) == sum(len(t.settled_calls) for t in turns)
+        assert all(len(t.settled_calls) > 1 for t in turns[1:])
+        assert model.projected > 0 and sum(t.outcome.context_projections for t in turns) > 0
+        assert not runtime.executor.journal.records  # Reads are retained as settled calls.
         for turn in turns[1:]:
             first_page = turn.settled_calls[0].result.output
             assert text.startswith(first_page["text"]) and first_page["truncated_by_output"]

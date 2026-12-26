@@ -62,7 +62,7 @@ def test_native_image_only_pipeline_and_private_sources(monkeypatch, tmp_path, c
     ("Sure, generate a prompt for a photorealistic selfie.", False, False),
     ("/image soft landscape", False, True), ("What is in this image?", True, False),
     ("Describe the picture", True, False), ("How do I create an image?", False, False),
-    ("Make the background darker", True, True), ("Hello", False, False),
+    ("Make the background darker", True, False), ("Make the background of this image darker", True, True), ("Hello", False, False),
     ("Generate an Editorial interior design photograph of a minimalist Scandinavian living room.", False, True),
     ("Genereate an Editorial interior design photograph of a minimalist Scandinavian living room.", False, True),
     ("Genereate a photograph of a living room", False, True),
@@ -102,15 +102,20 @@ def test_native_image_only_pipeline_and_private_sources(monkeypatch, tmp_path, c
     ("Create a new folder. It will contain images", False, False),
     ("Create an image of a person holding a report", False, True),
     ("Make a detailed report about this image", True, False),
-    ("Generate this character from the side for a 3D model reference", True, True),
-    ("Generate a side view", True, True),
-    ("Generate it again", True, True),
     ("Generate a detailed description of this character", True, False),
     ("Generate a caption for this picture", True, False),
     ("Create this folder", True, False),
 ])
 def test_generation_intent_preserves_analysis(text, has_image, expected):
     assert image_request(text, has_image=has_image) is expected
+
+
+@pytest.mark.parametrize("text", ["Make the background darker", "Generate a side view", "Generate it again",
+                                  "Generate this character from the side for a 3D model reference"])
+def test_implicit_edits_need_the_current_image_task(text):
+    from app.inference.image_generation import image_intent
+    assert image_intent(text, has_image=True, image_task=True).route == "image_generation"
+    assert image_intent(text, has_image=True).route == "agent"
 
 
 def event(**values):

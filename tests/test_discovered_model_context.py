@@ -31,7 +31,8 @@ def test_terra_continues_after_multiple_settled_file_reads(monkeypatch, tmp_path
         payloads.append(response(model="gpt-6.1-terra", id=f"resp_read_{index}", output=[
             function(definition, {"path": str(path), "encoding": None, "max_bytes": 32768,
                                   "max_lines": 1000, "offset": None, "expected_revision": None},
-                     call_id=f"read_{index}")]))
+                     call_id=f"read_{index}")],
+            usage={"input_tokens": 2_400 + 8_600 * index, "output_tokens": 60, "total_tokens": 2_460 + 8_600 * index}))
     payloads.append(response("All four sources were read.", model="gpt-6.1-terra", id="resp_final"))
     cloud, client, bodies, _ = scripted_sdk(monkeypatch, payloads)
     install_listing(monkeypatch, api_key="fake-never-live")
@@ -50,15 +51,15 @@ def test_terra_continues_after_multiple_settled_file_reads(monkeypatch, tmp_path
     try:
         prompt = "Read source-0.txt, source-1.txt, source-2.txt and source-3.txt, then report that all four were read."
         if old_profile:
-            with pytest.raises(RuntimeError, match="context_overflow") as stopped:
+            with pytest.raises(RuntimeError, match="rejected the context size") as stopped:
                 service.run(prompt)
             answer = str(stopped.value)
         else:
             answer = service.run(prompt)
         result = service._turn_result
         if old_profile:
-            assert result.status == AgentRunStatus.MODEL_UNAVAILABLE
-            assert "context_overflow" in answer and "Settled tool results are preserved" in answer
+            assert result.status == AgentRunStatus.CONTEXT_LIMIT
+            assert "Settled results are preserved" in answer
             assert result.settled_calls and all(call.result.success for call in result.settled_calls)
             assert len(bodies) < 5
         else:

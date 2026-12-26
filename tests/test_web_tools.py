@@ -889,6 +889,11 @@ def test_relocated_web_runtime_keeps_native_libraries_data_and_notices(tmp_path)
     for source in source_python.iterdir():
         if source.is_file():
             shutil.copy2(source, python / source.name)
+    # The bundled runtime keeps its standard library in folders beside python.exe.
+    for folder in ("DLLs", "Lib"):
+        if (source_python / folder).is_dir():
+            shutil.copytree(source_python / folder, python / folder,
+                            ignore=shutil.ignore_patterns("site-packages", "__pycache__"))
     site = source_python / "Lib/site-packages"
     names = [line.split("==")[0] for line in (root / "requirements-web.txt").read_text().splitlines()
         if line and not line.startswith("#")]

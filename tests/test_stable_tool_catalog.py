@@ -13,6 +13,7 @@ from app.inference.engine import InferenceEngine
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
 from app.security.host_access import HostAccessPolicy
 from app.settings.agent import AgentFeatureConfig
+from tests.support.engines import CancellableEngine
 
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows host-write adapter")
@@ -66,7 +67,7 @@ def test_metadata_turn_keeps_file_mutation_visible_without_executing_it(tmp_path
         service.shutdown()
 
 
-class ConfirmationModel(InferenceEngine):
+class ConfirmationModel(CancellableEngine):
     def __init__(self, desktop):
         self.desktop = desktop
         self.requests = []
@@ -157,7 +158,7 @@ def test_confirmation_keeps_tools_but_never_bypasses_operation_approval(
         service.run(confirmation)
         expected = service.agent_capabilities
         assert all(names == expected for _, names in model.requests)
-        assert all("filesystem.trash" in messages[0]["content"] for messages, _ in model.requests)
+        assert all("filesystem.trash" in messages[1]["content"] for messages, _ in model.requests)
         assert nested.read_bytes() == b"keep this nested file"
         if approval == "approve":
             assert mutations == targets and len(seen_approvals) == 2

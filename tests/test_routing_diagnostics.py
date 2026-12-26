@@ -148,11 +148,13 @@ def test_application_log_excludes_raw_provider_records_at_every_level(tmp_path, 
                 owner.handle(logging.LogRecord(name, level, "PRIVATE-PATH", 0,
                     "PRIVATE-PROMPT PRIVATE-PATCH sk-proj-PRIVATE-KEY", (), None))
         owner.handle(logging.LogRecord("app.inference.openai_stream", logging.WARNING, "", 0,
-            "SAFE-DIAGNOSTIC", (), None))
+            "PRIVATE-FREE-TEXT", (), None))
         for handler in owner.handlers:
             handler.flush()
         text = path.read_text(encoding="utf-8")
-        assert "SAFE-DIAGNOSTIC" in text and "PRIVATE" not in text and "sk-proj" not in text
+        # Even the application's own free text is replaced; only level, time and logger remain.
+        assert "app.inference.openai_stream Application diagnostic" in text
+        assert "PRIVATE" not in text and "sk-proj" not in text
     finally:
         for handler in owner.handlers:
             handler.close()
@@ -304,18 +306,15 @@ def test_terminal_stop_counts_match_durable_settled_work(recovery_service, tmp_p
     target.write_bytes(b"old")
     responses = [edit(1, target, "old", "new"), read(2, target)] if cancel else [
         edit(1, target, "missing-1", "new"), read(2, target),
-        edit(3, target, "missing-2", "newer"), read(4, target), edit(5, target, "missing-3", "newest")]
+        edit(3, target, "missing-2", "newer"), read(4, target), edit(5, target, "missing-3", "newest"),
+        ModelResponse.text("The edit could not be applied.")]
     service, model, approvals = recovery_service(responses, mode="cloud")
     if cancel:
         model.before_request[1] = lambda *_: service.cancel_current_task()
     with caplog.at_level(logging.INFO):
-        if cancel:
-            service.run("Fix main.py.")
-        else:
-            with pytest.raises(AgentStoppedError):
-                service.run("Fix main.py.")
+        service.run("Fix main.py.")
     terminal = records(caplog, "[turn]")[-1]
-    assert terminal["terminal_status"] == ("cancelled" if cancel else "repeated_call")
+    assert terminal["terminal_status"] == ("cancelled" if cancel else "completed")
     assert terminal["semantic_corrections"] == (0 if cancel else 3)
     assert terminal["tool_error_counts"] == ({} if cancel else {"invalid_arguments": 3})
     assert terminal["settled_calls"] == (1 if cancel else 5)

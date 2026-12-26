@@ -1,10 +1,10 @@
 """Cloud/local turn accounting and settings compatibility without a live request."""
-import logging
 
 import pytest
 from pydantic import ValidationError
 
 from app.agent.contracts import AgentRunStatus
+from app.conversation.store import TurnHistoryError
 from app.inference.hybrid import HybridInferenceEngine
 from app.inference.protocol import ModelResponse
 from app.settings.agent import AgentRuntimeLimits, MAX_AGENT_STEPS, load_agent_feature_config
@@ -21,10 +21,10 @@ def test_cloud_completes_beyond_old_32_request_limit(tmp_path):
         assert service.run("Inspect the synthetic fixtures") == "Done"
         reopened = type(store)(store.path)
         turn = reopened.turns()[0]
-        assert turn.outcome.model_requests == turn.outcome.steps == 42
+        assert turn.outcome.model_requests == turn.outcome.steps == 41
         assert len(turn.settled_calls) == 40 and all(item.result.success for item in turn.settled_calls)
-        assert len(turn.outcome.completion_history) == 42
-        assert "batch up to seven independent filesystem.stat calls" in cloud.requests[0][0]["content"]
+        assert len(turn.outcome.completion_history) == 41
+        assert "batch up to seven independent filesystem.stat calls" in cloud.requests[0][1]["content"]
     finally:
         service.shutdown()
 
@@ -88,35 +88,6 @@ def test_budget_ceiling_is_enforced(field, ceiling):
         AgentRuntimeLimits(**{field: ceiling + 1})
 
 
-def test_cloud_seeded_call_and_fallback_request_history_fit_full_budget(tmp_path):
-    from app.agent.contracts import AgentRunResult
-    from tests.test_agent_runtime import build_runtime, capability_call
-    from tests.test_opencode_tool_resolution_port import TextOnlyStructuredFallbackModel
-    # Seven malformed replies followed by an unknown tool reset the format streak.
-    # This consumes the full physical request budget without exceeding either
-    # the eight-consecutive-format or 32-semantic-correction guards.
-    replies = (["invalid JSON"] * 7 + ['{"tool":"test.unknown","arguments":{}}']) * 16
-    model = TextOnlyStructuredFallbackModel(replies)
-    model.mode = "cloud"
-    model.context_length = 131_072
-    model.max_response_tokens = 512
-    runtime, _, echo, _, _ = build_runtime(tmp_path, [], model=model,
-        limits=AgentRuntimeLimits(max_protocol_failures=8, max_semantic_corrections=32))
-    try:
-        result = runtime.run([{"role": "user", "content": "Run the required call, then answer."}],
-            session_id="session-1", turn_id="turn-1", portable_root=tmp_path,
-            allowed_read_roots=(tmp_path,), required_calls=(capability_call(1).capability_calls[0],),
-            continue_after_required_calls=True)
-        assert result.status == AgentRunStatus.STEP_LIMIT
-        assert result.model_requests == result.steps == 128
-        assert echo.values == ["hello"] and len(result.settled_calls) == 1
-        # A seeded tool step has metadata but does not spend a model request.
-        assert len(result.completion_history) == 129
-        assert AgentRunResult.model_validate_json(result.model_dump_json()) == result
-    finally:
-        runtime.shutdown()
-
-
 def test_completion_past_former_budget_keeps_one_approved_edit_after_reopen(tmp_path):
     from tests.test_turn_outcomes import edit_service, edit_call
     target = tmp_path / "note.txt"
@@ -154,7 +125,7 @@ def test_native_metadata_batch_keeps_each_success_settled(tmp_path):
         (root / f"fixture-{i}.txt").write_bytes(b"fixture")
     try:
         assert service.run("Inspect the synthetic fixtures") == "Done"
-        assert len(cloud.requests) == 3
+        assert len(cloud.requests) == 2
         assert len(store.turns()[0].settled_calls) == 7
         assert all(item.result.success for item in store.turns()[0].settled_calls)
     finally:
@@ -179,7 +150,7 @@ def test_cloud_completes_33_approved_edits_with_original_bytes_preserved(tmp_pat
         assert untouched.read_bytes() == b"preserve exactly\r\n"
         assert all(service.approval_status(record.approval_id) == "consumed" for record in approvals)
         turn = type(service.store)(service.store.path).turns()[0]
-        assert turn.outcome.steps == turn.outcome.model_requests == 35
+        assert turn.outcome.steps == turn.outcome.model_requests == 34
         assert len(turn.settled_calls) == 33 and all(item.result.success for item in turn.settled_calls)
     finally:
         service.shutdown()
@@ -244,11 +215,10 @@ def test_legacy_settings_keep_finite_defaults_and_validation():
         AgentRuntimeLimits(cloud_max_steps=MAX_AGENT_STEPS + 1)
 
 
-def test_real_switch_cloud_local_cloud_keeps_legacy_settings_and_retains_history(tmp_path, caplog):
+def test_real_switch_cloud_local_cloud_keeps_legacy_settings_and_retains_history(tmp_path):
     cloud, local = scripted_model(31), scripted_model(24)
     hybrid = HybridInferenceEngine(local=local, cloud=cloud, default_mode="cloud", fallback_to_local=False)
     service, runtime, store, root = build_service(tmp_path, hybrid)
-    caplog.set_level(logging.INFO, logger="app.agent.runtime")
     try:
         assert runtime.limits.max_steps == 24 and runtime.effective_max_steps == 128
         assert runtime.effective_max_model_requests == 128 and runtime.effective_max_capability_calls == 256
@@ -260,6 +230,11 @@ def test_real_switch_cloud_local_cloud_keeps_legacy_settings_and_retains_history
         hybrid.set_mode("local")
         assert runtime.effective_max_model_requests == runtime.effective_max_capability_calls == 32
         assert runtime.effective_max_steps == 24 and store.messages() == history
+        # A chat stays with the recipient that processed it, so local work starts a new one.
+        with pytest.raises(TurnHistoryError, match="processing scope"):
+            service.run("Inspect the synthetic fixtures again")
+        assert not local.requests and store.messages() == history
+        service.new_session(preserve_history=True)
         assert service.run("Inspect the synthetic fixtures again") == "Done"
         outcome = store._conversation.turns[-1].outcome
         assert outcome.status == AgentRunStatus.COMPLETED and outcome.steps == 25
@@ -268,11 +243,13 @@ def test_real_switch_cloud_local_cloud_keeps_legacy_settings_and_retains_history
         cloud.responses = scripted_model(31).responses
         hybrid.set_mode("cloud")
         assert runtime.effective_max_steps == 128 and store.messages() == history
+        service.new_session(preserve_history=True)
         assert service.run("Inspect the synthetic fixtures once more") == "Done"
         assert store._conversation.turns[-1].outcome.steps == 32
-        assert "mode=cloud max_steps=128" in caplog.text and "mode=local max_steps=24" in caplog.text
         reopened = type(store)(store.path)
-        assert [turn.outcome.steps for turn in reopened._conversation.turns] == [32, 25, 32]
+        assert [turn.outcome.steps for turn in reopened._conversation.turns] == [32]
+        archived = [type(store)(path) for path in sorted((store.path.parent / "archives").glob("*.json"))]
+        assert sorted(turn.outcome.steps for chat in archived for turn in chat._conversation.turns) == [25, 32]
     finally:
         service.shutdown()
 

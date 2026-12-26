@@ -141,10 +141,12 @@ def test_actual_edit_read_report_is_returned_and_persisted(tmp_path):
     service.set_approval_requester(lambda record: service.resolve_approval(record.approval_id, True))
     try:
         answer = service.run("Fix main.py. Read current source and verify it. Report which checks ran.")
-        assert str(answer) == REPORT
+        # The model's report is kept verbatim; the recorded check evidence is stated beside it.
+        reported = REPORT + "\n\n**Verification notes**\n- Verification: no check result was recorded."
+        assert str(answer) == reported
         assert target.read_bytes() == b"new\r\nkeep\r\n"
         reopened = type(service.store)(service.store.path)
-        assert reopened.messages()[-1]["content"] == REPORT
+        assert reopened.messages()[-1]["content"] == reported
         assert len(reopened.turns()[-1].settled_calls) == 2
     finally:
         service.shutdown()

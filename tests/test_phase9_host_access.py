@@ -12,7 +12,6 @@ import app.settings.agent as agent_config_module
 from app.agent.bootstrap import AgentBootstrapError, build_agent_runtime
 from app.settings.agent import AgentFeatureConfig, load_agent_feature_config
 from app.agent.runtime import AgentRuntime
-from app.execution.audit import CallLifecycleState
 from app.security.host_access import (
     HostAccessPolicy,
     HostReadScope,
@@ -24,6 +23,8 @@ from app.conversation.question_projection import PROJECTION_PROMPT
 from app.conversation.store import ConversationStore
 from app.inference.engine import InferenceEngine
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
+from tests.support.engines import CancellableEngine
+from tests.support.receipts import settled_calls, settled_tools
 
 
 pytestmark = pytest.mark.skipif(
@@ -32,7 +33,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-class ScriptedModel(InferenceEngine):
+class ScriptedModel(CancellableEngine):
     def __init__(self, responses):
         self.responses = list(responses)
         self.requests: list[list[dict]] = []
@@ -201,8 +202,8 @@ def test_full_local_stat_reads_host_metadata_outside_portable_root(tmp_path: Pat
         )
         assert not str(outside.resolve()).startswith(str(portable_root.resolve()))
         assert private_content not in json.dumps(model.requests)
-        assert runtime.executor.journal.records[0].state == CallLifecycleState.COMPLETED
-        prompt = model.requests[0][0]["content"].casefold()
+        assert settled_calls(service)[0].result.success
+        prompt = model.requests[0][1]["content"].casefold()  # Conversation policy follows the task prompt.
         assert "enabled local filesystem drives" in prompt
         assert "current windows user's home directory" in prompt
         assert policy.permission_roots()
@@ -225,7 +226,7 @@ def test_full_local_relative_paths_resolve_from_current_user_home(tmp_path: Path
         result = model.requests[1][-1]["result"]
         assert result["success"] is True
         assert Path(result["output"]["path"]) == target.resolve()
-        assert runtime.executor.journal.records[0].state == CallLifecycleState.COMPLETED
+        assert settled_calls(service)[0].result.success
     finally:
         service.shutdown()
 
@@ -249,7 +250,8 @@ def test_full_local_special_paths_are_denied_before_execution(
         result = model.requests[1][-1]["result"]
         assert result["success"] is False
         assert result["error"]["code"] == "permission_denied"
-        assert runtime.executor.journal.records == ()
+        receipt, = settled_calls(service)
+        assert not receipt.result.success and receipt.result.output is None
     finally:
         service.shutdown()
 
@@ -264,7 +266,7 @@ def test_full_local_mode_preserves_ordinary_conversation_without_calls(tmp_path:
         assert answer.startswith("Pancakes")
         assert model.requests
         assert model.text_requests == []
-        assert runtime.executor.journal.records == ()
+        assert settled_tools(service) == []
     finally:
         service.shutdown()
 
@@ -278,8 +280,8 @@ def test_greeting_never_receives_filesystem_capabilities(tmp_path: Path):
         answer = service.run("hey")
         assert answer == "Hey! How can I help?"
         assert answer.question_batch is None
-        assert model.requests
-        assert model.text_requests == []  # Greetings must not invoke form extraction.
-        assert runtime.executor.journal.records == ()
+        # A greeting is answered as plain chat: no tool schemas and no form extraction.
+        assert model.requests == [] and len(model.text_requests) == 1
+        assert settled_tools(service) == []
     finally:
         service.shutdown()

@@ -1630,7 +1630,7 @@ def test_real_cloud_unlock_identifies_saved_key_and_requires_explicit_choice(qt,
     try:
         controller.start()
         assert not controller.window.startup_greeting.text() and not controller.window.startup_greeting.isVisible()
-        assert controller.window._runtime_mode_label() == "Locked"
+        assert not restarted.active and controller.window.service is None  # Nothing is opened before the password.
         page = controller.window.personal_profile_page
         page.password.setText(PASSWORD.decode())
         QTest.keyClick(page.password, Qt.Key.Key_Return)

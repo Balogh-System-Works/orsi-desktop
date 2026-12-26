@@ -49,7 +49,8 @@ def test_batch_source_mismatch_recovers_after_a_fresh_read(harness, mismatch, po
         assert approved == paths[:position]
         expected = ["after"] * position + ["current"] + ["before"] * (len(paths) - position - 1)
         assert [path.read_text() for path in paths] == expected
-        assert "read the current" in messages[-1]["content"].lower()
+        feedback = messages[-1]["content"].lower()
+        assert "a source edit was rejected" in feedback and "read" in feedback
         definitions = model.requests[-1][1]
         native_chat_messages(messages, definitions)
         wire = responses_input(messages, definitions)
@@ -64,7 +65,7 @@ def test_batch_source_mismatch_recovers_after_a_fresh_read(harness, mismatch, po
         return call("filesystem.read_text", {"path": str(target)}, "reread")
 
     def correct(messages):
-        source = messages[-1]["result"]["output"]
+        source = next(m for m in reversed(messages) if m.get("role") == "capability")["result"]["output"]
         assert source["text"] == "current" and source["source_complete"]
         corrected = list(edits(paths[position:], suffix="corrected"))
         corrected[0].arguments.update(old_text=source["text"], expected_sha256=source["sha256"])
@@ -82,11 +83,15 @@ def test_batch_source_mismatch_recovers_after_a_fresh_read(harness, mismatch, po
     result = service._turn_result
     assert result.status == AgentRunStatus.COMPLETED, result.message
     assert approved == paths and [p.read_text() for p in paths] == ["after"] * 3
-    assert result.capability_calls == len(result.settled_calls) == 5
-    assert [item.call.provider_call_id for item in result.settled_calls[:position + 1]] == [
-        call.provider_call_id for call in batch[:position + 1]]
+    # Every proposed call keeps a receipt, including those not dispatched after the rejection.
+    expected = len(paths) + 1 + (len(paths) - position)
+    assert result.capability_calls == len(result.settled_calls) == expected
+    assert [item.call.provider_call_id for item in result.settled_calls[:len(batch)]] == [
+        call.provider_call_id for call in batch]
+    assert [item.result.error.code.value for item in result.settled_calls[position:len(batch)]] == [
+        "invalid_arguments", *["not_dispatched"] * (len(paths) - position - 1)]
     turn = service.store.turns()[0]
-    assert len(turn.settled_calls) == 5
+    assert len(turn.settled_calls) == expected
     history = responses_input(service.store.agent_messages(openai_replay=True), model.requests[-1][1])
     assert [item["call_id"] for item in history if item.get("type") == "function_call_output"] == [
         item.call.provider_call_id for item in turn.settled_calls]
@@ -113,8 +118,9 @@ def test_repeated_batch_source_mismatch_can_be_corrected(harness):
     result = runtime.run([{"role": "user", "content": "Update the two files."}],
                          **run_arguments(app, project, policy))
     assert result.status == AgentRunStatus.COMPLETED and len(model.requests) == 5
-    assert result.capability_calls == len(result.settled_calls) == 5
-    assert all(item.result.error.code.value == "invalid_arguments" for item in result.settled_calls[:2])
+    assert result.capability_calls == len(result.settled_calls) == 7
+    assert [item.result.error.code.value for item in result.settled_calls[:4]] == [
+        "invalid_arguments", "not_dispatched", "invalid_arguments", "not_dispatched"]
     assert all(path.read_text() == "after" for path in paths)
 
 

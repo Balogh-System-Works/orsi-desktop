@@ -227,14 +227,12 @@ def test_stop_report_keeps_settled_changes_and_restores_without_replay(tmp_path,
         responses += [edit(2, path, "missing-1", "a"), read(3, path),
             edit(4, path, "missing-2", "b"), read(5, path), edit(6, path, "missing-3", "c"),
             read(7, path), read(8, path), read(9, path)]
-    if stop != "semantic":
-        responses.extend([ModelResponse.failure(ModelProtocolFailureCode.MALFORMED_RESPONSE, "Malformed reply.")] * 2)
+    responses.extend([ModelResponse.failure(ModelProtocolFailureCode.MALFORMED_RESPONSE, "Malformed reply.")] * 2)
     service, model, approvals = make_service(responses)
     answer = stopped_report(service, "Fix the requested files.")
     first = service.store.turns()[-1]
-    expected = (AgentRunStatus.SEMANTIC_CORRECTION_LIMIT if stop == "semantic"
-                else AgentRunStatus.PROTOCOL_FAILURE_LIMIT)
-    assert first.outcome.status == expected
+    # Rejected calls return to the model. Only unreadable replies end the turn.
+    assert first.outcome.status == AgentRunStatus.PROTOCOL_FAILURE_LIMIT
     assert "changed.py" in answer and "Remaining" in answer and answer.completion.incomplete
     assert changed.read_bytes() == b"new" and len(approvals) == 1
     count = len(model.requests)
@@ -382,7 +380,7 @@ def test_returned_batch_read_can_ground_the_next_response_without_rereading(tmp_
     service.run("Fix main.py.")
     assert service._turn_result.semantic_corrections == 2
     assert sum(c.call.capability == "filesystem.read_text" for c in service._turn_result.settled_calls) == 1
-    assert len(model.requests) == 5 and len(approvals) == 1 and path.read_bytes() == b"new"
+    assert len(model.requests) == 4 and len(approvals) == 1 and path.read_bytes() == b"new"
 
 
 def test_stop_report_identifies_the_failed_file_even_without_successful_changes(tmp_path, make_service):

@@ -10,9 +10,9 @@ from app.conversation.orchestrator import ConversationService
 from app.conversation.store import ConversationStore
 from app.conversation.status_dashboard import aggregate_conversation, status_document
 from app.inference.completion import CompletionMetadata, CompletionText, TokenUsage
-from app.inference.engine import InferenceEngine
 from app.inference.openai_metrics import OpenAIRequestMetrics
 from app.state.storage import JsonStore
+from tests.support.engines import CancellableEngine
 
 
 def completion(*, input=100, cached=40, output=20, total=None, reasoning=8, attempts=1,
@@ -146,7 +146,7 @@ def test_legacy_malformed_optional_records_and_unknown_context_are_safe():
     assert s["completed"] == 0 and s["compaction_failures"] is None
 
 
-class OfflineModel(InferenceEngine):
+class OfflineModel(CancellableEngine):
     mode = "cloud"
     available_modes = ("cloud",)
     active_model = "gpt-6-luna"
@@ -202,10 +202,10 @@ def test_status_cache_invalidates_on_conversation_change_and_reset(tmp_path, mon
         assert service.store.status_snapshot()["user_requests"] == 1 and len(calls) == 2
         service.new_session()
         assert service.store.status_snapshot()["user_requests"] == 0 and len(calls) == 3
-        service.store.forget_protected_state()
-        assert service.store._status_cache is None
     finally:
         service.shutdown()
+    service.store.forget_protected_state()
+    assert service.store._status_cache is None
 
 
 def test_other_slash_commands_retain_their_existing_dispatch(tmp_path):

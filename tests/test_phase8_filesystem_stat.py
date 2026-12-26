@@ -10,7 +10,9 @@ import pytest
 
 import app.settings.agent as agent_config_module
 from app.agent.bootstrap import build_agent_runtime
+from app.settings.compaction import CompactionConfig
 from app.settings.agent import (
+    AgentRuntimeLimits,
     AgentFeatureConfig,
     AgentRuntimeLimits,
     load_agent_feature_config,
@@ -24,9 +26,10 @@ from app.conversation.orchestrator import ConversationService
 from app.conversation.store import ConversationStore
 from app.inference.engine import InferenceEngine, InferenceUnavailable
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
+from tests.support.engines import CancellableEngine
 
 
-class ScriptedStatModel(InferenceEngine):
+class ScriptedStatModel(CancellableEngine):
     def __init__(self, responses):
         self.responses = list(responses)
         self.requests: list[list[dict]] = []
@@ -43,7 +46,7 @@ class ScriptedStatModel(InferenceEngine):
         return self.responses.pop(0)
 
 
-class BlockingStatModel(InferenceEngine):
+class BlockingStatModel(CancellableEngine):
     def __init__(self):
         self.started = Event()
         self.release = Event()
@@ -57,6 +60,9 @@ class BlockingStatModel(InferenceEngine):
         self.started.set()
         self.release.wait(2.0)
         return ModelResponse.text("late response")
+
+    def cancel_current_request(self):
+        self.release.set()
 
 
 def stat_call(path: str, *, provider_call_id: str = "provider-stat-1") -> ModelResponse:
@@ -113,6 +119,8 @@ def test_checked_in_config_enables_requested_read_capabilities(monkeypatch):
         "ORSI_ENABLE_SHELL_RUN",
         "ORSI_ENABLE_CONVERSATION_CONTEXT",
         "ORSI_ENABLE_CONTEXT_RECOVERY",
+        "ORSI_ENABLE_WEB_SEARCH",
+        "ORSI_ENABLE_AUTO_COMPACTION",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -135,6 +143,10 @@ def test_checked_in_config_enables_requested_read_capabilities(monkeypatch):
         context_recovery_enabled=True,
         conversation_context_enabled=True,
         full_local_read_enabled=True,
+        web_search_enabled=True,
+        auto_compaction=CompactionConfig(enabled=True),
+        runtime_limits=AgentRuntimeLimits(max_steps=None, max_model_requests=None, max_capability_calls=None,
+            cloud_max_steps=None, cloud_max_model_requests=None, cloud_max_capability_calls=None),
     )
 
 
@@ -251,7 +263,7 @@ def test_conversation_runs_real_stat_and_persists_only_user_and_final_text(
         answer = service.run("What is the size of sample.txt?")
 
         assert answer == "The file metadata is available."
-        assert len(model.requests) == 3
+        assert len(model.requests) == 2
         assert all(
             [definition.name for definition in definitions] == ["filesystem.stat"]
             for definitions in model.definitions
@@ -266,7 +278,8 @@ def test_conversation_runs_real_stat_and_persists_only_user_and_final_text(
             {"role": "user", "content": "What is the size of sample.txt?"},
             {"role": "assistant", "content": answer},
         ]
-        assert runtime.executor.journal.records[0].state == CallLifecycleState.COMPLETED
+        receipt, = store.turns()[0].settled_calls
+        assert receipt.result.success
         service.new_session()
         assert runtime.executor.journal.records == ()
         assert store.messages() == []
@@ -275,17 +288,16 @@ def test_conversation_runs_real_stat_and_persists_only_user_and_final_text(
 
 
 @pytest.mark.parametrize(
-    ("requested_path", "expected_code", "expected_state"),
+    ("requested_path", "expected_code"),
     [
-        ("missing.txt", "not_found", CallLifecycleState.FAILED),
-        ("{outside}", "permission_denied", CallLifecycleState.DENIED),
+        ("missing.txt", "not_found"),
+        ("{outside}", "permission_denied"),
     ],
 )
 def test_missing_and_outside_paths_return_structured_failures_without_content(
     tmp_path: Path,
     requested_path: str,
     expected_code: str,
-    expected_state: CallLifecycleState,
 ):
     outside = tmp_path / "outside.txt"
     private_body = "OUTSIDE-PRIVATE-CONTENT"
@@ -301,7 +313,8 @@ def test_missing_and_outside_paths_return_structured_failures_without_content(
         assert result["success"] is False
         assert result["error"]["code"] == expected_code
         assert private_body not in json.dumps(model.requests)
-        assert runtime.executor.journal.records[0].state == expected_state
+        receipt, = _store.turns()[0].settled_calls
+        assert receipt.result.error.code.value == expected_code and receipt.result.output is None
     finally:
         service.shutdown()
 
@@ -319,7 +332,7 @@ def test_agent_cancellation_preserves_a_durable_stopped_turn(tmp_path: Path):
         assert not worker.is_alive()
         assert result == ["The response was stopped."]
         assert store.messages()[0] == {"role": "user", "content": "Wait for the model"}
-        assert "Turn stopped (cancelled)" in store.messages()[1]["content"]
+        assert store.messages()[1]["content"] == "The response was stopped."
         assert store.turns()[0].outcome.status.value == "cancelled"
         assert ConversationStore(store.path).turns()[0].outcome.status.value == "cancelled"
     finally:
@@ -329,7 +342,7 @@ def test_agent_cancellation_preserves_a_durable_stopped_turn(tmp_path: Path):
 
 
 def test_chat_only_fallback_keeps_plain_prompt_and_boundary(tmp_path: Path):
-    class PlainModel:
+    class PlainModel(CancellableEngine):
         def __init__(self):
             self.messages = None
 
@@ -404,7 +417,7 @@ def test_application_bootstrap_wires_agent_only_when_enabled(monkeypatch, tmp_pa
         assert service.agent_enabled
         assert service.agent_runtime.registry.model_visible_names == ("filesystem.stat",)
         assert not hasattr(service, "office_connection")
-        assert service.run("hello") == "ready"
+        assert service.run("Explain tides") == "ready"
     finally:
         service.shutdown()
 

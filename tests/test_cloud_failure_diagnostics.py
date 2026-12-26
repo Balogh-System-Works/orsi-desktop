@@ -119,7 +119,7 @@ def test_image_clamp_has_its_own_phase_and_diagnostic_limit(monkeypatch, tmp_pat
     from app.conversation.store import ConversationStore
     from app.settings.cloud import load_cloud_config
     from tests.test_image_generation import image_payload
-    engine, client, bodies, _ = scripted_sdk(monkeypatch, [image_payload()], engine_config=load_cloud_config())
+    engine, client, bodies, _ = scripted_sdk(monkeypatch, [image_payload()], engine_config=load_cloud_config().model_copy(update={"default_model": "gpt-6-luna"}))
     service = ConversationService(engine, ConversationStore(tmp_path / 'chat.json'))
     try:
         result = service.run('Generate an image of a blue circle')
@@ -147,7 +147,7 @@ def test_local_protocol_stop_after_rejected_calls_has_explicit_reason_without_pr
         assert result.status == AgentRunStatus.PROTOCOL_FAILURE_LIMIT
         assert result.semantic_corrections == 3
         assert result.completion.local_stop_reason == 'protocol_failure_limit'
-        assert result.completion.finish_reason == 'agent_recovery_stop'
+        assert result.completion.finish_reason is None  # The provider reported no reason of its own.
         assert result.completion.failure_reason is None
         assert CompletionMetadata.model_validate_json(result.completion.model_dump_json()) == result.completion
     finally:

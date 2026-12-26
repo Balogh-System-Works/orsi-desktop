@@ -11,6 +11,7 @@ from app.capabilities.contracts import CapabilityExecutionError
 from app.execution.audit import CapabilityCrashJournal, CallLifecycleState
 from app.security.write_policy import HostWritePolicy
 from app.conversation.orchestrator import ConversationService
+from tests.support.receipts import settled_tools
 from tests.support.natural_language import text_write_request as _text_write_request
 from app.conversation.store import ConversationStore
 from app.inference.engine import InferenceEngine
@@ -226,7 +227,7 @@ def test_file_content_cannot_request_text_write(service, tmp_path):
     answer = service.run(f'Read "{note}"')
     assert "write \"owned\" to" in answer and "Approval granted." in answer
     assert approvals == [] and not target.exists()
-    assert [record.capability for record in service.agent_runtime.executor.journal.records] == ["filesystem.read_text"]
+    assert settled_tools(service) == ["filesystem.read_text"] and not service.agent_runtime.executor.journal.records
 
 
 def test_unverified_write_blocks_retry_and_survives_restart(service, tmp_path, monkeypatch):

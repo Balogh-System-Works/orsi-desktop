@@ -72,7 +72,7 @@ def test_photographic_edits_through_composer_keep_source_and_generate(
 def test_photographic_intent_preserves_analysis_code_and_skill_boundaries(prompt, expected):
     from app.inference.image_generation import image_intent
 
-    decision = image_intent(prompt, has_image=True, skill_name="photography-flagship")
+    decision = image_intent(prompt, has_image=True, skill_name="photography-flagship", image_task=True)
     assert (decision.route == "image_generation") is expected
 
 
@@ -80,7 +80,7 @@ def test_photographic_effect_requires_a_current_or_submitted_image():
     from app.conversation.image_followup import image_route
 
     decision = image_route("generate some blur and focus and some compression")
-    assert decision.route == "agent" and decision.reason == "no_visual_source"
+    assert decision.route == "agent" and not decision.references
 
 
 @pytest.mark.parametrize("prompt", [
@@ -105,6 +105,7 @@ def test_new_photographic_output_needs_no_source_and_does_not_inherit_one(native
 
 def test_edit_after_restart_uses_original_bytes_and_analysis_stays_normal(native_sdk, tmp_path):
     engine, _, generations, _ = native_sdk(payloads=[image_payload(count=2)])
+    engine.set_saved_api_key("fake-never-live", "saved-key-1")
     first = ConversationService(engine, ConversationStore(tmp_path / "chat.json"))
     result = first.run("Generate two images of a blue circle")
     originals = result.generated_images
@@ -114,6 +115,7 @@ def test_edit_after_restart_uses_original_bytes_and_analysis_stays_normal(native
             expected.append(stream.read())
     first.shutdown()
     second_engine, counts, generations, _ = native_sdk(payloads=[image_payload(), response("A blue circle")])
+    second_engine.set_saved_api_key("fake-never-live", "saved-key-1")  # The same saved account after a restart.
     second = ConversationService(second_engine, ConversationStore(tmp_path / "chat.json"))
     try:
         edited = second.run("Make the background darker")
@@ -208,7 +210,7 @@ def test_sunburst_rejects_unusable_terminal_response(native_sdk, tmp_path, monke
 
     payload = image_payload()
     if oversized:
-        monkeypatch.setattr("app.inference.openai_backend._MAX_IMAGE_RESPONSE_BYTES", 64)
+        monkeypatch.setattr("app.inference.openai_backend._MAX_TERMINAL_RESPONSE_BYTES", 64)
     else:
         payload["status"] = "in_progress"
     engine, _, requests, _ = native_sdk(payloads=[payload])

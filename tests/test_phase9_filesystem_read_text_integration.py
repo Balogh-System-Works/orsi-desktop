@@ -10,13 +10,14 @@ import app.settings.agent as agent_config_module
 from app.agent.bootstrap import build_agent_runtime
 from app.settings.agent import AgentFeatureConfig, load_agent_feature_config
 from app.agent.runtime import AgentRuntime
-from app.execution.audit import CallLifecycleState
 from app.security.host_access import HostAccessPolicy, HostReadScope
 from app.conversation.orchestrator import ConversationService
 from app.conversation.question_projection import PROJECTION_PROMPT
 from app.conversation.store import ConversationStore
 from app.inference.engine import InferenceEngine
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
+from tests.support.engines import CancellableEngine
+from tests.support.receipts import settled_calls, settled_tools
 
 
 pytestmark = pytest.mark.skipif(
@@ -25,7 +26,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-class DeterministicReadModel(InferenceEngine):
+class DeterministicReadModel(CancellableEngine):
     def __init__(self, conversation_response: str = "Please specify the exact file."):
         self.conversation_response = conversation_response
         self.text_requests: list[list[dict]] = []
@@ -222,12 +223,12 @@ def test_list_then_read_unique_stem_returns_actual_file_content(tmp_path: Path):
         assert "sample text content" not in answer.casefold()
         assert model.capability_requests
         assert model.text_requests == []
-        records = runtime.executor.journal.records
-        assert sorted(record.capability for record in records) == [
+        records = settled_calls(service)
+        assert sorted(settled_tools(service)) == [
             "filesystem.list",
             "filesystem.read_text",
         ]
-        assert all(record.state == CallLifecycleState.COMPLETED for record in records)
+        assert all(record.result.success for record in records)
     finally:
         service.shutdown()
 
@@ -243,7 +244,7 @@ def test_direct_exact_path_read_preserves_content_and_markdown_fences(tmp_path: 
 
         assert actual_content in answer
         assert "````text" in answer
-        assert [record.capability for record in runtime.executor.journal.records] == [
+        assert settled_tools(service) == [
             "filesystem.read_text"
         ]
         assert model.capability_requests
@@ -265,9 +266,7 @@ def test_file_content_cannot_trigger_another_capability(tmp_path: Path):
         answer = service.run("Read note.txt")
 
         assert hostile in answer
-        assert sorted(
-            record.capability for record in runtime.executor.journal.records
-        ) == [
+        assert sorted(settled_tools(service)) == [
             "filesystem.list",
             "filesystem.read_text",
         ]
@@ -288,17 +287,11 @@ def test_ambiguous_extensionless_listing_name_is_not_guessed(tmp_path: Path):
         answer = service.run("Read report")
 
         assert answer == "Please specify the exact file."
-        assert [record.capability for record in runtime.executor.journal.records] == [
+        assert settled_tools(service) == [
             "filesystem.list"
         ]
         assert model.capability_requests
-        assert len(model.text_requests) == 1
-        projection = model.text_requests[0]
-        assert projection[0] == {"role": "system", "content": PROJECTION_PROMPT}
-        assert len(projection) == 2 and projection[1]["role"] == "user"
-        assert json.loads(projection[1]["content"]) == {
-            "current_request": "Read report", "assistant_reply": answer,
-        }
+        assert model.text_requests == []  # Only task and interview requests can turn a reply into a form.
     finally:
         service.shutdown()
 

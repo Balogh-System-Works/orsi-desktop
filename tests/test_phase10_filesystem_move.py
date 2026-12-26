@@ -16,6 +16,8 @@ from tests.support.natural_language import move_request as _move_request
 from app.conversation.store import ConversationStore
 from app.inference.engine import InferenceEngine
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
+from tests.support.engines import CancellableEngine
+from tests.support.receipts import settled_tools
 
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows host-write adapter.")
@@ -24,7 +26,7 @@ pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows host-write adap
 _PROVIDER_CALL_COUNTER = 0
 
 
-class PlannerMoveModel(InferenceEngine):
+class PlannerMoveModel(CancellableEngine):
     def __init__(self):
         self.active_listing_path: str | None = None
 
@@ -230,7 +232,7 @@ def test_moves_active_listing_file_to_documents_without_model_planner(tmp_path):
         assert answer == f"Moved file: {destination} (7 bytes, created)."
         assert not source.exists()
         assert destination.read_text(encoding="utf-8") == "move me"
-        assert sorted(record.capability for record in runtime.executor.journal.records) == [
+        assert sorted(settled_tools(service)) == [
             "filesystem.list",
             "filesystem.move",
         ]
@@ -348,7 +350,7 @@ def test_file_content_cannot_request_move(service, tmp_path):
     answer = service.run(f'Read "{note}"')
     assert "move" in answer and "Approval granted." in answer
     assert approvals == [] and source.exists() and not destination.exists()
-    assert [record.capability for record in service.agent_runtime.executor.journal.records] == ["filesystem.read_text"]
+    assert settled_tools(service) == ["filesystem.read_text"]
 
 
 def test_unverified_move_blocks_retry_and_survives_restart(service, tmp_path, monkeypatch):
@@ -364,8 +366,7 @@ def test_unverified_move_blocks_retry_and_survives_restart(service, tmp_path, mo
 
     monkeypatch.setattr(move_module, "move_file", fail_after_move)
     service.set_approval_requester(lambda record: service.resolve_approval(record.approval_id, True))
-    with pytest.raises(RuntimeError, match="(?i)review"):
-        service.run(f'move "{source}" to "{destination}"')
+    assert "review" in service.run(f'move "{source}" to "{destination}"').lower()
     assert not source.exists()
     assert destination.read_text(encoding="utf-8") == "final"
     journal = service.agent_runtime.executor.journal

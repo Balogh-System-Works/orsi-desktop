@@ -145,13 +145,14 @@ def test_plain_request_retains_output_setting(tmp_path, native_sdk, luna_rate_co
     assert not counts and bodies[0]['max_output_tokens'] == 128_000
 
 
-def test_count_retries_consume_request_capacity_and_quota_is_not_retried(tmp_path, native_sdk):
-    attempt = []
+@pytest.mark.parametrize('status,body,code', [
+    (500, {'message': 'private'}, CloudErrorCode.PROVIDER_UNAVAILABLE),
+    (429, {'code': 'insufficient_quota', 'message': 'private'}, CloudErrorCode.QUOTA),
+])
+def test_failed_count_consumes_request_capacity_and_is_not_retried(tmp_path, native_sdk, status, body, code):
+    # Only the reply loop retries. A failed count stops before anything is generated.
     def failure(request):
-        attempt.append(request)
-        if len(attempt) == 1:
-            return httpx.Response(500, headers={'retry-after-ms': '1'}, json={'error': {'message': 'private'}})
-        return httpx.Response(429, json={'error': {'code': 'insufficient_quota', 'message': 'private'}})
+        return httpx.Response(status, headers={'retry-after-ms': '1'}, json={'error': body})
     settings = load_cloud_config().model_copy(update={'max_retries': 3, 'rate_limits': limits()})
     engine, counts, bodies, _ = native_sdk(failure=failure, engine_config=settings)
     clock = Clock()
@@ -160,9 +161,9 @@ def test_count_retries_consume_request_capacity_and_quota_is_not_retried(tmp_pat
     ref = service.store.attachment_store.import_bytes(b'source', name='source.txt')
     with pytest.raises(CloudInferenceError) as error:
         service.run('Read', attachments=[ref])
-    assert error.value.code == CloudErrorCode.QUOTA
-    assert len(counts) == 2 and not bodies
-    assert len(engine._rate_pacer.budgets[engine.active_model].ledger) == 2
+    assert error.value.code == code
+    assert len(counts) == 1 and not bodies
+    assert len(engine._rate_pacer.budgets[engine.active_model].ledger) == 1
 
 
 def test_exact_image_and_file_metadata_boundaries_without_gui_network(tmp_path, native_sdk):

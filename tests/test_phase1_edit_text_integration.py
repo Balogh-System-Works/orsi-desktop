@@ -42,8 +42,11 @@ class EditModel(InferenceEngine):
 
     def respond_with_capabilities(self, messages, capabilities):
         self.seen.append(tuple(item.name for item in capabilities))
-        if messages[-1].get("role") == "capability":
-            return ModelResponse.text(json.dumps(messages[-1]["result"]))
+        # Recovery guidance can follow the tool result, so look for one since the request.
+        request = max(index for index, message in enumerate(messages) if message.get("role") == "user")
+        results = [message["result"] for message in messages[request:] if message.get("role") == "capability"]
+        if results:
+            return ModelResponse.text(json.dumps(results[-1]))
         self.counter += 1
         return ModelResponse.calls((ModelCapabilityCall(provider_call_id=f"edit-{self.counter}",
                                   capability="filesystem.edit_text", arguments=self.arguments),))

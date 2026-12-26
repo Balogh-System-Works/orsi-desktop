@@ -230,9 +230,9 @@ def test_history_and_general_controls_translate_without_changing_drafts(app, tmp
 def test_model_browser_translates_status_but_keeps_model_ids(app, error, expected):
     from app.ui.api_models import ApiModelsPanel
     language_runtime().apply(language_runtime().prepare("hu"))
-    snapshot = SimpleNamespace(revision="synthetic", loading=False, stale=False,
+    snapshot = SimpleNamespace(revision="synthetic", loading=False, stale=False, cached=False,
                                error=error, complete=True, models=(None,), fetched_at=None)
-    discovery = SimpleNamespace(snapshot=lambda: snapshot, refresh=Mock())
+    discovery = SimpleNamespace(snapshot=lambda **_: snapshot, refresh=Mock(), remember=lambda: True)
     entry = {"id": "Chat", "role": "Chat", "support": "Compatible chat", "listed": True, "shutdown_date": None}
     cloud = SimpleNamespace(model_discovery=discovery, has_api_key=False, active_model="Chat",
                             catalog=SimpleNamespace(selection_notice=None, view=lambda _: [entry]))

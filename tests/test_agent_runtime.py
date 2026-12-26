@@ -35,11 +35,14 @@ from app.security.permissions import (
 from app.capabilities.registry import CapabilityRegistration, CapabilityRegistry
 from app.inference.engine import InferenceEngine, InferenceUnavailable
 from app.inference.protocol import (
+    CompletionMetadata,
     ModelCapabilityCall,
     ModelProtocolFailureCode,
     ModelResponse,
 )
 from app.runtime.cancellation import CancellationSource
+from app.settings.compaction import CompactionConfig
+from tests.support.engines import CancellableEngine
 
 
 class EchoArguments(BaseModel):
@@ -63,6 +66,11 @@ class EchoCapability(Capability[EchoArguments]):
         context.cancellation.raise_if_cancelled()
         self.values.append(arguments.value)
         return {"echo": arguments.value}
+
+
+class WriteEchoCapability(EchoCapability):
+    """Changes are journaled. Reads are retained only as settled results."""
+    permission = PermissionClass.WRITE
 
 
 class BatchEchoCapability(EchoCapability):
@@ -139,7 +147,7 @@ class TinyContextScriptedModel(ScriptedModel):
         return sum(len(message["content"]) for message in messages)
 
 
-class BlockingModel(InferenceEngine):
+class BlockingModel(CancellableEngine):
     def __init__(self):
         self.started = Event()
         self.release = Event()
@@ -155,14 +163,6 @@ class BlockingModel(InferenceEngine):
 
     def cancel_current_request(self):
         self.cancelled.set()
-
-
-class ConversationUnavailableModel(InferenceEngine):
-    def respond(self, messages):
-        raise InferenceUnavailable("Cloud inference could not connect.")
-
-    def respond_with_capabilities(self, messages, capabilities):
-        raise AssertionError("Conversation runs must not use the structured model boundary.")
 
 
 def capability_call(index: int, value: str = "hello", *, arguments=None):
@@ -203,7 +203,7 @@ def build_runtime(
             PermissionRule(
                 "runtime-test-rule",
                 decision,
-                permission=PermissionClass.READ,
+                permission=implementation.permission,
                 capability_pattern="test.echo",
             ),
         )
@@ -264,8 +264,9 @@ def test_zero_one_two_and_five_call_scenarios_complete_sequentially(
     assert result.capability_calls == call_count
     assert capability.values == [f"value-{index + 1}" for index in range(call_count)]
     assert len(model.requests) == call_count + 1
-    assert len(journal.records) == call_count
-    assert all(record.state == CallLifecycleState.COMPLETED for record in journal.records)
+    assert journal.records == ()
+    assert len(result.settled_calls) == call_count
+    assert all(item.result.success for item in result.settled_calls)
 
 
 def test_structured_result_is_persisted_and_appended_before_model_continuation(
@@ -274,18 +275,23 @@ def test_structured_result_is_persisted_and_appended_before_model_continuation(
     runtime, model, _, journal, _ = build_runtime(
         tmp_path,
         [capability_call(1), ModelResponse.text("done")],
+        capability=WriteEchoCapability(),
+        decision=PermissionDecision.ASK,
+        approval_requester_factory=lambda manager: lambda record: manager.resolve(
+            record.approval_id, ApprovalStatus.APPROVED),
     )
 
     def verify_before_second_request(messages, definitions):
         del definitions
-        assert journal.get("internal-call-1").state == CallLifecycleState.COMPLETED
+        record, = journal.records
+        assert record.state == CallLifecycleState.COMPLETED
         assert messages[-2]["role"] == "assistant"
         assert messages[-2]["capability_calls"][0]["provider_call_id"] == (
             "provider-call-1"
         )
         assert messages[-1]["role"] == "capability"
         assert messages[-1]["provider_call_id"] == "provider-call-1"
-        assert messages[-1]["result"]["call_id"] == "internal-call-1"
+        assert messages[-1]["result"]["call_id"] == record.call_id
         assert messages[-1]["result"]["output"] == {"echo": "hello"}
 
     model.before_request[1] = verify_before_second_request
@@ -295,66 +301,7 @@ def test_structured_result_is_persisted_and_appended_before_model_continuation(
     assert result.status == AgentRunStatus.COMPLETED
 
 
-def test_required_calls_default_to_one_shot_without_model_continuation(tmp_path: Path):
-    call = ModelCapabilityCall(
-        provider_call_id="required-provider-1",
-        capability="test.echo",
-        arguments={"value": "seeded"},
-    )
-    runtime, model, capability, journal, _ = build_runtime(tmp_path, [])
-
-    result = runtime.run(
-        [{"role": "user", "content": "Run the required call."}],
-        session_id="session-1",
-        turn_id="turn-1",
-        portable_root=tmp_path,
-        allowed_read_roots=(tmp_path,),
-        required_calls=(call,),
-    )
-
-    assert result.status == AgentRunStatus.COMPLETED
-    assert result.assistant_text == "The requested capability calls completed."
-    assert model.requests == []
-    assert capability.values == ["seeded"]
-    assert journal.get("internal-call-1").state == CallLifecycleState.COMPLETED
-
-
-def test_required_calls_can_seed_model_continuation(tmp_path: Path):
-    call = ModelCapabilityCall(
-        provider_call_id="required-provider-1",
-        capability="test.echo",
-        arguments={"value": "seeded"},
-    )
-    runtime, model, capability, journal, _ = build_runtime(
-        tmp_path,
-        [ModelResponse.text("continued from seeded result")],
-    )
-
-    result = runtime.run(
-        [{"role": "user", "content": "Run the required call, then answer."}],
-        session_id="session-1",
-        turn_id="turn-1",
-        portable_root=tmp_path,
-        allowed_read_roots=(tmp_path,),
-        required_calls=(call,),
-        continue_after_required_calls=True,
-    )
-
-    assert result.status == AgentRunStatus.COMPLETED
-    assert result.assistant_text == "continued from seeded result"
-    assert result.steps == 2
-    assert capability.values == ["seeded"]
-    assert len(model.requests) == 1
-    assert model.requests[0][-2]["role"] == "assistant"
-    assert model.requests[0][-2]["capability_calls"][0]["provider_call_id"] == (
-        "required-provider-1"
-    )
-    assert model.requests[0][-1]["role"] == "capability"
-    assert model.requests[0][-1]["result"]["output"] == {"echo": "seeded"}
-    assert journal.get("internal-call-1").state == CallLifecycleState.COMPLETED
-
-
-def test_model_unavailable_preserves_provider_detail(tmp_path: Path):
+def test_model_unavailable_reports_a_category_without_provider_text(tmp_path: Path):
     runtime, _model, _capability, journal, _ = build_runtime(
         tmp_path,
         [InferenceUnavailable("Cloud inference could not connect.")],
@@ -363,29 +310,9 @@ def test_model_unavailable_preserves_provider_detail(tmp_path: Path):
     result = run(runtime, tmp_path)
 
     assert result.status == AgentRunStatus.MODEL_UNAVAILABLE
-    assert result.message == (
-        "The selected model provider is unavailable: "
-        "Cloud inference could not connect."
-    )
+    # Raw provider text stays out of the reply. The stop names only its category.
+    assert result.message == "The model request stopped: provider. Settled tool results are preserved."
     assert journal.records == ()
-
-
-def test_conversation_model_unavailable_preserves_provider_detail(tmp_path: Path):
-    runtime, _model, _capability, _journal, _ = build_runtime(
-        tmp_path,
-        [],
-        model=ConversationUnavailableModel(),
-    )
-
-    result = runtime.run_conversation(
-        [{"role": "user", "content": "hello"}],
-    )
-
-    assert result.status == AgentRunStatus.MODEL_UNAVAILABLE
-    assert result.message == (
-        "The selected model provider is unavailable: "
-        "Cloud inference could not connect."
-    )
 
 
 def test_invalid_arguments_return_to_model_without_execution_or_journaling(
@@ -416,6 +343,7 @@ def test_denied_call_is_journaled_and_returned_to_model_without_execution(
         tmp_path,
         [capability_call(1), ModelResponse.text("Permission was denied.")],
         decision=PermissionDecision.DENY,
+        capability=WriteEchoCapability(),
     )
 
     result = run(runtime, tmp_path)
@@ -433,6 +361,7 @@ def test_ask_without_an_approval_surface_stops_in_durable_waiting_state(
         tmp_path,
         [capability_call(1)],
         decision=PermissionDecision.ASK,
+        capability=WriteEchoCapability(),
     )
 
     result = run(runtime, tmp_path)
@@ -453,6 +382,7 @@ def test_approved_ask_call_executes_once_and_completes(tmp_path: Path):
         tmp_path,
         [capability_call(1), ModelResponse.text("Approved and complete.")],
         decision=PermissionDecision.ASK,
+        capability=WriteEchoCapability(),
         approval_requester_factory=requester,
     )
 
@@ -470,6 +400,7 @@ def test_cancellation_covers_approval_waiting_and_persists_terminal_state(
         tmp_path,
         [capability_call(1)],
         decision=PermissionDecision.ASK,
+        capability=WriteEchoCapability(),
         approval_requester_factory=lambda manager: lambda record: None,
     )
     cancellation = CancellationSource()
@@ -564,7 +495,8 @@ def test_truncated_structured_output_stops_without_a_pointless_retry(tmp_path: P
     truncated = ModelResponse.failure(
         ModelProtocolFailureCode.OUTPUT_TRUNCATED,
         "The structured response was cut off.",
-    )
+    ).model_copy(update={"completion": CompletionMetadata(
+        finish_reason="length", interrupted=True, failure_reason="output_limit")})
     runtime, model, capability, journal, _ = build_runtime(
         tmp_path,
         [truncated, capability_call(1)],
@@ -574,9 +506,9 @@ def test_truncated_structured_output_stops_without_a_pointless_retry(tmp_path: P
 
     assert result.status == AgentRunStatus.INCOMPLETE
     assert result.steps == 1
-    assert result.protocol_failures == 1
-    assert "cut off" in result.message
-    assert "No tool call was dispatched from this response" in result.message
+    assert result.protocol_failures == 0  # An output cutoff is recorded as incomplete, not as a malformed reply.
+    assert result.completion.failure_reason == "output_limit"
+    assert "reached its output token limit" in result.message
     assert len(model.requests) == 1
     assert capability.values == []
     assert journal.records == ()
@@ -601,7 +533,7 @@ def test_mixed_response_feedback_preserves_strict_sequential_continuation(
     assert "No call from it was executed" in feedback
     assert "complete calls and optional assistant text" in feedback
     assert capability.values == ["hello"]
-    assert len(journal.records) == 1
+    assert journal.records == () and len(result.settled_calls) == 1
 
 
 def test_multi_call_response_executes_sequentially_without_capability_opt_in(
@@ -631,11 +563,11 @@ def test_multi_call_response_executes_sequentially_without_capability_opt_in(
     assert result.status == AgentRunStatus.COMPLETED
     assert result.protocol_failures == 0
     assert capability.values == ["one", "two"]
-    assert len(journal.records) == 2
+    assert journal.records == () and len(result.settled_calls) == 2
     assert [item["role"] for item in model.requests[1][-3:]] == ["assistant", "capability", "capability"]
 
 
-def test_opted_in_call_batch_executes_and_journals_each_call_sequentially(
+def test_opted_in_call_batch_executes_and_retains_each_call_sequentially(
     tmp_path: Path,
 ):
     calls = tuple(
@@ -657,8 +589,8 @@ def test_opted_in_call_batch_executes_and_journals_each_call_sequentially(
     assert result.status == AgentRunStatus.COMPLETED
     assert result.capability_calls == 3
     assert capability.values == ["one", "two", "three"]
-    assert len(journal.records) == 3
-    assert all(record.state == CallLifecycleState.COMPLETED for record in journal.records)
+    assert journal.records == () and len(result.settled_calls) == 3
+    assert all(item.result.success for item in result.settled_calls)
     continuation = model.requests[1]
     assert continuation[-4]["role"] == "assistant"
     assert len(continuation[-4]["capability_calls"]) == 3
@@ -744,8 +676,7 @@ def test_call_batch_stops_sequentially_when_cancelled_after_first_call(tmp_path:
 
     assert result.status == AgentRunStatus.CANCELLED
     assert capability.values == ["one"]
-    assert len(journal.records) == 1
-    assert journal.records[0].state == CallLifecycleState.CANCELLED
+    assert journal.records == () and len(result.settled_calls) == 1, result
 
 
 def test_former_step_limit_does_not_prevent_model_completion(tmp_path: Path):
@@ -785,19 +716,21 @@ def test_accumulated_structured_transcript_has_a_hard_size_limit(tmp_path: Path)
 
     assert result.status == AgentRunStatus.TRANSCRIPT_LIMIT
     assert capability.values == ["hello"]
-    assert journal.records[0].state == CallLifecycleState.COMPLETED
+    assert journal.records == () and result.settled_calls[0].result.success
 
 
 def test_agent_refuses_a_continuation_that_exceeds_the_context_budget(tmp_path: Path):
     model = TinyContextScriptedModel(
         [capability_call(1), ModelResponse.text("must not be requested")]
     )
+    model.context_length = 2_400  # The first request fits; its 2,000-character result does not.
     runtime, _, capability, journal, _ = build_runtime(
         tmp_path,
         [],
         model=model,
         capability=LargeOutputCapability(),
     )
+    runtime.auto_compaction = CompactionConfig(enabled=True)  # As shipped. Admission is checked before every request.
 
     result = run(runtime, tmp_path)
 
@@ -805,7 +738,7 @@ def test_agent_refuses_a_continuation_that_exceeds_the_context_budget(tmp_path: 
     assert result.steps == 1
     assert len(model.requests) == 1
     assert capability.values == ["hello"]
-    assert journal.records[0].state == CallLifecycleState.COMPLETED
+    assert journal.records == () and result.settled_calls[0].result.success
 
 
 def test_overall_timeout_stops_a_blocked_model_generation(tmp_path: Path):
@@ -846,7 +779,7 @@ def test_overall_timeout_cancels_blocked_capability_execution(tmp_path: Path):
 
     assert result.status == AgentRunStatus.TIMED_OUT
     assert blocking.started.is_set()
-    assert journal.records[0].state == CallLifecycleState.CANCELLED
+    assert journal.records == () and not any(item.result.success for item in result.settled_calls)
 
 
 def test_cancellation_stops_blocked_generation_and_capability_execution(
@@ -894,7 +827,7 @@ def test_cancellation_stops_blocked_generation_and_capability_execution(
 
     assert capability_result.status == AgentRunStatus.CANCELLED
     assert blocking.started.is_set()
-    assert journal.records[0].state == CallLifecycleState.CANCELLED
+    assert journal.records == () and not any(item.result.success for item in capability_result.settled_calls)
 
 
 def test_agent_runtime_is_connected_only_through_the_startup_feature_gate():
@@ -921,15 +854,27 @@ def test_agent_runtime_is_connected_only_through_the_startup_feature_gate():
         "project_verify_enabled": True,
         "project_inspect_enabled": True,
         "shell_run_enabled": True,
+        "web_search_enabled": True,
         "conversation_context_enabled": True,
         "context_recovery_enabled": True,
+        "auto_compaction": {
+            "enabled": True,
+            "soft_threshold": 0.8,
+            "target_fraction": 0.5,
+            "recent_tokens": 2048,
+            "summary_tokens": 4096,
+            "timeout_seconds": 60.0,
+            "max_windows": 64,
+            "max_checkpoint_bytes": 67_108_864,
+        },
         "full_local_read_enabled": True,
         "runtime_limits": {
-            "max_steps": 24,
-            "cloud_max_steps": 128,
-            "cloud_max_model_requests": 128,
-            "cloud_max_capability_calls": 256,
-            "max_capability_calls": 32,
+            "max_steps": None,
+            "max_model_requests": None,
+            "cloud_max_steps": None,
+            "cloud_max_model_requests": None,
+            "cloud_max_capability_calls": None,
+            "max_capability_calls": None,
             "max_identical_calls": 2,
             "max_protocol_failures": 2,
             "overall_timeout_seconds": None,

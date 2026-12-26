@@ -14,16 +14,16 @@ from app.conversation.personality import get_personality, with_personality
 from app.conversation.response_language import with_response_language
 from app.conversation.store import ConversationStore
 from app.inference.completion import CompletionMetadata, CompletionText, TokenUsage
-from app.inference.engine import InferenceEngine
 from app.inference.protocol import ModelCapabilityCall, ModelResponse, native_chat_messages
 from app.runtime.cancellation import CancellationSource, TaskCancelled
 from app.runtime.skills import SkillCandidate, SkillRegistry, select_skill
 from app.runtime.skills.selection import SELECTOR_SYSTEM_PROMPT, MAX_SELECTOR_CANDIDATES
 from app.settings.agent import AgentFeatureConfig
 from tests.fixtures.skill_routing import CANDIDATES, FRONTEND_BODY, ROUTING_CASES
+from tests.support.engines import CancellableEngine
 
 
-class Recorder(InferenceEngine):
+class Recorder(CancellableEngine):
     context_length = 16384
     max_response_tokens = 128
 
@@ -44,7 +44,8 @@ class Recorder(InferenceEngine):
         return "reply"
 
     def respond_with_capabilities(self, messages, capabilities):
-        self.answer_requests.append((deepcopy(messages), tuple(capabilities)))
+        # The runtime's task prompt comes first. Keep the conversation policy that carries the skill.
+        self.answer_requests.append((deepcopy(messages[1:]), tuple(capabilities)))
         return next(self.agent_responses, ModelResponse.text("reply"))
 
 

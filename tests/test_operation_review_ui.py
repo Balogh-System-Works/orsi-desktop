@@ -117,7 +117,7 @@ def test_closing_window_closes_review_without_acknowledging(ui):
     dialog.finished.connect(lambda _: cleared.append(dialog.details.toPlainText()))
     window.close()
     app.processEvents()
-    assert window._operation_review_dialog is None and cleared == [""]
+    assert window._operation_review_dialog is None and cleared and not any(cleared)
     assert journal.review_required
 
 

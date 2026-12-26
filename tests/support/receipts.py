@@ -49,3 +49,12 @@ def browser(key="ui", **output):
 
 def review(request, *calls, tools=TOOLS, deliveries=DELIVERED, vision=True, current=None):
     return completion_report(request, calls, tools, deliveries, vision=vision, current=current)
+
+
+def settled_calls(service):
+    """Every retained tool result in turn order. The crash journal records only changes."""
+    return [item for turn in service.store.turns() for item in turn.settled_calls]
+
+
+def settled_tools(service):
+    return [item.call.capability for item in settled_calls(service)]

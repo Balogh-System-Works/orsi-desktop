@@ -53,6 +53,7 @@ from app.inference.tool_repair import (
 )
 from app.inference.contracts import ModelCapabilityDefinition
 from app.runtime.cancellation import CancellationToken
+from tests.support.engines import CancellableEngine
 
 
 class EchoArguments(BaseModel):
@@ -96,7 +97,7 @@ class TextOnlyStructuredFallbackModel(InferenceEngine):
         return self.responses.pop(0)
 
 
-class NativeScriptedModel(InferenceEngine):
+class NativeScriptedModel(CancellableEngine):
     def __init__(self, responses):
         self.responses = list(responses)
         self.requests: list[list[dict]] = []

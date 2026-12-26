@@ -122,7 +122,7 @@ def test_single_source_analysis_answer_is_preserved(user_text):
 
 def test_remaining_api_capacity_fits_a_useful_reply_without_waiting_or_changing_profile(make_engine):
     clock, bodies = Clock(), []
-    settings = load_cloud_config().model_copy(update={"rate_limits": limits()})
+    settings = load_cloud_config().model_copy(update={"default_model": "gpt-6-luna", "rate_limits": limits()})
     def handle(request):
         bodies.append(json.loads(request.content))
         return sse_response(response())

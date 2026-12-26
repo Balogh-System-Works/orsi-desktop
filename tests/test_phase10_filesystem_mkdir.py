@@ -17,12 +17,14 @@ from tests.support.natural_language import folder_creation_target as _folder_cre
 from app.conversation.store import ConversationStore
 from app.inference.engine import InferenceEngine
 from app.inference.protocol import ModelCapabilityCall, ModelResponse
+from tests.support.engines import CancellableEngine
+from tests.support.receipts import settled_tools
 
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows host-write adapter.")
 
 
-class PlannerMkdirModel(InferenceEngine):
+class PlannerMkdirModel(CancellableEngine):
     def respond(self, messages):
         return "Conversation only."
 
@@ -109,7 +111,7 @@ def _render_result(result: dict) -> str:
         return "The requested capability call completed."
 
 
-class NaturalLanguageMkdirPlanner(InferenceEngine):
+class NaturalLanguageMkdirPlanner(CancellableEngine):
     def __init__(self):
         self.requests: list[list[dict]] = []
         self.next_call = 1
@@ -276,7 +278,7 @@ def test_creates_folder_inside_named_desktop_folder_without_model_planner(tmp_pa
 
         assert f"Created empty folder: {target}" == answer
         assert target.is_dir()
-        assert sorted(record.capability for record in runtime.executor.journal.records) == [
+        assert sorted(settled_tools(service)) == [
             "filesystem.find",
             "filesystem.mkdir",
         ]
@@ -309,7 +311,7 @@ def test_creates_folder_on_desktop_without_model_planner(tmp_path):
 
         assert f"Created empty folder: {target}" == answer
         assert target.is_dir()
-        assert sorted(record.capability for record in runtime.executor.journal.records) == [
+        assert sorted(settled_tools(service)) == [
             "filesystem.mkdir",
             "filesystem.stat",
         ]
@@ -434,8 +436,7 @@ def test_unverified_creation_blocks_retry_and_survives_restart(service, tmp_path
 
     monkeypatch.setattr(mkdir_module, "create_child_directory", fail_after_creation)
     service.set_approval_requester(lambda record: service.resolve_approval(record.approval_id, True))
-    with pytest.raises(RuntimeError, match="(?i)review"):
-        service.run(f"mkdir {target}")
+    assert "review" in service.run(f"mkdir {target}").lower()
     assert target.is_dir()
     journal = service.agent_runtime.executor.journal
     assert journal.review_required
@@ -462,8 +463,7 @@ def test_result_persistence_failure_blocks_live_session_and_restart(service, tmp
     executor = service.agent_runtime.executor
     monkeypatch.setattr(executor.journal, "record_result", fail_to_record)
     service.set_approval_requester(lambda record: service.resolve_approval(record.approval_id, True))
-    with pytest.raises(RuntimeError, match="(?i)review"):
-        service.run(f"mkdir {target}")
+    assert "review" in service.run(f"mkdir {target}").lower()
     assert target.is_dir() and executor.review_required
     with pytest.raises(RuntimeError, match="(?i)review"):
         service.run(f"mkdir {tmp_path / 'blocked'}")
@@ -481,7 +481,7 @@ def test_file_content_cannot_request_folder_creation(service, tmp_path):
     service.set_approval_requester(approvals.append)
     assert text in service.run(f'Read "{note}"')
     assert approvals == [] and not target.exists()
-    assert [record.capability for record in service.agent_runtime.executor.journal.records] == ["filesystem.read_text"]
+    assert settled_tools(service) == ["filesystem.read_text"]
 
 
 def test_expired_approval_cannot_be_revived(service, tmp_path):
@@ -551,8 +551,7 @@ def test_interruption_after_creation_is_unknown_not_cancelled(service, tmp_path,
     monkeypatch.setattr(mkdir_module, "create_child_directory", interrupt)
     service.set_approval_requester(lambda record: service.resolve_approval(record.approval_id, True))
     target = tmp_path / interruption
-    with pytest.raises(RuntimeError, match="(?i)review"):
-        service.run(f"mkdir {target}")
+    assert "review" in service.run(f"mkdir {target}").lower()
     assert target.is_dir()
     assert service.agent_runtime.executor.journal.review_required
 
@@ -602,7 +601,7 @@ def test_window_approval_end_to_end(service, tmp_path, action):
         elif action == "escape":
             QTest.keyClick(panel, Qt.Key.Key_Escape)
         elif action == "expire":
-            clock[0] = 61.0
+            clock[0] = 301.0  # Interactive reviews last 300 seconds.
         else:
             window.close()
         wait_until(lambda: window.thread is None)

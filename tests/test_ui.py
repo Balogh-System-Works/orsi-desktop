@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import tempfile
+from time import monotonic
 import unittest
 from unittest.mock import patch
 
@@ -196,6 +197,11 @@ class UiTests(unittest.TestCase):
                 self.assertEqual(len(list((path.parent / "archives").glob("*.json"))), 1)
             finally:
                 window.close()
+                # Closing saves the session in the background. The folder must outlast that.
+                deadline = monotonic() + 10
+                while not window._close_complete and monotonic() < deadline:
+                    QTest.qWait(10)
+                self.assertTrue(window._close_complete)
 
     def test_new_session_button_clears_view_without_resetting_persisted_session(self):
         class FakeService:
@@ -985,9 +991,12 @@ class UiTests(unittest.TestCase):
                         int(Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextExpandTabs),
                         label.text(),
                     )
-                    self.assertLessEqual(label.width(), max(24, bounds.width() + 4))
-                    self.assertGreaterEqual(label.height(), bounds.height())
                     margins = message.layout().contentsMargins()
+                    # A very short message still leaves room for its sent time below the bubble.
+                    sent_time = next(row for row in window.chat.findChildren(QWidget) if getattr(row, "message", None) is message).sent_time
+                    room = 48 + sent_time.sizeHint().width() - margins.left() - margins.right() if sent_time.text() else 24
+                    self.assertLessEqual(label.width(), max(24, room, bounds.width() + 4))
+                    self.assertGreaterEqual(label.height(), bounds.height())
                     self.assertEqual(message.width(), label.width() + margins.left() + margins.right())
                     self.assertEqual(label.text(), message._content)
         finally:

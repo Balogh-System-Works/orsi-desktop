@@ -116,11 +116,12 @@ def test_coding_service_preserves_sources_and_file_catalog(native_sdk, tmp_path,
         body = bodies[-1]
         assert body.get('tool_choice') != {'type': 'image_generation'}
         assert all(tool['type'] != 'image_generation' for tool in body['tools'])
-        expected = {"application.launch", "conversation.read_turn", "project.verify", "project.inspect", "shell.run"}
+        expected = {"application.launch", "conversation.read_turn", "project.verify", "project.inspect", "project.assess", "shell.run",
+                    "provider.models", "web.search", "web.read"}
         expected.update(f"filesystem.{name}" for name in (
             "stat", "find", "list", "read_text", "search", "mkdir", "write_text", "edit_text", "copy", "move", "trash"))
         assert set(service.agent_capabilities) == expected
-        assert len(body['tools']) == len(expected) == 16
+        assert len(body['tools']) == len(expected) == 20
         names = [tool['name'] for tool in body['tools']]
         assert any('read_text' in name for name in names)
         assert any('edit_text' in name for name in names)
@@ -163,8 +164,10 @@ def test_unrelated_task_ends_implicit_source_scope_but_explicit_selection_still_
         assert not service.image_route_decision('Describe this image').references
         service.run('Make the background darker')
         assert not service.store.visible_messages()[-2].attachments
-        assert service.will_generate_images('Make the background darker', attachments=original)
-        service.run('Make the background darker', attachments=original)
+        # Reattaching a picture supplies pixels; the request itself must ask to edit them.
+        assert not service.will_generate_images('Make the background darker', attachments=original)
+        assert service.will_generate_images('Make the background of this image darker', attachments=original)
+        service.run('Make the background of this image darker', attachments=original)
         assert bodies[-1]['tool_choice'] == {'type': 'image_generation'}
         assert len(inputs(bodies[-1], 'input_image')) == 1
         assert service.store.visible_messages()[-2].attachments == original

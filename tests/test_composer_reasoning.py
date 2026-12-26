@@ -89,7 +89,7 @@ def test_composer_changes_model_and_reasoning_for_next_api_request(monkeypatch, 
         models, reasoning = window.composer_model_selector, window.reasoning_selector
         assert models.currentText() == 'GPT-6 Luna'
         assert reasoning.current_effort == 'none'
-        assert not window.microphone_placeholder.isEnabled()
+        assert window.microphone_placeholder.isEnabled() == window._voice_available()
         reasoning.slider.setValue(cloud.catalog.current_profile.supported_reasoning_efforts.index('medium'))
         service.run('Synthetic composer request')
         assert json.loads(requests[-1].content)['reasoning'] == {'effort': 'medium'}

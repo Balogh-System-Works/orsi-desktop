@@ -11,7 +11,6 @@ from app.conversation.local_documents import LocalDocuments, LocalDocumentCounte
 from app.conversation.orchestrator import ConversationService
 from app.conversation.store import ConversationStore, TurnHistoryError
 from app.inference.attachments import AttachmentError
-from app.inference.engine import InferenceEngine
 from app.inference.hybrid import HybridInferenceEngine, LazyInferenceEngine
 from app.inference.llama_server_backend import LlamaServerInferenceEngine
 from app.inference.llama_backend import LlamaCppInferenceEngine
@@ -20,9 +19,10 @@ from app.inference.protocol import ModelResponse, native_chat_messages
 from app.runtime.cancellation import CancellationSource, TaskCancelled
 from tests.test_attachment_processing import make_pdf, package, relations, W, P, A, S, R, image_data
 from tests.test_skill_activation import make_service as agent_service, call
+from tests.support.engines import CancellableEngine
 
 
-class DocumentRecorder(LocalDocumentInputs, InferenceEngine):
+class DocumentRecorder(LocalDocumentInputs, CancellableEngine):
     context_length = 16384
     max_response_tokens = 128
 
@@ -266,7 +266,8 @@ def test_generic_read_request_has_authoritative_source_guidance_and_honest_budge
         ref = reference(service, make_pdf(text="Alex Morgan, Python developer at Riverstone Labs"), "Candidate_CV_EN_revised.pdf")
         service.run("can you read this pdf please", attachments=[ref], skill_name="style")
         messages, tools = model.requests[0]
-        policy = messages[0]["content"]
+        # In tool turns the runtime's task prompt precedes the conversation policy.
+        policy = messages[int(agent)]["content"]
         assert policy.count("ATTACHED DOCUMENT INPUT") == 1
         assert "O.R.S.I has already read" in policy
         assert "Do not look for the" in policy and "display labels, not filesystem paths" in policy
@@ -279,7 +280,7 @@ def test_generic_read_request_has_authoritative_source_guidance_and_honest_budge
         assert request.budget == expected
         assert request.budget.system_message_tokens == model.count_message_tokens([request.messages[0]])
         service.run("What did the attached PDF say?")
-        assert model.requests[-1][0][0]["content"].count("ATTACHED DOCUMENT INPUT") == 1
+        assert model.requests[-1][0][int(agent)]["content"].count("ATTACHED DOCUMENT INPUT") == 1
         assert any("Alex Morgan" in m.get("content", "") for m in model.requests[-1][0])
         service.new_session()
         service.run("Read an ordinary file")

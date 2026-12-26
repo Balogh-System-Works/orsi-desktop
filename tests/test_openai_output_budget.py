@@ -19,7 +19,7 @@ def definition():
 
 
 def test_large_complete_write_call_uses_expanded_checked_in_luna_budget(monkeypatch):
-    settings = load_cloud_config()
+    settings = load_cloud_config().model_copy(update={"default_model": "gpt-6-luna"})
     text = "<article>synthetic fixture</article>\n" * 900
     arguments = {"path": "C:/synthetic-fixture/index.html", "text": text, "reversal_reason": None, "repair_diagnosis": None}
     payload = response(output=[function(definition(), arguments)],
@@ -42,7 +42,7 @@ def test_large_complete_write_call_uses_expanded_checked_in_luna_budget(monkeypa
 
 
 def test_maximum_output_reserve_leaves_the_full_available_input_budget():
-    engine = OpenAIResponsesInferenceEngine(load_cloud_config())
+    engine = OpenAIResponsesInferenceEngine(load_cloud_config().model_copy(update={"default_model": "gpt-6-luna"}))
     try:
         budget = calculate_context_budget(engine, [{"role": "user", "content": "Synthetic budget probe."}])
         assert budget.requested_output_reserve == 128000
@@ -94,7 +94,7 @@ def test_larger_budget_still_rejects_an_incomplete_tool_call(monkeypatch):
                        output=[function(definition(), arguments={"path": "C:/synthetic-fixture/index.html", "text": "partial"},
                                         status="in_progress")],
                        usage={"input_tokens": 200, "output_tokens": 128000, "total_tokens": 128200})
-    engine, client, bodies, _ = scripted_sdk(monkeypatch, [payload], engine_config=load_cloud_config())
+    engine, client, bodies, _ = scripted_sdk(monkeypatch, [payload], engine_config=load_cloud_config().model_copy(update={"default_model": "gpt-6-luna"}))
     try:
         result = engine.respond_with_capabilities([{"role": "user", "content": "Write the synthetic fixture."}],
                                                   (definition(),))
