@@ -61,9 +61,10 @@ QFrame#navigation #threadSearch:focus {border:1px solid #91bfe0;}
 QFrame#navigation QListWidget {outline:none; font-size:15px;}
 QFrame#navigation QPushButton {border-radius:6px; font-size:14px;}
 QFrame#navigation QPushButton#finishedThreads {text-align:left; padding-left:22px; font-size:13px; font-weight:600;}
-QFrame#navigation QPushButton:hover, QFrame#navigation QPushButton:focus {background:rgba(185,197,213,28);}
+QFrame#navigation QPushButton:focus {background:rgba(185,197,213,28);}
 QFrame#navigation QScrollBar:vertical {width:4px;}
 QFrame#navigation QScrollBar::handle:vertical {background:#657385; border-radius:2px; min-height:24px;}
+QFrame#navigation QScrollBar::handle:vertical:disabled {background:transparent;}
 QFrame#navigation QScrollBar::add-line:vertical, QFrame#navigation QScrollBar::sub-line:vertical {height:0;}
 """
 
@@ -136,6 +137,8 @@ class FinishedToggle(QPushButton):
         super().__init__()
         self.setObjectName("finishedThreads")
         self.setAccessibleName("Finished threads")
+        # Clicking must not leave the keyboard focus highlight behind.
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setCheckable(True)
         self.setChecked(expanded)
@@ -177,11 +180,16 @@ class Navigation(QFrame):
         self.items = QListWidget()
         self.items.setAccessibleName("Threads")
         self.items.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Reserve the scrollbar's width so separators and rows keep their length when it is not needed.
+        self.items.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        bar = self.items.verticalScrollBar()
+        bar.setEnabled(False)
+        bar.rangeChanged.connect(lambda low, high: bar.setEnabled(high > low))
         self.items.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.items.itemClicked.connect(self._pick)
         self.items.itemActivated.connect(self._pick)
         self.layout_box.addWidget(self.items, 1)
-        self.finished_expanded = True
+        self.finished_expanded = False
         self.finished_header = None
         self.signature = None
         self.running = {}
@@ -197,7 +205,7 @@ class Navigation(QFrame):
         self.finished_header = None
         self.items.clear()
         self.search.clear()
-        self.finished_expanded = True
+        self.finished_expanded = False
         self.signature = None
 
     def _toggle_finished(self, expanded):

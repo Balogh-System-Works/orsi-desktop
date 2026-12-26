@@ -128,9 +128,15 @@ def test_thread_sidebar_groups_timer_and_finished_toggle(tmp_path):
         started = nav.running["a"]
         nav.populate(groups, "b")
         toggle = nav.items.itemWidget(nav.finished_header)
-        assert toggle.isChecked() and toggle.text() == "Finished threads  (1)"
-        QTest.mouseClick(toggle, Qt.MouseButton.LeftButton)
+        assert not toggle.isChecked() and toggle.text() == "Finished threads  (1)"
         assert nav.items.item(4).isHidden() and not nav.items.item(1).isHidden()
+        plain = toggle.grab().toImage()
+        QTest.mouseMove(toggle, toggle.rect().center())
+        QApplication.processEvents()
+        assert toggle.underMouse() and toggle.grab().toImage() == plain
+        QTest.mouseClick(toggle, Qt.MouseButton.LeftButton)
+        assert not nav.items.item(4).isHidden() and not toggle.hasFocus()
+        QTest.mouseClick(toggle, Qt.MouseButton.LeftButton)
         assert not nav.finished_header.isHidden()
         nav.search.setText("Three")
         assert nav.items.item(0).isHidden() and nav.items.item(4).isHidden()
@@ -208,6 +214,27 @@ def test_thread_navigation_keeps_native_window(tmp_path):
         assert second.input.toPlainText() == "Second draft"
 
 
+def test_finished_toggle_keeps_list_width_when_scrollbar_is_needed(tmp_path):
+    with desktop(tmp_path) as owner:
+        nav = owner.threads.left
+        bar = nav.items.verticalScrollBar()
+        nav.populate([("Finished", [(str(i), f"Thread {i}", "Completed", False, None) for i in range(40)])], None)
+        QApplication.processEvents()
+        width = nav.items.viewport().width()
+        assert not bar.maximum() and not bar.isEnabled()
+        toggle = nav.items.itemWidget(nav.finished_header)
+        toggle.click()
+        QApplication.processEvents()
+        assert bar.maximum() and bar.isEnabled() and nav.items.viewport().width() == width
+        toggle.click()
+        QApplication.processEvents()
+        assert not bar.maximum() and not bar.isEnabled() and nav.items.viewport().width() == width
+
+
+def show_finished(host):
+    host.left._toggle_finished(True)
+
+
 def thread_groups(host):
     items = host.left.items
     groups = {}
@@ -227,6 +254,7 @@ def thread_groups(host):
 def test_new_thread_reuses_blank_composer_and_ignores_empty_archives(tmp_path):
     with desktop(tmp_path) as owner:
         host = owner.threads
+        show_finished(host)
         first = owner.window
         store = first.service.store
         empty = store.open_thread()
@@ -266,6 +294,7 @@ def test_attachment_only_draft_is_preserved_when_opening_new_thread(tmp_path):
         first = owner.window
         source = tmp_path / "draft.txt"
         source.write_text("Synthetic notes")
+        show_finished(host)
         first.attachment_tray.add_paths([source])
         until(lambda: not first.attachment_tray.is_processing)
         assert first.attachment_tray.count == 1
@@ -286,10 +315,12 @@ def test_finished_toggle_includes_all_inactive_outcomes(tmp_path):
             host.records[outcome] = dict(host.records[draft], session_id=outcome, status=outcome,
                                          title=outcome, named=True, activity_at=f"2000-01-0{index + 1}")
         host.refresh()
-        assert thread_groups(host) == {"Finished": [draft, *reversed(outcomes)]}
+        assert thread_groups(host) == {"Finished": []}
         nav = host.left
         toggle = nav.items.itemWidget(nav.finished_header)
         assert toggle.text() == "Finished threads  (6)"
+        toggle.click()
+        assert thread_groups(host) == {"Finished": [draft, *reversed(outcomes)]}
         toggle.click()
         assert all(nav.items.item(i).isHidden() for i in range(1, nav.items.count()))
         nav.search.setText("failed")
@@ -302,6 +333,7 @@ def test_finished_toggle_includes_all_inactive_outcomes(tmp_path):
 def test_switch_concurrent_streams_detach_and_cancel(tmp_path):
     with desktop(tmp_path) as owner:
         host = owner.threads
+        show_finished(host)
         project = tmp_path / "Field notes"
         project.mkdir()
         owner.window._select_directory(project)
@@ -788,6 +820,7 @@ def test_archived_title_arrives_after_workspace_change_without_reordering(tmp_pa
     monkeypatch.setattr(ConversationTitles, "_generate", delayed)
     with desktop(tmp_path, encrypted=True) as owner:
         host = owner.threads
+        show_finished(host)
         owner.window.input.setPlainText("Keep the first draft")
         host.new_thread()
         view = send(owner, "Explain [cloud costs](https://example.test/guide)")
@@ -832,8 +865,10 @@ def test_search_release_and_continue_encrypted_thread(tmp_path):
         assert original.service.store.rename_session(key, "Field manual")
         host.refresh()
         host.left.search.setText("manual")
-        assert sum(not host.left.items.item(i).isHidden() for i in range(host.left.items.count())) == 2
+        assert sum(not host.left.items.item(i).isHidden() for i in range(host.left.items.count())) == 1
         toggle = host.left.items.itemWidget(host.left.finished_header)
+        toggle.click()
+        assert sum(not host.left.items.item(i).isHidden() for i in range(host.left.items.count())) == 2
         toggle.click()
         assert owner.window is original and host.left.items.currentItem().isHidden()
         toggle.click()
