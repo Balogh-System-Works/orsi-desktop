@@ -8,7 +8,9 @@ from PySide6.QtWidgets import QInputDialog, QLineEdit, QMenu, QStackedWidget, QT
 from app.conversation import THREAD_TITLE_MAX_CHARS
 from app.security.confidentiality import inference_scope, restricted_local
 from app.session.events import SessionError
+from app.session.access import WebAccess
 from app.session.host import SessionHost
+from app.session.server import WebServer
 from app.state.storage import JsonStore
 from app.conversation.titles import fit_title, navigation_title
 from app.ui.observability import HostSampler, health, usage
@@ -135,10 +137,16 @@ class ThreadCoordinator(QObject):
         self.sample()
         QTimer.singleShot(1000, self, self.sample)
         self.session = SessionHost(self)
+        self.web = None
+        if owner.manager.active and not restricted_local():
+            self.web = WebServer(self.session, WebAccess(JsonStore(
+                owner.manager.session.storage_path("state/web_access_v1.json"))))
         self._attach(owner.window)
         self._mount()
         if owner.manager.active:
-            owner.manager.session.register(stop=self.stop)
+            owner.manager.session.register(stop=self.stop, drain=self.web.drain if self.web else lambda: None)
+        if self.web is not None:
+            self.web.apply()
 
     def _attach(self, view):
         if view is not self.frame:
@@ -157,6 +165,7 @@ class ThreadCoordinator(QObject):
             access.opener = lambda request: self.thread_requested.emit(view, request)
         view.runtime.turn_stopped.connect(lambda: self._turn_stopped(view))
         self.session.attach(view)
+        view.settings_panel.web_controls.bind(self.web)
         view.theme_controller.changed.connect(self.right.invalidate_background)
         view.new_session_button.clicked.disconnect(view.create_new_session)
         view.new_session_button.clicked.connect(self.new_thread)
@@ -287,6 +296,7 @@ class ThreadCoordinator(QObject):
                 view.tool_approval_toggle.setChecked(required)
             if view.thread is None:
                 view.activity.set_activity(view._ready_status())
+        self.session.sync()
 
     def sync_notifications(self, enabled):
         for view in self.views:
@@ -778,6 +788,8 @@ class ThreadCoordinator(QObject):
         if self.closed:
             return
         self.closed = True
+        if self.web is not None:
+            self.web.stop()
         self.session.close()
         QToolTip.hideText()
         self.clock.stop()

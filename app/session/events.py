@@ -35,6 +35,22 @@ class EventLog:
         self._last = self._size = 0
         self._changed = Condition()
         self._closed = False
+        self._listeners = set()
+
+    def listen(self, listener):
+        """Call listener after every change, from the thread that made it."""
+        with self._changed:
+            self._listeners.add(listener)
+
+    def unlisten(self, listener):
+        with self._changed:
+            self._listeners.discard(listener)
+
+    def _notify(self):
+        with self._changed:
+            listeners = tuple(self._listeners)
+        for listener in listeners:
+            listener()
 
     @property
     def cursor(self):
@@ -52,6 +68,7 @@ class EventLog:
             while len(self._events) > self._limits[0] or self._size > self._limits[1]:
                 self._size -= self._events.popleft()[1]
             self._changed.notify_all()
+        self._notify()
 
     def read(self, cursor, *, timeout=0.0, limit=200):
         """Events after a cursor, waiting up to timeout for the first one."""
@@ -77,3 +94,4 @@ class EventLog:
             self._events.clear()
             self._size = 0
             self._changed.notify_all()
+        self._notify()

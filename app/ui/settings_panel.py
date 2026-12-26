@@ -382,6 +382,9 @@ class SettingsPanel(QFrame):
         window.notification_sound = NotificationSoundControl(window.notifications, self)
         self._row(general, ui_text('Notification sound'), ui_text('Choose your alert sound'),
                   window.notification_sound, control_size=(280, 44))
+        from app.ui.web_access import WebAccessControls
+        self.web_controls = WebAccessControls()
+        general.addWidget(self.web_controls)
         # Keep runtime status available to its owner without a technical footer.
         window.activity.setParent(self)
         window.activity.hide()

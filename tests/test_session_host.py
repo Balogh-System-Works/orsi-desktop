@@ -31,6 +31,8 @@ def row(session, thread_id):
 def replay(rows, texts, events):
     """What a client shows after applying events to its snapshot."""
     for event in events:
+        if event.kind == "settings":
+            continue
         key = event.data["thread_id"]
         if event.kind == "thread":
             rows[key] = event.data

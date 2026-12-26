@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>O.R.S.I.</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <button id="back" hidden>Threads</button>
+  <h1 id="title">O.R.S.I.</h1>
+  <button id="sign-out" hidden>Sign out</button>
+</header>
+<p id="notice" role="status" hidden></p>
+<main>
+  <form id="sign-in" hidden>
+    <label for="password">Web password</label>
+    <input id="password" type="password" autocomplete="current-password" maxlength="256" required>
+    <button>Sign in</button>
+  </form>
+  <section id="list" hidden><button id="new">New thread</button><ul id="threads"></ul></section>
+  <section id="thread" hidden>
+    <button id="earlier" hidden>Earlier messages</button>
+    <ol id="messages"></ol>
+    <div id="review" hidden>
+      <h2>Review this operation</h2>
+      <p id="operation"></p>
+      <pre id="preview"></pre>
+      <div class="row"><button id="approve">Approve</button><button id="deny">Deny</button></div>
+    </div>
+    <form id="composer">
+      <label for="text">Message</label>
+      <textarea id="text" rows="3" maxlength="100000" required></textarea>
+      <div class="row"><button id="send">Send</button><button id="stop" type="button" hidden>Stop</button></div>
+    </form>
+  </section>
+</main>
+</body>
+</html>

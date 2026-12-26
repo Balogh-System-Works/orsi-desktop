@@ -29,6 +29,7 @@ class SessionHost(QObject):
         self._threads = threads
         self.events = EventLog()
         self._rows = {}
+        self._settings = None
         self._texts = {}
         self._expiry = {}
         self._started = OrderedDict()
@@ -60,6 +61,10 @@ class SessionHost(QObject):
         if self._closed:
             return
         rows = self._describe()
+        settings = {"review_required": bool(self._threads.owner.window._tool_approval_required)}
+        if settings != self._settings:
+            self._settings = settings
+            self.events.publish("settings", settings)
         for identity, row in rows.items():
             if self._rows.get(identity) != row:
                 self.events.publish("thread", row)
@@ -88,6 +93,8 @@ class SessionHost(QObject):
                 "state": status(view, record["status"]),
                 "directory": record["directory"],
                 "activity_at": record["activity_at"],
+                "mode": getattr(view.service.inference, "mode", None) if view else None,
+                "model": view.composer_model_selector.currentText() if view else None,
                 "run": None if turn is None else {
                     "run_id": turn.run_id, "task_id": turn.task_id,
                     "turn_id": getattr(view.service, "active_turn_id", None),
@@ -107,7 +114,7 @@ class SessionHost(QObject):
             self.sync()
             texts = {view.service.store.session_id: text for view, (_, text) in self._texts.items()}
             return {"generation": self.events.generation, "cursor": self.events.cursor,
-                    "threads": [dict(row, partial_text=texts.get(identity, "")) for identity, row in self._rows.items()]}
+                    "settings": self._settings, "threads": [dict(row, partial_text=texts.get(identity, "")) for identity, row in self._rows.items()]}
         return self._call(read)
 
     def history(self, thread_id, *, cursor=None, limit=20):

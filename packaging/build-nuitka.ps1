@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $Python -B -m tools.verify_voice_runtime
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $Python -m nuitka --standalone --enable-plugin=pyside6 --include-package=openai --include-package-data=openai --windows-console-mode=disable --include-data-dir=app/ui/assets=app/ui/assets --output-dir=dist app/main.py
+& $Python -m nuitka --standalone --enable-plugin=pyside6 --include-package=openai --include-package-data=openai --windows-console-mode=disable --include-data-dir=app/ui/assets=app/ui/assets --include-data-dir=app/session/page=app/session/page --output-dir=dist app/main.py
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Copy-Item -Recurse -Force config,models dist/main.dist/
 $voiceRuntime = 'runtime/python/Lib/site-packages/orsi_vosk_native'
