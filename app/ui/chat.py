@@ -509,6 +509,14 @@ class _MessageBand(QWidget):
             self.timing_label.hide()
         meta_layout.addStretch(1)
 
+        self.guidance_note = QLabel(self.meta_row)
+        self.guidance_note.setObjectName("guidanceNote")
+        self.guidance_note.setTextFormat(Qt.TextFormat.PlainText)
+        apply_theme_style(self.guidance_note, """
+            QLabel { color: #b1b8c8; background: transparent; border: none;
+                font-family: Saira; font-size: 11px; font-weight: 400; }
+        """)
+        self.guidance_note.hide()
         self.sent_time = QLabel()
         self.sent_time.setObjectName("messageTimestamp")
         self.sent_time.setTextFormat(Qt.TextFormat.PlainText)
@@ -527,6 +535,7 @@ class _MessageBand(QWidget):
         self.copy_button.setFixedSize(28, 23)
         self.copy_button.hide()
         if from_user:
+            meta_layout.addWidget(self.guidance_note)
             meta_layout.addWidget(self.sent_time)
             meta_layout.addWidget(self.copy_button)
         if from_user or duration_seconds is not None:
@@ -612,6 +621,8 @@ class _MessageBand(QWidget):
         minimum = caption_width + 40 if caption else 0
         if self.from_user and self.sent_time.text():
             minimum = max(40, minimum) + self.sent_time.sizeHint().width() + 8
+        if not self.guidance_note.isHidden():
+            minimum = max(40, minimum) + self.guidance_note.sizeHint().width() + 8
         self.message.set_available_width(width, minimum_width=minimum)
         if not self.visualization_status.isHidden():
             bounds = self.visualization_status.fontMetrics().boundingRect(
@@ -626,6 +637,14 @@ class _MessageBand(QWidget):
         self.skill_label.setMaximumWidth(available)
         self.skill_label.setText(self.skill_label.fontMetrics().elidedText(caption, Qt.TextElideMode.ElideRight, available))
         self.skill_label.setToolTip("<qt>" + escape(caption) + "</qt>" if caption else "")
+
+    def set_guidance_state(self, state: str) -> None:
+        """Mark a message that was sent while O.R.S.I. was already working."""
+        self.guidance_note.setText(ui_extra("Waiting for the next step") if state == "waiting"
+                                   else ui_extra("Added while working"))
+        self.guidance_note.ensurePolished()
+        self.guidance_note.show()
+        self.set_available_width(self.width())
 
     def set_skill_name(self, name: str) -> None:
         if not self.from_user:

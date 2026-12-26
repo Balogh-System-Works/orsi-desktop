@@ -51,6 +51,7 @@ from app.conversation.context import capability_schema_reserve, calculate_contex
 from app.conversation.compaction import (TaskCompactor, RunContinuation, CompactionFailure,
     digest as context_digest, window_identity, trigger_reason, record_compaction)
 from app.conversation.recovery import recover_context_request
+from app.conversation.guidance import NOTICE as USER_GUIDANCE_NOTICE, Guidance
 from app.inference.diagnostics import record_context_budget
 import logging
 
@@ -154,10 +155,19 @@ class AgentRuntime(ToolHost):
         terminal = store.record.result
         return terminal, terminal.settled_calls if terminal is not None else store.retained_settlements(session_id)
 
+    def retained_guidance(self, session_id, turn_id):
+        """What the user added to an interrupted run, as far as its last checkpoint recorded it."""
+        store = self._read_run_store(session_id, turn_id)
+        saved = store.record.continuation if store is not None else None
+        if saved is None or (saved.conversation_id, saved.turn_id) != (session_id, turn_id):
+            return ()
+        return tuple(map(Guidance.model_validate, saved.progress.get("guidance", ())))
+
     def run(self, messages, *, session_id, turn_id, portable_root, allowed_read_roots=(), host_access_policy=None,
             cancellation=None, settled_observer=None, settled_batch_observer=None, response_observer=None, continuation_guard=None,
             capability_names=None, activity_observer=None,
-            commentary_observer=None, goal_request=None, context_observer=None, retain_settled_evidence=False):
+            commentary_observer=None, goal_request=None, context_observer=None, retain_settled_evidence=False,
+            guidance_inbox=None):
         if self._closed.is_set():
             return self._unavailable("The task runtime is closed.")
         if not self._run_gate.acquire(blocking=False):
@@ -189,7 +199,8 @@ class AgentRuntime(ToolHost):
                 settled_batch_observer=settled_batch_observer, response_observer=response_observer,
                 continuation_guard=continuation_guard, capability_names=capability_names, activity_observer=activity_observer,
                 commentary_observer=commentary_observer, continuation=continuation, context_observer=context_observer,
-                goal_request=goal_request, retain_settled_evidence=retain_settled_evidence)
+                goal_request=goal_request, retain_settled_evidence=retain_settled_evidence,
+                guidance_inbox=guidance_inbox)
             try:
                 try:
                     result = store.finish(result)
@@ -236,7 +247,7 @@ class AgentRuntime(ToolHost):
     def _execute(self, messages, *, store, session_id, turn_id, portable_root, allowed_read_roots,
                  host_access_policy, cancellation, settled_observer, settled_batch_observer, response_observer,
                  continuation_guard, capability_names, activity_observer, commentary_observer, continuation=None,
-                 context_observer=None, goal_request=None, retain_settled_evidence=False):
+                 context_observer=None, goal_request=None, retain_settled_evidence=False, guidance_inbox=None):
         from app.conversation.recovery import retire_stale_sources
         started = self._timestamp()
         # Respect the configured task deadline; the provider owns each request timeout.
@@ -255,6 +266,7 @@ class AgentRuntime(ToolHost):
         verification = CompletionLog()
         report, evidence = CompletionReport(), ()
         proposal = None  # A settled answer waiting on its one reminder
+        user_guidance = []  # Everything the user added that is part of the transcript
         delivered_visuals, pending_visuals, inspection_deliveries = [], {}, {}
         completion = CompletionMetadata()
         definitions = tuple(d for d in self.registry.model_definitions()
@@ -397,6 +409,9 @@ class AgentRuntime(ToolHost):
             if p.get("verification_request", context_digest(current_request)) != context_digest(current_request):
                 return self._unavailable("The verification request changed. No operations were replayed.")
             verification = CompletionLog(p.get("verification_progress"))
+            user_guidance = [Guidance.model_validate(item) for item in p.get("guidance", ())]
+            if guidance_inbox is not None:
+                guidance_inbox.restore(user_guidance)
             if coverage is not None:
                 coverage.restore(p.get("delivered_references", {}))
             compaction_failures = p.get("compaction_failures", 0)
@@ -477,6 +492,8 @@ class AgentRuntime(ToolHost):
 
         def boundary(active, chain):
             saved_progress = progress()
+            if user_guidance:
+                saved_progress["guidance"] = [item.model_dump(mode="json") for item in user_guidance]
             if coverage is not None and coverage.changes:
                 saved_progress["delivered_references"] = deepcopy(coverage.changes)
             saved_progress["pending_visuals"] = []
@@ -489,11 +506,35 @@ class AgentRuntime(ToolHost):
             value = RunContinuation(**values, boundary_revision="pending")
             return value.model_copy(update={"boundary_revision": context_digest(value.model_dump(mode="json", exclude={"boundary_revision"}))})
 
+        def add_guidance():
+            """Put new messages after the settled results, so a restart continues with them too."""
+            nonlocal transcript, proposal
+            known = {item.guidance_id for item in user_guidance}
+            added = [item.model_copy(update={"after_calls": len(settled)}) for item in guidance_inbox.waiting()
+                     if item.guidance_id not in known]
+            if not added:
+                return
+            user_guidance.extend(added)
+            if proposal is not None:
+                # The finished answer does not cover the new message, so it can't stand in for a reply to it.
+                proposal = (*proposal[:2], -1)
+            # A new list. The original request must stay exactly as it was submitted.
+            transcript = [*transcript, {"role": "system", "content": USER_GUIDANCE_NOTICE},
+                          *({"role": "user", "content": item.text} for item in added)]
+            if compactor is not None and store.store is not None:
+                try:
+                    store.save_continuation(boundary(transcript, checkpoints),
+                        max_bytes=self.auto_compaction.max_checkpoint_bytes)
+                except RunStateUnavailable:
+                    # The run still has the message. Only an interruption now would lose it.
+                    log.warning("Guidance could not be added to the saved checkpoint.")
+
         def review_evidence():
             nonlocal evidence, report
             from app.capabilities.project_verification import document_still_current
             evidence = tuple(item.model_copy(update={"call": execution_call(item.call)}) for item in settled)
             report = completion_report(current_request, evidence, advertised, inspection_deliveries,
+                guidance=tuple(item.text for item in user_guidance),
                 current=lambda output: document_still_current(output, host_access_policy, portable_root, allowed_read_roots),
                 vision=any(getattr(self.model, attr, False) is True for attr in
                            ("supports_local_image_inputs", "supports_native_attachment_tools")))
@@ -503,7 +544,7 @@ class AgentRuntime(ToolHost):
             final = completion
             if proposal is not None and status != AgentRunStatus.COMPLETED and fulfillment is None:
                 answer, accepted, count = proposal
-                if (tool_stop is None and all(item.call.capability in _CHECK_CAPABILITIES for item in settled[count:])
+                if (tool_stop is None and count >= 0 and all(item.call.capability in _CHECK_CAPABILITIES for item in settled[count:])
                         and (status in _LOST_FOLLOW_UPS
                              or status == AgentRunStatus.INCOMPLETE and completion.incomplete)):
                     # The model had already finished, and only checks ran since.
@@ -609,6 +650,8 @@ class AgentRuntime(ToolHost):
                 stopped = check()
                 if stopped is not None:
                     return stopped
+                if guidance_inbox is not None:
+                    add_guidance()
                 # Include prior delivery before budgeting. Keep the source
                 # snapshot independent of the protected compaction prompt.
                 guidance_text = coverage.guidance(settled) if coverage is not None else ""
@@ -803,6 +846,8 @@ class AgentRuntime(ToolHost):
                     submitted = submitted_inspections(provider_messages, pending_visuals)
                     store.requested()
                     requests += 1
+                    if guidance_inbox is not None:
+                        guidance_inbox.sent(user_guidance)
                     report_activity(context_observer, budget)
                     remaining = max(0.001, deadline._deadline-self._timestamp()) if deadline._deadline is not None else None
                     attempts, reconnect_attempts = reconnect_attempts or ReplyAttempts(), None

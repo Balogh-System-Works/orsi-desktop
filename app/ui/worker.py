@@ -138,6 +138,7 @@ class ConversationWorker(QObject):
     narrative = Signal(object)
     history_cursor = Signal(object)
     context_updated = Signal(object)
+    guidance = Signal(object)
 
     def __init__(self, service, message: str, *, skill_name: str | None = None, attachments=(), report_admission=False,
                  narrative_enabled=False, resume_session_id=None, working_directory=None, working_directory_changed=False,
@@ -231,6 +232,8 @@ class ConversationWorker(QObject):
                 kwargs["progress_observer"] = self._report_progress
             if getattr(self.service, "supports_context_reporting", False) is True:
                 kwargs["context_observer"] = self.context_updated.emit
+            if getattr(self.service, "supports_guidance", False) is True:
+                kwargs["guidance_observer"] = self.guidance.emit
             if self._narrative_enabled and getattr(self.service, "supports_narrative_reporting", False) is True:
                 kwargs["narrative_observer"] = self._report_narrative
                 if self.voice_task_id is not None:

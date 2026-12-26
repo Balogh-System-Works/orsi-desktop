@@ -46,8 +46,8 @@ delete a chat, keep it out of memory or turn Memory off. Local mode and other pr
 by words only.
 
 **Phone access** in General settings is off by default. When on, a browser that signs in with
-the web password can read your threads, send messages, stop runs and answer reviews while the
-profile is unlocked. O.R.S.I. listens only on this computer. If you connect it through Tailscale
+the web password can read your threads, send messages, add to running work, stop runs and
+answer reviews while the profile is unlocked. O.R.S.I. listens only on this computer. If you connect it through Tailscale
 Serve, traffic to your other devices goes through your Tailscale network. Details are in
 [Phase 04 session API](phase-04-session-api.md).
 

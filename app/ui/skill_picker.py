@@ -27,6 +27,7 @@ class SkillPicker(QObject):
         self.selected_name = None
         self._command_range = None
         self._updating = False
+        self.paused = False  # A skill applies to a new message, not to one added to running work.
         self.chip = QPushButton(editor.parentWidget())
         self.chip.setObjectName("skillChip")
         self.chip.setFixedHeight(30)
@@ -77,7 +78,7 @@ class SkillPicker(QObject):
         if self._updating:
             return
         cursor = self.editor.textCursor()
-        if not self.editor.isEnabled() or cursor.hasSelection():
+        if not self.editor.isEnabled() or self.paused or cursor.hasSelection():
             self.popup.hide()
             return
         prefix_cursor = QTextCursor(cursor)

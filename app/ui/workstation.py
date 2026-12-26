@@ -1,6 +1,7 @@
 """One profile generation of Desktop execution, independent of view visibility."""
 from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
 
+from app.conversation.guidance import GuidanceRefused
 from app.runtime.semantic_progress import SemanticProgress
 
 
@@ -15,6 +16,7 @@ class WorkstationRuntime(QObject):
     approval_requested = Signal(object)
     preview_changed = Signal(str)
     progress_changed = Signal(object, object)
+    guidance_changed = Signal(object, str)
     turn_stopped = Signal()
     changed = Signal()
 
@@ -26,6 +28,7 @@ class WorkstationRuntime(QObject):
         self.turn = None
         self.progress = None
         self.partial_text = ""
+        self.guidance = {}  # What the user added to the latest turn, and whether it was read.
         self.pending_approval = None
         self.cancelling = False
         self.revoked = False
@@ -44,12 +47,14 @@ class WorkstationRuntime(QObject):
         self.failed = False
         self.progress = SemanticProgress(worker.task_id, worker.run_id)
         self.partial_text = ""
+        self.guidance = {}
         self.cancelling = False
         thread = self.turn_thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.text_updated.connect(self._preview)
         worker.progress.connect(self._advance)
+        worker.guidance.connect(self._guided)
         worker.finished.connect(thread.quit)
         worker.failed.connect(self._failed)
         worker.failed.connect(thread.quit)
@@ -77,6 +82,27 @@ class WorkstationRuntime(QObject):
             if text:
                 self.partial_text = text
             self.preview_changed.emit(text)
+
+    @property
+    def takes_guidance(self):
+        """Whether the user can add to the running turn. Spoken tasks take their changes by voice."""
+        return (self.turn is not None and not self.cancelling and not self.revoked
+                and getattr(self.turn, "voice_task_id", None) is None
+                and getattr(self.service, "supports_guidance", False) is True)
+
+    def guide(self, text, guidance_id=None):
+        if not self.takes_guidance:
+            raise GuidanceRefused("stale", "O.R.S.I. is not working on this anymore. Send it as a new message.")
+        return self.service.guide(text, guidance_id)
+
+    @Slot(object)
+    def _guided(self, change):
+        if self.revoked or self.sender() is not self.turn:
+            return
+        item, state = change
+        self.guidance[item.guidance_id] = item, state
+        self.guidance_changed.emit(item, state)
+        self.changed.emit()
 
     @Slot(object)
     def _receive_review(self, record):
@@ -114,6 +140,7 @@ class WorkstationRuntime(QObject):
     def revoke(self):
         self.revoked = True
         self.partial_text = ""
+        self.guidance = {}
         self.pending_approval = None
 
     @Slot()

@@ -91,8 +91,19 @@ def _artifacts(text, every_page=False, reading=False):
     return found
 
 
-def requested_checks(request):
-    """Return checks the user literally asked for. File types and features never add one."""
+def requested_checks(request, *guidance):
+    """Return checks the user literally asked for. File types and features never add one.
+
+    Guidance is what the user added later. It can ask for more checks or skip earlier ones.
+    """
+    found = set()
+    for text in (request, *guidance):
+        asked, skips = _asked_checks(text)
+        found = _without(found, skips) | asked
+    return tuple(sorted(found, key=lambda c: (c.kind, c.name)))
+
+
+def _asked_checks(request):
     text = request.casefold().replace("’", "'").strip()
     # Quoted and fenced examples are not instructions.
     text = re.sub(r"```.*?(?:```|$)", " ", text, flags=re.DOTALL)
@@ -100,7 +111,7 @@ def requested_checks(request):
     skips = {match["scope"].removeprefix("unit ").rstrip("s")
              for match in _SKIP.finditer(re.sub(r'"[^"\n]*"|`[^`\n]*`', " ", text))}
     if skips & {"verification", "verify", "check"}:
-        return ()
+        return set(), skips
     text = _SKIP.sub(" ", text)
     found = set()
     everything = bool(_MANDATORY.search(text))
@@ -129,6 +140,12 @@ def requested_checks(request):
                 found |= {c for c in _artifacts(text, True) if c.kind == "document"}
     if everything:
         found |= _artifacts(text, bool(_EVERY_PAGE.search(text))) or ({Check("any")} if not found else set())
+    return _without(found, skips), skips
+
+
+def _without(found, skips):
+    if skips & {"verification", "verify", "check"}:
+        return set()
     if skips & {"inspect", "visual", "layout", "screenshot"}:
         found = {c for c in found if c.kind not in {"document", "ui"}}
     if skips & {"browser", "ui"}:
@@ -136,7 +153,7 @@ def requested_checks(request):
     for scope, kinds in (("document", {"document"}), ("test", {"test", "code"}), ("build", {"build"})):
         if scope in skips:
             found = {c for c in found if c.kind not in kinds}
-    return tuple(sorted(found, key=lambda c: (c.kind, c.name)))
+    return found
 
 
 # --- Recorded checks ---------------------------------------------------------
@@ -304,14 +321,14 @@ class CompletionReport:
                 "Then give the user the complete final answer. This is the only reminder.")
 
 
-def completion_report(request, calls, advertised, deliveries, *, vision, current=None):
+def completion_report(request, calls, advertised, deliveries, *, vision, current=None, guidance=()):
     report = CompletionReport()
     recorded = _recorded(calls, deliveries, current)
     report.unchanged = frozenset(seen.call_id for seen in recorded if seen.kind == "document"
                                  and seen.output.get("document_stamp") and current is not None and not seen.changed)
     changed = any(item.call.capability in STRUCTURED_CHANGES or shell_may_mutate(item.call) for item in calls
                   if item.result.success)
-    checks = [check for check in requested_checks(request)
+    checks = [check for check in requested_checks(request, *guidance)
               if changed or not check.may_mean_reading or any(check.covers(seen) for seen in recorded)]
     targets = {}
     for seen in recorded:

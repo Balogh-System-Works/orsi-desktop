@@ -48,6 +48,7 @@ from app.ui.approvals import create_inline_approval
 from app.ui.questions import QuestionComposer
 from app.conversation.context import ContextBudget, estimate_composer_draft
 from app.conversation.compaction import trigger_reason
+from app.conversation.guidance import UNDELIVERED, GuidanceRefused
 from app.conversation.questions import question_chat_text
 from app.ui.operation_review import OperationReviewDialog
 from app.ui.chat import ChatView
@@ -432,6 +433,11 @@ class MainWindow(QMainWindow):
         self._history_rendered_keys = set()
         self._history_oldest_key = None
         self._active_user_message_band = None
+        self._guidance_bands = {}
+        self._own_guidance = set()  # Sent from this message box, so unread text returns here.
+        self._returned_text = []
+        self._typed_at = 0.0
+        self._typing_before_send = False
         self._approval_panel = None
         self._approval_transition = None
         self._question_panel = None
@@ -449,6 +455,8 @@ class MainWindow(QMainWindow):
         self.runtime.preview_changed.connect(self._stream_preview)
         self.runtime.progress_changed.connect(self._receive_progress)
         self.runtime.turn_stopped.connect(self._turn_stopped)
+        self.runtime.guidance_changed.connect(self._show_guidance)
+        self.runtime.changed.connect(self._sync_guidance_composer)
 
         self.setObjectName("mainWindow")
         apply_theme_style(self, _STYLE)
@@ -853,6 +861,7 @@ class MainWindow(QMainWindow):
         self._context_draft_timer.timeout.connect(self._refresh_context_draft)
         self.input.textChanged.connect(self._schedule_context_draft)
         self.input.textChanged.connect(self._clear_source_selection_notice)
+        self.input.textChanged.connect(self._draft_typed)
         self.input.document().documentLayout().documentSizeChanged.connect(self._fit_draft)
         self.attachment_tray.changed.connect(self._schedule_context_draft)
         self.attachment_tray.changed.connect(self.input.dismiss_suggestion)
@@ -862,7 +871,7 @@ class MainWindow(QMainWindow):
         self.folder_placeholder.clicked.connect(self._pick_directory)
         self.directory_badge.clear_requested.connect(lambda: self._select_directory(None))
         self.add_placeholder.setEnabled(store is not None)
-        self.input.attachments_requested.connect(self.attachment_tray.add_mime)
+        self.input.attachments_requested.connect(self._attach_from_input)
         self.attachment_tray.changed.connect(self._refresh_attachment_composer)
         self.attachment_tray.notice.connect(self._attachment_notice)
         self.attachment_tray.idle.connect(self._attachment_idle)
@@ -1506,10 +1515,17 @@ class MainWindow(QMainWindow):
                 value = question_chat_text(value, getattr(message, "question_batch", None))
             if not value and not getattr(message, "generated_images", ()) and not getattr(message, "attachments", ()):
                 continue
+            guidance = getattr(message, "guidance", ())
+            if prepend:
+                for item in reversed(guidance):
+                    self._add_guidance_message(item, prepend=True)
             self.chat.add_message("User" if message.role == "user" else "Agent", value, message.stopped,
                 skill_name=getattr(message, "skill_name", None), attachments=getattr(message, "attachments", ()),
                 images=getattr(message, "generated_images", ()),
                 message_key=(message.timestamp, message.turn_id), sent_at=message.timestamp, prepend=prepend)
+            if not prepend:
+                for item in guidance:
+                    self._add_guidance_message(item)
             self._history_rendered_keys.add(key)
             if prepend or self._history_oldest_key is None:
                 self._history_oldest_key = key
@@ -2155,6 +2171,7 @@ class MainWindow(QMainWindow):
         self._sync_response_language_selector(busy=not available)
         self._sync_local_model_selector()
         self._sync_cloud_model_selector()
+        self._sync_guidance_composer()
 
     def _settings_worker_idle(self):
         if getattr(self, "_closing", False):
@@ -2440,6 +2457,8 @@ class MainWindow(QMainWindow):
         """Admit one turn. A request comes from another client and leaves the composer alone."""
         if request is not None and (self._dictation is not None or self._voice_view_active or self._pending_new_chat):
             return
+        if self._guiding and request is None and question_answer is None and transcript is None and not first_send:
+            return self._send_guidance()
         if self.threads and not self.threads.can_start(self):
             if live_task_id is not None:
                 self._live_voice.settle(live_task_id, None, error=True)
@@ -2672,8 +2691,91 @@ class MainWindow(QMainWindow):
         if getattr(self.service, "supports_context_reporting", False) is True:
             self._context_base = None
             self.context_window.set_preparing()
+        self._guidance_bands, self._own_guidance, self._returned_text = {}, set(), []
         self.runtime.start(worker)
+        if self._guiding and self._typing_before_send:
+            self.input.setFocus()
         return True
+
+    @property
+    def _guiding(self):
+        """Whether the message box adds to the running task instead of starting one."""
+        return self.runtime.takes_guidance and not self._voice_view_active and not self._settings_busy
+
+    def _sync_guidance_composer(self):
+        """Keep the message box usable while O.R.S.I. works, with Send beside Stop once there is text."""
+        guiding = self._guiding and not getattr(self, "_closing", False)
+        if guiding:
+            self.input.setEnabled(True)
+        if guiding != self.skill_picker.paused:
+            self.skill_picker.paused = guiding
+            self.input.idle_placeholder = ui_extra("Add to what O.R.S.I. is doing") if guiding else ui_text("Ask O.R.S.I.")
+            self.input.setPlaceholderText(self.input.idle_placeholder)
+        ready = guiding and bool(self.input.toPlainText().strip())
+        if self.thread is not None:
+            self.send.setEnabled(ready)
+            self.send.setVisible(ready)
+        offset = COMPOSER_CONTROL_SIZE + 6 if ready else 0
+        self.send.move(offset, 0)
+        self.action_slot.setFixedWidth(COMPOSER_CONTROL_SIZE + offset)
+
+    def _draft_typed(self):
+        self._typed_at = monotonic()
+        if self.runtime.turn is not None:
+            self._sync_guidance_composer()
+
+    def _attach_from_input(self, mime):
+        if self.thread is not None:
+            self._attachment_notice(ui_extra("Attach files after O.R.S.I. finishes."), source_selection=True)
+        else:
+            self.attachment_tray.add_mime(mime)
+
+    def _send_guidance(self):
+        text = self.input.toPlainText().strip()
+        if not text:
+            return
+        identity = uuid4().hex
+        self._own_guidance.add(identity)
+        try:
+            self.runtime.guide(text, identity)
+        except GuidanceRefused as error:
+            self._own_guidance.discard(identity)
+            self._attachment_notice(ui_extra(str(error)), source_selection=True)
+            return
+        self.input.clear()
+
+    def _add_guidance_message(self, item, *, prepend=False):
+        band = self.chat.add_message("User", item.text, sent_at=item.timestamp, prepend=prepend)
+        band.set_guidance_state("delivered")
+        return band
+
+    @Slot(object, str)
+    def _show_guidance(self, item, state):
+        """Show what was added from any client. Unread text goes back to the box it came from."""
+        if self._stale_worker_callback() or getattr(self, "_closing", False):
+            return
+        band = self._guidance_bands.get(item.guidance_id)
+        if state == UNDELIVERED:
+            if band is not None:
+                self.chat.remove_message(self._guidance_bands.pop(item.guidance_id))
+            if item.guidance_id in self._own_guidance:
+                self._return_to_composer(item.text)
+                self._attachment_notice(ui_extra("O.R.S.I. did not read this in time. Send it as a new message."),
+                                        source_selection=True)
+            return
+        if band is None:
+            band = self._guidance_bands[item.guidance_id] = self._add_guidance_message(item)
+        band.set_guidance_state(state)
+
+    def _return_to_composer(self, text):
+        """Put unsent text before whatever was typed since, in the order it was sent."""
+        returned, draft = "\n\n".join(self._returned_text), self.input.toPlainText()
+        if not returned or not draft.startswith(returned):
+            self._returned_text, returned = [], ""
+        rest = draft[len(returned):].strip("\n")
+        self._returned_text.append(text)
+        self.input.setPlainText("\n\n".join(filter(None, (returned, text, rest))))
+        self.input.moveCursor(QTextCursor.MoveOperation.End)
 
     @Slot()
     def _attachment_admitted(self):
@@ -2708,7 +2810,8 @@ class MainWindow(QMainWindow):
         if self._voice_view_active:
             self._voice_draft = message
         else:
-            self.input.setPlainText(message)
+            self._returned_text = []
+            self._return_to_composer(message)
         if skill_name is not None:
             self.skill_picker.select_name(skill_name)
         self.chat.remove_message(self._active_user_message_band)
@@ -2866,6 +2969,8 @@ class MainWindow(QMainWindow):
         self.startup_greeting.hide()
         self.settings_panel.hide()
         self.skill_picker.popup.hide()
+        # Enter approves. Never let one that was meant for the message box do that.
+        typing = self.input.hasFocus() and (bool(self.input.toPlainText().strip()) or monotonic() - self._typed_at < 2)
         height = 154 if record.capability == "filesystem.mkdir" else 280
         # Reveal the review at its natural size instead of squeezing its text
         # fields into thin strips while the outer composer is growing.
@@ -2873,7 +2978,11 @@ class MainWindow(QMainWindow):
         self._composer_stack.addWidget(panel)
         self._composer_stack.setCurrentWidget(panel)
         self._animate_composer_height(height)
-        panel.setFocus()
+        if typing:
+            self.chat.setFocus()
+            panel.wait_for_click()
+        else:
+            panel.setFocus()
         self._set_working_activity("Waiting for your approval…")
         if self._semantic_progress_enabled:
             if self._progress is not None:
@@ -3221,6 +3330,7 @@ class MainWindow(QMainWindow):
 
     def _set_busy(self, busy: bool, *, thinking=True, refresh_controls=True) -> float | None:
         if busy:
+            self._typing_before_send = self.input.hasFocus()
             self._restore_dictation()
             self.input.dismiss_suggestion()
             self._cancel_voice_capture()
@@ -3246,6 +3356,7 @@ class MainWindow(QMainWindow):
             if not self._live_selected:
                 self.voice_status.setVisible(not busy and bool(self._ptt.transcript))
         self.input.setEnabled(not busy and not self._settings_busy)
+        self._sync_guidance_composer()
         if self._question_panel is not None:
             self._question_panel.setEnabled(not busy and self.thread is None and not self._settings_busy
                                             and not self._question_exit)

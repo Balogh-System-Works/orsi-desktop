@@ -287,6 +287,7 @@ class ChatInput(MessageInput):
         self._suggestion = None  # The one on screen.
         self._composing = False
         self._pending_follow_up = None
+        self.idle_placeholder = ui_text("Ask O.R.S.I.")
         # Swap the preview before Qt lays out an edit. Tab then replaces it in
         # a single layout pass without briefly sizing an empty composer.
         self.document().contentsChange.connect(self._sync_suggestion)
@@ -322,7 +323,7 @@ class ChatInput(MessageInput):
         if not self._suggestion and preedit:
             return  # Never take over an active input method composition.
         self._suggestion = prompt
-        self.setPlaceholderText(prompt or ui_text("Ask O.R.S.I."))
+        self.setPlaceholderText(prompt or self.idle_placeholder)
         self._layout_suggestion()
         if prompt:
             self.verticalScrollBar().setValue(0)

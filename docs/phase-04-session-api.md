@@ -1,6 +1,6 @@
 # Phase 04: session API
 
-Status: two of three steps are done: the session host, and the web server with its sign-in. Guidance is next.
+Status: all three steps are done: the session host, the web server with its sign-in, and guidance.
 
 ## Step 1: one host for every client
 
@@ -15,10 +15,11 @@ approvals, settings and memory keep a single owner.
 | `events.read` | Ordered changes after a cursor. After a gap, a restart or a new unlock the client takes a new snapshot |
 | `history` | Saved messages of one thread, a page at a time |
 | `start` | Sends one message to a thread, or opens a new one with the folder and model of the thread shown on the Desktop. The visible thread and unsent drafts stay as they are |
+| `guide` | Adds a message to exactly the named run. See step 3 |
 | `cancel` | Stops exactly the named run |
 | `decide` | Answers exactly the named review through the Desktop's own approval panel. The first valid decision wins |
 
-- **No duplicates:** each `start` carries a request ID. Repeating it returns the first result. The IDs
+- **No duplicates:** each `start` and `guide` carries a request ID. Repeating it returns the first result. The IDs
   live as long as the unlock, and a `start` from before a restart is refused.
 - **Bounds:** 4,000 events and 4 million characters in RAM, never on disk. A slow reader only holds a
   cursor, so it can't delay the app or another reader. A lock or quit wakes readers and clears everything.
@@ -47,6 +48,7 @@ Set it up once:
 | `GET /api/events` | Server-sent events after a cursor. Rejoins with `Last-Event-ID` |
 | `GET /api/threads/{id}/messages` | Saved messages, a page at a time |
 | `POST /api/messages` | `start` |
+| `POST /api/threads/{id}/guidance` | `guide` |
 | `POST /api/threads/{id}/cancel`, `POST /api/threads/{id}/decision` | `cancel` and `decide` |
 
 - **Sign-in:** being on the private network is not enough. The web password is separate from the profile
@@ -73,12 +75,39 @@ Known limits:
   port is taken when access starts, the settings say so.
 - Restricted Local launch has no phone access.
 
-## Next step
+## Step 3: guidance while a run is working
 
-3. Guidance while a run is working, delivered between tool batches and model requests, and reported
-   as undelivered when it arrives too late.
+The message box stays usable while O.R.S.I. works, on the Desktop and on the phone page. What you send then is
+added to the current run and doesn't start another one.
+
+- **When it is read:** right before the next model request. A step that is already running finishes first.
+- **What stays:** the original request, finished steps, checkpoints and the review setting. Guidance follows the request
+  and never replaces it. It also decides whether tests were asked for: the newest word counts.
+- **States:** `waiting`, `delivered` or `undelivered`. Text that wasn't read when the run finished, failed or was
+  stopped returns to the message box that sent it, and is never carried over to another run. Other clients see that
+  it wasn't delivered until the next run of that thread.
+- **Saved with the request:** later messages, summaries, memory and a run resumed after a restart include what was read.
+- **Reviews:** guidance never answers a review. A review that opens while you type doesn't take the keyboard, so an
+  Enter meant for the message box can't approve it.
+- **Limits:** up to 4,000 characters and ten waiting messages. No commands, files or skills. Text that looks like a
+  password or key is refused in Cloud mode. Replies without steps, such as small talk and images, don't take guidance,
+  and tasks started by voice take changes by voice.
+
+New texts are in English only until the translations are updated.
 
 ## Verification
+
+### Step 3
+
+On 26 December 2026, with synthetic data and no provider: 30 cases in `tests/test_run_guidance.py`. They use the real task
+runtime, stores, window, session host and web server, and cover late, repeated, refused and undelivered guidance, a stopped
+and a failed run, compaction, a restart, a review that opens while typing, and an older checkpoint that can't continue.
+
+As a check of the tests, 21 safeguards were changed one at a time, and all changes were noticed. The page was tried in a
+browser at phone size: sending, a lost connection right after sending, Stop, and unread text returning in order.
+
+Of 121 related modules, `test_gui_language` and `test_hungarian_ui` fail in the same 48 cases as on `main`. Two cases of
+`test_skill_settings_ui` ran into a time limit with six modules running at once and passed alone.
 
 ### Step 2
 

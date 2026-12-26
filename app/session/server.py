@@ -151,6 +151,10 @@ def build(host, access, addresses):
         values = await body(request, "run_id")
         return JSONResponse(await work(host.cancel, request.path_params["thread_id"], values["run_id"]))
 
+    async def guide(request):
+        values = await body(request, "run_id", "text", "request_id")
+        return JSONResponse(await work(host.guide, request.path_params["thread_id"], **values))
+
     async def decide(request):
         values = await body(request, "run_id", "approval_id", "approved")
         return JSONResponse(await work(host.decide, request.path_params["thread_id"], values["run_id"],
@@ -225,6 +229,7 @@ def build(host, access, addresses):
         Route("/api/messages", guarded(start), methods=["POST"]),
         Route("/api/threads/{thread_id}/messages", guarded(messages), methods=["GET"]),
         Route("/api/threads/{thread_id}/cancel", guarded(cancel), methods=["POST"]),
+        Route("/api/threads/{thread_id}/guidance", guarded(guide), methods=["POST"]),
         Route("/api/threads/{thread_id}/decision", guarded(decide), methods=["POST"]),
     ])
     application.router.redirect_slashes = False

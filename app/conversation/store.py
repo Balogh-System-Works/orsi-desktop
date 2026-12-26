@@ -31,6 +31,7 @@ from app.inference.openai_replay import OpenAIReplay, StoredOpenAIResponse, REPL
 from app.inference.protocol import model_capability_calls_message, model_capability_result_message
 from app.conversation.interactive import IRUIDocument, IRUIIssue, ISSUES, restored_document
 from app.conversation.generated_files import GeneratedFile, committed_files
+from app.conversation.guidance import Guidance
 
 
 class TurnHistoryError(RuntimeError):
@@ -100,12 +101,15 @@ class ChatMessage(BaseModel):
     question_batch: QuestionBatch | None = None
     interactive_response: IRUIDocument | None = None
     interactive_issue: IRUIIssue | None = None
+    guidance: tuple[Guidance, ...] = ()  # What the user added while this request was being worked on
 
     @model_serializer(mode="wrap")
     def preserve_metadata(self, serialize, info):
         value = serialize(self)
         if not self.generated_files:
             value.pop("generated_files", None)
+        if not self.guidance:
+            value.pop("guidance", None)
         # exclude_none applies to our optional fields, not opaque JSON metadata.
         # In particular an unknown explicit null must survive startup archiving.
         if info.include is None and info.exclude is None:
@@ -126,6 +130,8 @@ class ChatMessage(BaseModel):
     def validate_input(self):
         if self.generated_files and self.role != "assistant":
             raise ValueError("Generated document receipts belong to assistant messages only.")
+        if self.guidance and self.role != "user":
+            raise ValueError("Guidance belongs to the request it was added to.")
         if self.role != "assistant" or self.stopped:
             self.interactive_response = None
             self.interactive_issue = None
@@ -688,7 +694,8 @@ class ConversationStore:
                 calls.setdefault(call_id, item)
         return calls
 
-    def finish_turn(self, turn_id: str, outcome: AgentRunResult, answer: str | None = None, *, auxiliary_completions=()) -> str:
+    def finish_turn(self, turn_id: str, outcome: AgentRunResult, answer: str | None = None, *, auxiliary_completions=(),
+                    guidance=()) -> str:
         """Publish the first terminal outcome and its assistant message together."""
         with self._lock, self.attachment_store.protect_drafts():
             existing = self._turn(self._conversation, turn_id)
@@ -724,6 +731,7 @@ class ConversationStore:
                 goal = finish_goal(goal, completed=outcome.status == AgentRunStatus.COMPLETED)
                 turn.goal = goal
                 outcome = outcome.model_copy(update={"goal": goal})
+            proposed.messages[turn.user_index].guidance = tuple(guidance)
             turn.outcome = outcome.model_copy(update={"settled_calls": ()})
             turn.ended_at = _now()
             turn.assistant_index = len(proposed.messages)
@@ -787,7 +795,14 @@ class ConversationStore:
                     history.append({"role": "assistant", "content": self._stopped_text(stopped[index].outcome)})
                 history.append(message.input_message())
                 turn = turns.get(index)
+                # Only finished turns have guidance here. An interrupted one keeps it in its checkpoint.
+                later = [(item.after_calls, {"role": "user", "content": item.text}) for item in message.guidance]
+                def append_guidance(position=None):
+                    """Keep each message before the first call that followed it."""
+                    while later and (position is None or later[0][0] <= position):
+                        history.append(later.pop(0)[1])
                 if turn is not None:
+                    positions = {item.result.call_id: number for number, item in enumerate(turn.settled_calls)}
                     if preserve_unfinished and turn.outcome is not None and turn.outcome.status != AgentRunStatus.COMPLETED:
                         history.append({"role": "assistant", "content": "Unresolved historical work: " + json.dumps({
                             "turn_id": turn.turn_id, "status": turn.outcome.status.value,
@@ -795,6 +810,7 @@ class ConversationStore:
                             "notice": "Original request and tool receipts are available for this earlier stopped turn."},
                             ensure_ascii=False, separators=(",", ":"))})
                     if summarize_completed and turn.outcome is not None and turn.outcome.status == AgentRunStatus.COMPLETED:
+                        append_guidance()
                         from app.conversation.history_context import completed_turn_summary
                         answer = self._conversation.messages[turn.assistant_index].content if turn.assistant_index is not None else ""
                         history.append(completed_turn_summary(turn, answer, contains_secret=contains_secret))
@@ -805,6 +821,7 @@ class ConversationStore:
                     reference_notice = False
                     def append_settled(settled):
                         nonlocal reference_notice
+                        append_guidance(positions[settled.result.call_id])
                         if settled.call.capability == "skill.read_reference" and (
                                 not self._reference_visible(settled, reference_scope)
                                 or capability_names is not None and settled.call.capability not in capability_names):
@@ -824,6 +841,7 @@ class ConversationStore:
                             visible = (scope_valid and all(not retired_office_tool(item.call.capability)
                                 and (capability_names is None or item.call.capability in capability_names) for item in paired))
                             if replay.call_ids and complete and visible:
+                                append_guidance(positions[paired[0].result.call_id])
                                 calls = tuple(item.call for item in paired)
                                 value = model_capability_calls_message(calls, provider_message_id=response.provider_message_id,
                                     assistant_text=replay.text.strip() or None)
@@ -833,6 +851,7 @@ class ConversationStore:
                                     provider_message_id=response.provider_message_id) for item in paired)
                                 retained.update(item.result.call_id for item in paired)
                             elif not replay.call_ids and replay.text.strip() and scope_valid:
+                                append_guidance()
                                 if response == turn.provider_responses[-1] and turn.assistant_index is not None:
                                     saved = self._conversation.messages[turn.assistant_index]
                                     # Older builds appended private suggestion metadata. Never
@@ -868,6 +887,7 @@ class ConversationStore:
                         if settled.result.call_id in retained:
                             continue
                         append_settled(settled)
+                    append_guidance()
                     for recovered in turn.recovered_calls:
                         history.append({"role": "assistant", "content":
                             f"Retained call outcome: {recovered.capability}, call {recovered.call_id}, "
@@ -881,7 +901,9 @@ class ConversationStore:
             turn = next((item for item in self._conversation.turns if item.turn_id == turn_id), None)
             if turn is None:
                 return None
-            return {"turn_id": turn.turn_id, "request": self._conversation.messages[turn.user_index].input_message(),
+            request = self._conversation.messages[turn.user_index]
+            added = {"added_while_working": [item.text for item in request.guidance]} if request.guidance else {}
+            return {"turn_id": turn.turn_id, "request": {**request.input_message(), **added},
                 "assistant": self._conversation.messages[turn.assistant_index].input_message()
                     if turn.assistant_index is not None else None,
                 "status": turn.outcome.status.value if turn.outcome else "active",
@@ -910,9 +932,10 @@ class ConversationStore:
                 return []
 
             return [
-                {"role": message.role, "content": message.content}
+                {"role": message.role, "content": text}
                 for message in self._conversation.messages[:start]
-                if message.content.strip()
+                for text in (message.content, *(item.text for item in message.guidance))
+                if text.strip()
             ]
     def recall_turn_snapshot(self, turn_id: str, expected_revision: str | None = None, *,
                              project=None, check_source=None) -> tuple[str, bytes] | None:
@@ -1695,8 +1718,9 @@ class ConversationStore:
             return None  # An unknown recipient can never be matched to a later request.
         messages = value["messages"][start if type(start) is int and start > 0 else 0:]
         return {"scope": scope, "folder": folder, "messages": [
-            (str(message.get("timestamp", ""))[:10], message["content"]) for message in messages
-            if isinstance(message, dict) and message.get("role") == "user" and isinstance(message.get("content"), str)]}
+            (str(message.get("timestamp", ""))[:10], text) for message in messages
+            if isinstance(message, dict) and message.get("role") == "user" and isinstance(message.get("content"), str)
+            for text in (message["content"], *(item["text"] for item in message.get("guidance", ())))]}
 
     def has_saved_conversation(self, session_id):
         with self._lock:

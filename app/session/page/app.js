@@ -2,7 +2,9 @@
 // A bare client for the session API. Everything from O.R.S.I. is shown as plain text.
 const $ = id => document.getElementById(id);
 const threads = new Map();
-let generation = null, stream = null, open = null, older = null, pending = null, sent = null, shown = 0;
+const mine = new Set();  // Guidance typed on this page. Unread text returns to its message box.
+const returned = new Set();
+let generation = null, stream = null, open = null, older = null, pending = null, sent = null, shown = 0, dropped = false;
 
 function notice(text) { $("notice").textContent = text || ""; $("notice").hidden = !text; }
 
@@ -35,6 +37,7 @@ function signedOut() {
 
 function failed(error) {
   if (error.code === "refused") return signedOut();
+  dropped = !error.code;
   notice(error.code ? error.message : "No connection to O.R.S.I.");
   if (error.code === "stale" || error.code === "gap") load().catch(() => {});
 }
@@ -43,7 +46,7 @@ async function load() {
   const snapshot = await call("/api/snapshot");
   generation = snapshot.generation;
   threads.clear();
-  for (const thread of snapshot.threads) threads.set(thread.thread_id, thread);
+  for (const thread of snapshot.threads) { threads.set(thread.thread_id, thread); guided(thread); }
   follow(snapshot.cursor);
   if (open && open !== "new" && threads.has(open)) await show(open);
   else if (open === "new") render();
@@ -58,6 +61,7 @@ function follow(cursor) {
     const before = threads.get(thread.thread_id);
     const same = before && before.run && thread.run && before.run.run_id === thread.run.run_id;
     threads.set(thread.thread_id, { ...thread, partial_text: same ? before.partial_text : "" });
+    guided(thread);
     // Reload once a message is saved and again when its run ends.
     const saved = same && !before.run.turn_id && thread.run.turn_id;
     if (open === thread.thread_id && before && (saved || before.run && !same)) show(open).catch(failed);
@@ -73,9 +77,10 @@ function follow(cursor) {
   on("signed_out", signedOut);
   on("closed", () => { signedOut(); notice("O.R.S.I. is locked or closing. Unlock it on the computer."); });
   on("gap", () => load().catch(failed));
-  stream.onopen = () => notice("");
+  stream.onopen = () => { if (dropped) notice(""); dropped = false; };
   stream.onerror = () => {
     if (!stream) return;
+    dropped = true;
     if (stream.readyState !== EventSource.CLOSED) return notice("Reconnecting…");
     stream = null;  // Refused. A snapshot tells whether to sign in or to catch up.
     setTimeout(() => load().catch(failed), 2000);
@@ -102,7 +107,11 @@ function render() {
   $("title").textContent = thread ? thread.title : "New thread";
   $("stop").hidden = !(thread && thread.run);
   $("stop").disabled = !!(thread && thread.run && thread.run.stopping);
-  $("send").disabled = !!(thread && thread.run);
+  const run = thread && thread.run;
+  $("send").disabled = !!(run && !run.takes_guidance);
+  $("text").labels[0].textContent = run ? "Add to what O.R.S.I. is doing" : "Message";
+  $("added").replaceChildren(...(thread ? thread.guidance : []).filter(item => !returned.has(item.guidance_id) &&
+    (run || item.state === "undelivered")).map(added));
   $("review").hidden = !review;
   $("operation").textContent = review ? review.capability + (review.resource ? " · " + review.resource : "") : "";
   $("preview").textContent = review ? review.preview || "" : "";
@@ -115,6 +124,41 @@ function message(item) {
   row.className = item.role;
   row.textContent = item.content;
   return row;
+}
+
+const STATES = { waiting: "Waiting for the next step", delivered: "Added while working", undelivered: "Not delivered" };
+
+function added(item) {
+  const row = message({ role: "user", content: item.text }), state = document.createElement("small");
+  state.textContent = STATES[item.state];
+  row.append(state);
+  if (item.state === "undelivered") {
+    const again = document.createElement("button");
+    again.textContent = "Use again";
+    again.addEventListener("click", () => { returned.add(item.guidance_id); restore([item]); render(); });
+    row.append(again);
+  }
+  return row;
+}
+
+function saved(item) { return [message(item), ...item.guidance.map(text => added({ ...text, state: "delivered" }))]; }
+
+function restore(items) {
+  $("text").value = [...items.map(item => item.text), $("text").value.trim()].filter(Boolean).join("\n\n");
+}
+
+// Follow what became of the text added to a run, including what was accepted while the connection was lost.
+function guided(thread) {
+  if (pending && thread.guidance.some(item => item.guidance_id === pending.request_id)) {
+    if ($("text").value.trim() === pending.text) $("text").value = "";
+    pending = null;
+  }
+  if (open !== thread.thread_id || thread.run) return;  // Together after the run, so they keep their order.
+  const back = thread.guidance.filter(item => item.state === "undelivered" && mine.delete(item.guidance_id));
+  if (!back.length) return;
+  for (const item of back) returned.add(item.guidance_id);
+  restore(back);
+  notice("O.R.S.I. did not read this in time. Send it as a new message.");
 }
 
 function partial(thread) {
@@ -130,7 +174,7 @@ async function show(id) {
   const page = await call(`/api/threads/${encodeURIComponent(id)}/messages`);
   if (turn !== shown || open !== id) return;
   older = page.next_cursor;
-  $("messages").replaceChildren(...page.messages.map(message));
+  $("messages").replaceChildren(...page.messages.flatMap(saved));
   const run = (threads.get(id) || {}).run;
   if (sent && sent.run_id === (run && run.run_id) && !page.messages.some(item => item.turn_id && item.turn_id === run.turn_id))
     $("messages").append(message({ role: "user", content: sent.text }));  // Accepted, but not saved yet.
@@ -163,19 +207,29 @@ $("earlier").addEventListener("click", async () => {
     const page = await call(`/api/threads/${encodeURIComponent(id)}/messages?cursor=${encodeURIComponent(older)}`);
     if (open !== id) return;
     older = page.next_cursor;
-    $("messages").prepend(...page.messages.map(message));
+    $("messages").prepend(...page.messages.flatMap(saved));
     $("earlier").hidden = !older;
   } catch (error) { failed(error); }
 });
 $("composer").addEventListener("submit", async event => {
   event.preventDefault();
   const text = $("text").value.trim(), thread_id = open === "new" ? undefined : open;
+  const run = (threads.get(open) || {}).run, run_id = run ? run.run_id : undefined;
   if (!text) return;
   // The same text to the same thread keeps its ID until it is accepted, so a retry never sends twice.
-  if (!pending || pending.text !== text || pending.thread_id !== thread_id)
-    pending = { text, thread_id, request_id: crypto.randomUUID() };
+  if (!pending || pending.text !== text || pending.thread_id !== thread_id || pending.run_id !== run_id)
+    pending = { text, thread_id, run_id, request_id: crypto.randomUUID() };
   $("send").disabled = true;
   try {
+    if (run) {
+      const asked = pending;
+      mine.add(asked.request_id);
+      await call(`/api/threads/${encodeURIComponent(thread_id)}/guidance`,
+        { run_id, text, request_id: asked.request_id });
+      if (pending === asked) { pending = null; $("text").value = ""; }
+      notice("");
+      return render();
+    }
     const started = await call("/api/messages", { ...pending, generation });
     pending = null;
     sent = { run_id: started.run_id, text };

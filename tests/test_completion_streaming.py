@@ -110,7 +110,8 @@ def test_clarification_handoff_unlocks_composer_and_retains_interview(tmp_path, 
         window.skill_picker.select_name("style")
         window.input.setPlainText(request)
         window.submit()
-        assert not window.input.isEnabled()
+        # Text typed now is added to this task. No second message can start.
+        assert window.input.isEnabled() and window.stop.isVisible() and not window.send.isVisible()
         wait_for(lambda: window.thread is None)
         assert window.input.isEnabled() and window.send.isEnabled()
         assert service.store.visible_messages()[-1].content == questions

@@ -48,6 +48,7 @@ from app.conversation.language_detection import detect_language, reply_locale
 from app.conversation.language_messages import notice, progress_notice, image_notice
 from app.conversation.diagnostics import record_route, record_turn
 from app.conversation.store import ConversationStore, TurnHistoryError
+from app.conversation.guidance import GuidanceInbox, GuidanceRefused, checked_text
 from app.conversation.questions import (
     is_social_turn, present_questions, question_form_candidate, question_forms_allowed, question_preview,
 )
@@ -289,6 +290,7 @@ class ConversationService:
         self.voice_settings = voice_settings if voice_settings is not None else VoiceSettings()
         self._cancellation_lock = Lock()
         self._cancellation: CancellationSource | None = None
+        self._guidance: GuidanceInbox | None = None
         self._closed = False
         self._session_started = monotonic()
         self._session_id = self.store.session_id
@@ -335,9 +337,10 @@ class ConversationService:
     def _finish_interrupted_turn(self, turn, message):
         terminal, settled = (self.agent_runtime.retained_turn(self._session_id, turn.turn_id)
                              if self.agent_runtime is not None else (None, ()))
+        guidance = self.agent_runtime.retained_guidance(self._session_id, turn.turn_id) if self.agent_runtime is not None else ()
         if terminal is not None:
             answer = terminal.assistant_text if terminal.status == AgentRunStatus.COMPLETED else _settled_partial_text(terminal)
-            self.store.finish_turn(turn.turn_id, terminal, answer)
+            self.store.finish_turn(turn.turn_id, terminal, answer, guidance=guidance)
             return
         # A skill turn cannot resume its authority. Retain only acknowledged
         # ranges from a verified checkpoint, never infer them from settlements.
@@ -349,7 +352,7 @@ class ConversationService:
                              for key, ranges in checkpoint.progress.get("delivered_references", {}).items()}
         self.store.finish_turn(turn.turn_id, AgentRunResult(status=AgentRunStatus.INCOMPLETE,
             message=message, steps=0, capability_calls=max(len(turn.settled_calls), len(settled)),
-            protocol_failures=0, settled_calls=settled, delivered_references=delivered))
+            protocol_failures=0, settled_calls=settled, delivered_references=delivered), guidance=guidance)
 
     def resume_pending_task(self, activity=None, **observers):
         """Continue the original tool loop without admitting a duplicate user turn."""
@@ -530,6 +533,7 @@ class ConversationService:
     supports_progress_reporting = True
     supports_narrative_reporting = True
     supports_context_reporting = True
+    supports_guidance = True
 
     @property
     def turn_status(self):
@@ -571,7 +575,8 @@ class ConversationService:
     def run(self, user_message: str, activity=None, *, skill_name: str | None = None, text_observer=None,
             skill_observer=None, attachments=(), admission_observer=None, progress_observer=None,
             narrative_observer=None, context_observer=None, cancellation_source: CancellationSource | None = None,
-            voice_context=(), live_delegated: bool = False, follow_up: FollowUp | None = None) -> str:
+            voice_context=(), live_delegated: bool = False, follow_up: FollowUp | None = None,
+            guidance_observer=None) -> str:
         """Run one turn; an optional explicit skill applies only to this message."""
         if str(user_message).strip() == "/status":
             document = self.status_dashboard()
@@ -584,7 +589,8 @@ class ConversationService:
                     skill_observer=skill_observer, attachments=attachments, admission_observer=admission_observer,
                     progress_observer=progress_observer, narrative_observer=narrative_observer,
                     context_observer=context_observer, cancellation_source=cancellation_source,
-                    voice_context=voice_context, live_delegated=live_delegated, follow_up=follow_up)
+                    voice_context=voice_context, live_delegated=live_delegated, follow_up=follow_up,
+                    guidance_observer=guidance_observer)
         finally:
             end_turn(diagnostic_token)
 
@@ -631,7 +637,7 @@ class ConversationService:
     def _run_turn(self, user_message: str, activity=None, *, skill_name: str | None = None, text_observer=None,
                   skill_observer=None, attachments=(), admission_observer=None, progress_observer=None,
                   narrative_observer=None, context_observer=None, _resume_turn_id=None, cancellation_source=None,
-                  voice_context=(), live_delegated=False, follow_up=None) -> str:
+                  voice_context=(), live_delegated=False, follow_up=None, guidance_observer=None) -> str:
         text = str(user_message).strip()
         submitted_references = attachment_references(attachments)
         text, scoped = source_selection(text, submitted_references)
@@ -643,6 +649,7 @@ class ConversationService:
             raise RuntimeError("O.R.S.I is already replying.")
 
         source = cancellation_source or CancellationSource()
+        inbox = GuidanceInbox(guidance_observer)
         self._turn_result = None
         turn_id = None
         local_title = None
@@ -708,6 +715,7 @@ class ConversationService:
                     if self._closed:
                         raise RuntimeError("The conversation is closed.")
                     self._cancellation = source
+                    self._guidance = inbox
                 source.token.raise_if_cancelled()
                 validate_bound_recipient(self.inference)
                 if self.titles is not None:
@@ -895,6 +903,7 @@ class ConversationService:
                 if self.memory is not None and not scoped and not image_turn:
                     self._recall_notes(text, processing_scope, resume=_resume_turn_id is not None, cancellation=source.token)
                 if image_turn or decision.route == "chat" or self.agent_runtime is None:
+                    inbox.close()  # One reply without steps. There is no point where it could read more.
                     # Tool-capable provider requests may continue after returning text.
                     # Agent answers enter chat only through the committed turn result.
                     if text_observer is not None and callable(preview_setter):
@@ -936,7 +945,7 @@ class ConversationService:
                     report_activity(progress_observer, ProgressPhase.WORK)
                     answer = self._run_agent_turn(text, source, activity, narrative_observer,
                         resume=_resume_turn_id is not None, context_observer=context_observer,
-                        voice_context=voice_context, live_delegated=live_delegated)
+                        voice_context=voice_context, live_delegated=live_delegated, inbox=inbox)
                 close_preview()
                 from app.conversation.interactive import present_interactive
                 answer = present_interactive(answer, requested=self._irui_requested,
@@ -978,11 +987,13 @@ class ConversationService:
                         from app.conversation.interactive import present_interactive
                         answer = present_interactive(answer, requested=True, completed=False)
 
+            inbox.close()
             report_activity(activity, "Saving the conversation…")
             report_activity(progress_observer, ProgressPhase.FINALIZE)
             finalizing = True
             try:
-                published = self.store.finish_turn(turn_id, self._turn_result, answer, auxiliary_completions=auxiliary)
+                published = self.store.finish_turn(turn_id, self._turn_result, answer, auxiliary_completions=auxiliary,
+                                                   guidance=inbox.delivered)
             except Exception:
                 self._history_persistence_failed = True
                 log.error("The terminal conversation outcome could not be saved.")
@@ -1004,6 +1015,7 @@ class ConversationService:
                     log.warning("Skipped optional follow-up after publication.")
             return published
         finally:
+            inbox.close()
             self._auxiliary_completions = None
             if auxiliary and not finalizing:
                 try:
@@ -1025,6 +1037,8 @@ class ConversationService:
             with self._cancellation_lock:
                 if self._cancellation is source:
                     self._cancellation = None
+                if self._guidance is inbox:
+                    self._guidance = None
             if skill_name is not None and not scoped:
                 self._active_skill_name = previous_explicit_skill
                 self._automatic_skill = None if message_skill is not None else previous_automatic_skill
@@ -1212,7 +1226,7 @@ class ConversationService:
         source: CancellationSource,
         activity=None,
         narrative_observer=None,
-        *, resume=False, context_observer=None, voice_context=(), live_delegated=False,
+        *, resume=False, context_observer=None, voice_context=(), live_delegated=False, inbox=None,
     ) -> str:
         if self.agent_runtime is None or self.portable_root is None:
             raise RuntimeError("The structured agent runtime is unavailable.")
@@ -1279,7 +1293,10 @@ class ConversationService:
             commentary_observer=narrative_observer,
             goal_request=text,
             context_observer=context_observer,
+            guidance_inbox=inbox,
         )
+        if inbox is not None:
+            inbox.close()
         self._turn_result = result
         if result.status == AgentRunStatus.CANCELLED:
             if result.partial_text:
@@ -1312,6 +1329,9 @@ class ConversationService:
             raise RuntimeError(result.message or "The bounded agent run did not complete.")
 
         answer = result.assistant_text.strip()
+        if inbox is not None and inbox.delivered:
+            # The answer follows what was added, so the first request alone can't decide its form.
+            turn_results = []
         locale = reply_locale(self.response_language_settings.current_code, text, self.store.messages())
         display_requested = None
         if detect_language(text) not in {None, "en"} and any(
@@ -1382,6 +1402,19 @@ class ConversationService:
         if self.agent_runtime is None:
             return None
         return self.agent_runtime.approval_status(approval_id)
+
+    def guide(self, text, guidance_id=None):
+        """Add a message to the request being worked on. The run reads it between two steps."""
+        text = checked_text(text)
+        check = getattr(self.inference, "contains_cloud_credential", None)
+        if getattr(self.inference, "mode", None) == "cloud" and callable(check) and check(text):
+            # Inside a running request it would stop the whole task.
+            raise GuidanceRefused("invalid", "This looks like it contains a password or key, so it was not sent.")
+        with self._cancellation_lock:
+            inbox = self._guidance
+        if inbox is None:
+            raise GuidanceRefused("stale", "O.R.S.I. is not working on this anymore. Send it as a new message.")
+        return inbox.add(text, guidance_id)
 
     def cancel_current_task(self) -> bool:
         with self._cancellation_lock:

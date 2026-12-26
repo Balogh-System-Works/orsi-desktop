@@ -68,6 +68,7 @@ class InlineApproval(QFrame):
         self._hint = QLabel(self)
         self._hint.setObjectName("approvalHint")
         self._remaining_seconds = None
+        self._needs_click = False
         self._update_hint()
         layout.addWidget(self._hint)
 
@@ -82,6 +83,12 @@ class InlineApproval(QFrame):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh)
         self._timer.start(100)
+
+    def wait_for_click(self):
+        """The user was typing, so their next Enter must not answer this."""
+        self._needs_click = True
+        self._remaining_seconds = None
+        self._update_hint()
 
     def _add_preview(self, layout, name, text):
         preview = QPlainTextEdit(self)
@@ -98,6 +105,10 @@ class InlineApproval(QFrame):
         except (LookupError, ValueError):
             pending = False
         if pending:
+            focus = self.window().focusWidget()
+            if self._needs_click and focus is not None and (focus is self or self.isAncestorOf(focus)):
+                self._needs_click = False
+                self._remaining_seconds = None
             self._update_hint()
         else:
             self.finish(False)
@@ -109,7 +120,8 @@ class InlineApproval(QFrame):
         self._remaining_seconds = remaining
         minutes, seconds = divmod(remaining, 60)
         self._hint.setText(ui_extra("{keys} · {minutes}:{seconds:02d} to approve",
-                                    keys=ui_text("Enter to approve · Esc to abort"),
+                                    keys=ui_extra("Click here, then Enter to approve · Esc to abort")
+                                    if self._needs_click else ui_text("Enter to approve · Esc to abort"),
                                     minutes=minutes, seconds=seconds))
 
     def finish(self, approved: bool) -> None:
