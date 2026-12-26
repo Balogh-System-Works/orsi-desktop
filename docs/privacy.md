@@ -11,7 +11,8 @@ finished recording. Opening the Models page can look up your account's model inv
 The OpenAI HTTP connector uses the selected credential and the official API origin.
 It ignores environment proxies and custom certificate paths, sends an app-controlled
 header set, and refuses redirects. The optional SDK Responses WebSocket currently uses
-the HTTP fallback. The API receives a cache correlation key for generation requests.
+the HTTP fallback. The API receives a cache correlation key for generation requests. Turns in one
+conversation share a random key, which changes when the app restarts.
 O.R.S.I. sends the Responses request with storage disabled. Provider retention depends
 on the provider and account configuration.
 

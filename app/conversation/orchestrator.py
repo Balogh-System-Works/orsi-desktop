@@ -60,6 +60,7 @@ from app.inference.engine import InferenceUnavailable
 from app.inference.cloud_errors import CloudErrorCode, CloudInferenceError
 from app.inference.attachments import AttachmentError, AttachmentContextError, attachment_references, has_attachments
 from app.inference.diagnostics import record_context_budget
+from app.inference.prompt_cache import conversation_cache
 from app.runtime.cancellation import CancellationSource, TaskCancelled
 from app.runtime.activity import report_activity
 from app.runtime.semantic_progress import ProgressPhase, operation_summary
@@ -352,7 +353,7 @@ class ConversationService:
         from app.runtime.diagnostic_context import begin_turn, end_turn
         diagnostic_token = begin_turn()
         try:
-            with bind_recipient(capture_recipient(self.inference)):
+            with conversation_cache(self._session_id), bind_recipient(capture_recipient(self.inference)):
                 return self._run_turn(message.content, activity, attachments=message.attachments,
                     _resume_turn_id=turn.turn_id, **observers)
         finally:
@@ -566,7 +567,7 @@ class ConversationService:
         from app.runtime.diagnostic_context import begin_turn, end_turn
         diagnostic_token = begin_turn()
         try:
-            with bind_recipient(capture_recipient(self.inference)):
+            with conversation_cache(self._session_id), bind_recipient(capture_recipient(self.inference)):
                 return self._run_turn(user_message, activity, skill_name=skill_name, text_observer=text_observer,
                     skill_observer=skill_observer, attachments=attachments, admission_observer=admission_observer,
                     progress_observer=progress_observer, narrative_observer=narrative_observer,

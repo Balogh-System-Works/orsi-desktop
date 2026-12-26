@@ -41,6 +41,7 @@ from app.inference.openai_context import (
 )
 from app.inference.openai_metrics import RequestMeasurement, record_request_metrics
 from app.inference.openai_rate_limits import OpenAIRatePacer
+from app.inference.prompt_cache import conversation_cache_scope
 from app.inference.reply_retries import ReplyAttempts, reply_attempts, retry_delay
 from app.settings.model_capabilities import CHAT_CONTRACTS
 from app.settings.openai_cloud import OpenAIAccountRateLimits, OpenAICloudConfig, OpenAIModelCatalog
@@ -358,8 +359,8 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                 config.profile(model)
                 self._configured_rate_limits[model] = limits
         self._rate_pacer = OpenAIRatePacer(self._configured_rate_limits)
-        # A per-process namespace keeps cache buckets stable across requests
-        # in one turn without sending a user, conversation, or machine ID.
+        # Requests outside a conversation turn share this random bucket. It
+        # never sends a user, conversation, or machine ID.
         self._prompt_cache_namespace = uuid4().hex
         self._refresh_limits()
 
@@ -864,9 +865,11 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             estimated_input += estimate_schema_tokens(tools)
         if attachment_estimate is None and estimated_input + 256 > profile.max_input_tokens:
             raise _provider_error(None, "context_length_exceeded")
-        cache_scope = turn_id or self._prompt_cache_namespace
+        # A key per turn would resend the whole conversation uncached on every
+        # new message. Another credential or model never shares the bucket.
+        cache_scope = conversation_cache_scope() or turn_id or self._prompt_cache_namespace
         body["prompt_cache_key"] = sha256(
-            f"orsi:{self.config.base_url}:{profile.id}:{cache_scope}".encode("utf-8")
+            f"orsi:{recipient[0]}:{profile.id}:{cache_scope}".encode("utf-8")
         ).hexdigest()
         # Capture on the caller thread; the SDK transport owns another thread.
         request_id = new_request_id()
