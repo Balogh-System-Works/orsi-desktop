@@ -146,7 +146,7 @@ class CommandReplayGuard:
 
 
 REPEATED_FAILURE_GUIDANCE = (
-    "The same tool call has now failed repeatedly in the same way, and nothing relevant changed in between. "
+    "The same tool call has now failed repeatedly in the same way, and nothing new succeeded in between. "
     "Do not submit it again. Use a different approach based on the reported error, or tell the user what is blocking the task. "
     "To wait for something, use one command that waits until it is ready.")
 
@@ -168,12 +168,13 @@ def failure_reason(call, result):
 
 
 class FailedCallGuard:
-    """Bound a call that keeps failing the same way while nothing changes.
+    """Bound a call that keeps failing the same way while the turn makes no progress.
 
     Every proposal still runs normally. After ``allowed`` failures the model is
-    told to change its approach, and a turn ends at ``stop_at``. Reads never
-    renew the allowance. A successful operation the turn has not performed
-    before does, because the failed call may then have a different outcome.
+    told to change its approach, and a turn ends at ``stop_at``. Any successful
+    operation the turn has not performed before, including a read, is progress
+    and renews the allowance. Long productive work must never end here. Repeated
+    successes and background status checks do not renew it.
     Rebuild the counts from settled receipts after a restart.
     """
     STOP_FACTOR = 3
@@ -182,10 +183,10 @@ class FailedCallGuard:
         self.allowed = allowed
         self.stop_at = allowed * self.STOP_FACTOR
         self._failures = {}
-        self._effects = set()
+        self._completed = set()
         self._rejection = (None, 0)
 
-    def observe(self, call, result, *, step, changes_state):
+    def observe(self, call, result, *, step):
         """Return how often this call has failed, or 0 when it does not count again."""
         self._rejection = (None, 0)
         if result.is_undispatched_refusal:
@@ -193,8 +194,8 @@ class FailedCallGuard:
         fingerprint = repetition_fingerprint(call)
         reason = failure_reason(call, result)
         if reason is None:
-            if changes_state and not is_shell_observation(call) and fingerprint not in self._effects:
-                self._effects.add(fingerprint)
+            if not is_shell_observation(call) and fingerprint not in self._completed:
+                self._completed.add(fingerprint)
                 self._failures.clear()
             else:
                 self._failures = {key: value for key, value in self._failures.items() if key[0] != fingerprint}

@@ -23,7 +23,6 @@ from app.agent.verification_summary import verification_summary
 from app.agent.inspection_images import (inspection_guidance, inspection_image_message,
                                          submitted_inspections, without_inspection_pixels)
 from app.capabilities.contracts import PermissionClass, CapabilityErrorCode, CapabilityFailure
-from app.capabilities.registry import CapabilityLookupError
 from app.inference.attachments import AttachmentError, has_attachments
 from app.inference.cloud_errors import CLOUD_ACCESS_DENIED, CLOUD_INPUT_BLOCKED, CloudErrorCode
 from app.inference.local_images import has_image_inputs
@@ -346,11 +345,7 @@ class AgentRuntime(ToolHost):
         def observe_repetition(operation, tool_result, step):
             """Return guidance for a call that keeps failing, and record when it must stop."""
             nonlocal repeated_failure
-            try:
-                changes_state = self.registry.resolve(operation.capability).permission != PermissionClass.READ
-            except CapabilityLookupError:
-                changes_state = False
-            count = failed_calls.observe(operation, tool_result, step=step, changes_state=changes_state)
+            count = failed_calls.observe(operation, tool_result, step=step)
             if count >= failed_calls.stop_at:
                 repeated_failure = operation.capability, count, failure_reason(operation, tool_result)
             return [{"role": "system", "content": REPEATED_FAILURE_GUIDANCE}] if count == failed_calls.allowed else []
@@ -358,8 +353,8 @@ class AgentRuntime(ToolHost):
         def stop_repeated_failure():
             capability, count, reason = repeated_failure
             return result(AgentRunStatus.REPEATED_CALL,
-                f"The same {capability} call failed {count} times ({reason}) with no relevant "
-                "change in between. The task was stopped to avoid more requests. Settled results are preserved.")
+                f"The same {capability} call failed {count} times ({reason}) and nothing new "
+                "succeeded in between. The task was stopped to avoid more requests. Settled results are preserved.")
 
         def record_tool_correction(tool_result):
             nonlocal semantic_corrections

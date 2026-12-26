@@ -39,7 +39,7 @@ def test_identical_failing_call_warns_once_and_then_stops(task):
     assert [guidance(request) for request in model.requests] == [0, 0, 1, 1, 1, 1]
 
 
-def test_reads_and_reworded_explanations_do_not_renew_a_failing_edit(task):
+def test_rereads_and_reworded_explanations_do_not_renew_a_failing_edit(task):
     make, project = task
     path = project / "answer.txt"
     path.write_text("before")
@@ -50,7 +50,8 @@ def test_reads_and_reworded_explanations_do_not_renew_a_failing_edit(task):
     runtime, model, args, approvals = make([*replies, DONE])
     result = runtime.run(OBJECTIVE, **args)
     assert result.status == AgentRunStatus.REPEATED_CALL
-    assert len(model.requests) == 11 and not approvals and path.read_text() == "before"
+    # Only the first read is new.
+    assert len(model.requests) == 13 and not approvals and path.read_text() == "before"
 
 
 def test_repeating_the_same_successful_change_does_not_renew_a_failure(task):
@@ -75,6 +76,20 @@ def test_new_changes_between_failures_let_the_task_finish(task):
     result = runtime.run(OBJECTIVE, **args)
     assert result.status == AgentRunStatus.COMPLETED and len(model.requests) == 17
     assert not any(guidance(request) for request in model.requests)
+
+
+def test_long_productive_run_survives_an_unrelated_recurring_failure(task):
+    make, project = task
+    replies = []
+    for index in range(80):
+        (project / f"source-{index}.txt").write_text(f"fact {index}")
+        replies.append(path_call("filesystem.read_text", project / f"source-{index}.txt", f"read-{index}"))
+        if index % 5 == 0:
+            replies.append(missing(project, f"missing-{index}"))
+    runtime, model, args, _ = make([*replies, DONE])
+    result = runtime.run(OBJECTIVE, **args)
+    assert result.status == AgentRunStatus.COMPLETED, result.message
+    assert len(model.requests) == 97 and not any(guidance(request) for request in model.requests)
 
 
 def test_distinct_failures_and_repeated_successes_are_not_counted_together(task):
@@ -102,11 +117,11 @@ def test_parallel_read_batches_with_the_same_failure_stop(task):
     (project / "present.txt").write_text("fixture")
     batches = [ModelResponse.calls((missing(project, f"missing-{index}").capability_calls[0],
                                     missing(project, f"present-{index}", "present.txt").capability_calls[0]))
-               for index in range(6)]
+               for index in range(8)]
     runtime, model, args, _ = make([*batches, DONE])
     result = runtime.run(OBJECTIVE, **args)
-    assert result.status == AgentRunStatus.REPEATED_CALL and len(model.requests) == 6
-    assert len(result.settled_calls) == 12  # Every sibling of the last batch keeps its result.
+    assert result.status == AgentRunStatus.REPEATED_CALL and len(model.requests) == 7  # The first batch had a new read.
+    assert len(result.settled_calls) == 14  # Every sibling of the last batch keeps its result.
 
 
 @pytest.mark.parametrize("allowed", [1, 3])

@@ -141,8 +141,9 @@ together when the call and the kind of failure are the same.
   change its approach.
 - After three times that number (6 as shipped) the turn ends as `repeated_call`.
   Every settled result is kept, and a new message starts a new count.
-- A successful change or command that this turn has not run before resets the
-  count. Reads, status checks and repeats of the same change do not.
+- Any successful step that this turn has not done before resets the count,
+  including a read. Long productive work is never stopped here. Status checks
+  and repeats of an earlier successful step do not reset it.
 - Tool calls and edit batches refused before anything ran stop after the same
   number of refusals in a row for the same reason.
 
