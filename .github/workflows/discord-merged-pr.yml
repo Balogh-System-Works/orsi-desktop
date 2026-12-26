@@ -12,9 +12,25 @@ jobs:
       - name: Post merged pull request
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-            set -eo pipefail; test -n "$DISCORD_WEBHOOK_URL"; jq -n --arg title "$PR_TITLE" --arg author "$PR_AUTHOR" --arg url "$PR_URL" --arg number "$PR_NUMBER" '{content: ("Merged PR #" + $number + ": " + $title + " by " + $author + "\n" + $url), allowed_mentions: {parse: []}}' | curl --fail-with-body --silent --show-error -H 'Content-Type: application/json' --data-binary @- "$DISCORD_WEBHOOK_URL"
+          set -euo pipefail
+          test -n "$DISCORD_WEBHOOK_URL"
+          python3 -I - <<'PY' | curl --silent --fail --max-time 20 --output /dev/null -H 'Content-Type: application/json' --data-binary @- "$DISCORD_WEBHOOK_URL"
+          import json
+          import os
+
+          # Count supplementary characters conservatively and never split a surrogate pair.
+          def clip(text, limit):
+              raw = text.encode("utf-16-le")
+              if len(raw) <= limit * 2:
+                  return text
+              return raw[:(limit - 1) * 2].decode("utf-16-le", errors="ignore") + "…"
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+              pr = json.load(source)["pull_request"]
+          title = clip(pr["title"].strip(), 400)
+          body = (pr.get("body") or "").strip() or "(No description provided.)"
+          header = f"**Merged PR #{pr['number']}** by {pr['user']['login']}\n{pr['html_url']}"
+          content = clip(f"{header}\n**Author-written title and description**\n{title}\n\n{body}", 2000)
+          print(json.dumps({"content": content, "allowed_mentions": {"parse": []}}))
+          PY

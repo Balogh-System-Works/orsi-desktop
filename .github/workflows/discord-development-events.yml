@@ -1,12 +1,53 @@
 name: Discord development events
-on: {pull_request_target: {types: [opened, reopened, review_requested]}, issues: {types: [opened, closed]}, release: {types: [published]}, deployment_status: {}, workflow_run: {workflows: ['Public Windows bootstrap'], types: [completed]}}
+on: {push: {branches: [main]}, pull_request_target: {types: [opened, reopened, review_requested]}, issues: {types: [opened, closed]}, release: {types: [published]}, deployment_status: {}, workflow_run: {workflows: ['Public Windows bootstrap'], types: [completed]}}
 permissions: {}
 jobs:
   notify:
     runs-on: ubuntu-latest
     if: github.event_name != 'workflow_run' || contains(fromJSON('["success","failure"]'), github.event.workflow_run.conclusion)
     steps:
+      - name: Post push to main
+        if: github.event_name == 'push'
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$DISCORD_WEBHOOK_URL"
+          python3 -I - <<'PY' | curl --silent --fail --max-time 20 --output /dev/null -H 'Content-Type: application/json' --data-binary @- "$DISCORD_WEBHOOK_URL"
+          import json
+          import os
+
+          # Count supplementary characters conservatively and never split a surrogate pair.
+          def clip(text, limit):
+              raw = text.encode("utf-16-le")
+              if len(raw) <= limit * 2:
+                  return text
+              return raw[:(limit - 1) * 2].decode("utf-16-le", errors="ignore") + "…"
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+              event = json.load(source)
+          commits = event.get("commits") or []
+          shown = commits[-5:]
+          lines = ["**Push to main** — author-written commit messages"]
+          if len(commits) > len(shown):
+              lines.append(f"Showing the last {len(shown)} of {len(commits)} commits in the event.")
+          elif not shown:
+              lines.append("No commits listed in this push.")
+          link = event.get("compare") or event["repository"]["html_url"]
+          lines.append(link)
+          # Share the remaining space so a long first message cannot hide later ones.
+          if shown:
+              used = len("\n".join(lines).encode("utf-16-le")) // 2
+              budget = (2000 - used) // len(shown)
+              for commit in shown:
+                  prefix = f"- `{commit['id'][:7]}` "
+                  message = " ".join((commit.get("message") or "").split())
+                  lines.append(prefix + clip(message or "(empty message)", budget - len(prefix) - 1))
+          content = clip("\n".join(lines), 2000)
+          print(json.dumps({"content": content, "allowed_mentions": {"parse": []}}))
+          PY
       - name: Notify Discord
+        if: github.event_name != 'push'
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           EVENT_NAME: ${{ github.event_name }}
