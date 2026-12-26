@@ -56,6 +56,11 @@ maximize and unlock cases of `test_startup_splash.py` failed in two of three run
 composes the app without memory. In alternating runs both cases passed 5 of 5 times with and
 without this change. These modules were not run again.
 
-## Later steps
+## Deferred
 
-Extracted facts and preferences. This needs its own decision.
+On 26 December 2026 the product owner closed Phase 03 with these roadmap items left for later:
+
+- Temporary chats that are never saved.
+- Forgetting one thing without deleting its chat.
+- A list of what is remembered, with the source chat.
+- Extracted facts, preferences and decisions.

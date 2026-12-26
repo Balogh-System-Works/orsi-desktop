@@ -2436,7 +2436,10 @@ class MainWindow(QMainWindow):
             self.skill_picker.clear_selection()
         self._update_context_window()
 
-    def submit(self, *, question_answer=None, first_send=False, transcript=None, live_task_id=None):
+    def submit(self, *, question_answer=None, first_send=False, transcript=None, live_task_id=None, request=None):
+        """Admit one turn. A request comes from another client and leaves the composer alone."""
+        if request is not None and (self._dictation is not None or self._voice_view_active or self._pending_new_chat):
+            return
         if self.threads and not self.threads.can_start(self):
             if live_task_id is not None:
                 self._live_voice.settle(live_task_id, None, error=True)
@@ -2450,14 +2453,14 @@ class MainWindow(QMainWindow):
         if (voice_submission and not self._voice_view_active and live_task_id is None
                 or self._voice_view_active and not voice_submission and question_answer is None):
             return
-        form_answer = question_answer is not None
-        if form_answer:
+        form_answer = question_answer is not None or request is not None
+        if question_answer is not None:
             if not self._questions_visible() or self._question_exit:
                 return
             if self._question_key is None or self._latest_questions()[0] != self._question_key:
                 self._sync_question_form()
                 return
-        message = question_answer if form_answer else (
+        message = question_answer if question_answer is not None else request if request is not None else (
             transcript.strip() if voice_submission else self.input.toPlainText().strip())
         attachments = () if form_answer else self.attachment_tray.references
         attachment_count = 0 if form_answer else self.attachment_tray.count
@@ -2545,7 +2548,7 @@ class MainWindow(QMainWindow):
         if not form_answer and (not attachments or getattr(self.service, 'supports_admission_reporting', False) is not True):
             self.attachment_tray.clear()
         self._set_busy(True, refresh_controls=not form_answer)
-        if form_answer:
+        if question_answer is not None:
             self._collapse_questions()
         worker = ConversationWorker(self.service, message, skill_name=skill_name, attachments=attachments,
                                          report_admission=bool(self.threads) or first_send or self._question_panel is not None or self._browsing_history,

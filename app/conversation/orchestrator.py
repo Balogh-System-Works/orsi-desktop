@@ -537,6 +537,11 @@ class ConversationService:
         return self._turn_result.status if self._turn_result is not None else None
 
     @property
+    def active_turn_id(self):
+        """The saved turn of the current run, once it has been admitted."""
+        return self._active_turn_id
+
+    @property
     def turn_file_action(self):
         if self.turn_status == AgentRunStatus.COMPLETED:
             return confirmed_file_action(self._turn_result.settled_calls)

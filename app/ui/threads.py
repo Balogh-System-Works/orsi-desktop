@@ -6,7 +6,9 @@ from PySide6.QtCore import QObject, QEvent, QTimer, QSignalBlocker, Signal, Qt
 from PySide6.QtWidgets import QInputDialog, QLineEdit, QMenu, QStackedWidget, QToolTip, QLabel
 
 from app.conversation import THREAD_TITLE_MAX_CHARS
-from app.security.confidentiality import inference_scope
+from app.security.confidentiality import inference_scope, restricted_local
+from app.session.events import SessionError
+from app.session.host import SessionHost
 from app.state.storage import JsonStore
 from app.conversation.titles import fit_title, navigation_title
 from app.ui.observability import HostSampler, health, usage
@@ -132,6 +134,7 @@ class ThreadCoordinator(QObject):
         self.clock.start(4000)
         self.sample()
         QTimer.singleShot(1000, self, self.sample)
+        self.session = SessionHost(self)
         self._attach(owner.window)
         self._mount()
         if owner.manager.active:
@@ -153,6 +156,7 @@ class ThreadCoordinator(QObject):
         if access is not None:
             access.opener = lambda request: self.thread_requested.emit(view, request)
         view.runtime.turn_stopped.connect(lambda: self._turn_stopped(view))
+        self.session.attach(view)
         view.theme_controller.changed.connect(self.right.invalidate_background)
         view.new_session_button.clicked.disconnect(view.create_new_session)
         view.new_session_button.clicked.connect(self.new_thread)
@@ -462,17 +466,7 @@ class ThreadCoordinator(QObject):
         except ValueError:
             raise ThreadOpenError("The instructions restrict which sources to use, and a new thread has no attached "
                                   "sources. Reword them without that restriction.") from None
-        service, host, error, inference = self._open_service()
-        try:
-            mode = getattr(parent.service.inference, "mode", None)
-            if mode != getattr(service.inference, "mode", None):
-                service.inference.restore_thread_mode(mode)
-            if parent.service.selected_directory:
-                service.select_directory(parent.service.selected_directory, keep_pending_chat=True)
-        except Exception as failure:
-            self._discard(WorkstationRuntime(service, inference))
-            raise ThreadOpenError("This workspace folder or model connection is unavailable to a new thread.") from failure
-        view = self._add_view(service, host, error, inference)
+        view = self._add_like(parent)
         identity = view.service.store.session_id
         view.input.setPlainText(instructions)
         if view.startup_error or not self._same_recipient(parent, view):
@@ -492,6 +486,68 @@ class ThreadCoordinator(QObject):
             view.thread_access.delegated_turn = False
         self.refresh()
         return identity, started
+
+    def _add_like(self, parent):
+        """Load a new thread with the folder and model connection of another one."""
+        service, host, error, inference = self._open_service()
+        try:
+            mode = getattr(parent.service.inference, "mode", None)
+            if mode != getattr(service.inference, "mode", None):
+                service.inference.restore_thread_mode(mode)
+            if parent.service.selected_directory:
+                service.select_directory(parent.service.selected_directory, keep_pending_chat=True)
+        except Exception as failure:
+            self._discard(WorkstationRuntime(service, inference))
+            raise ThreadOpenError("This workspace folder or model connection is unavailable to a new thread.") from failure
+        return self._add_view(service, host, error, inference)
+
+    def start_from_client(self, identity, text):
+        """Start a turn for another client. The user's current view and drafts keep their place."""
+        if self.closed or self.switching or self.starting is not None or self.owner._transitioning:
+            raise SessionError("busy", "O.R.S.I. is changing views. Try again.")
+        view, loaded = self._live().get(identity), False
+        if view is None:
+            try:
+                view = self._add_like(self.owner.window) if identity is None else self._add_view(
+                    *self._open_service(identity))
+            except ThreadOpenError as error:
+                raise SessionError("unavailable", str(error)) from error
+            loaded = True
+        try:
+            self._check_client_start(view)
+            self.starting = view
+            try:
+                if view.submit(request=text) is not True or view.runtime.turn is None:
+                    raise SessionError("busy", "This thread can't take a message right now.")
+            finally:
+                self.starting = None
+        except Exception:
+            if loaded:
+                self._release(view)
+            raise
+        # Unload it again after a clean finish, like any other thread opened in the background.
+        view.opened_by_thread |= loaded
+        self.refresh()
+        return view
+
+    @staticmethod
+    def _check_client_start(view):
+        """Refuse whatever would need an answer at the computer."""
+        if view.startup_error:
+            raise SessionError("unavailable", "This thread could not be opened on the desktop.")
+        if view.service.store.history_only:
+            raise SessionError("unavailable", "Saved voice tasks are view only. Start a new thread.")
+        if view.service.pending_task is not None:
+            raise SessionError("busy", "This thread has a checkpoint. Resume it on the desktop.")
+        if view._closing or view.thread is not None or is_active(view) or view._dictation or view._voice_view_active:
+            raise SessionError("busy", "This thread is still working.")
+        inference = view.service.inference
+        if getattr(inference, "mode", None) == "cloud":
+            prepare = getattr(inference, "prepare_cloud_credentials", None)
+            if callable(prepare):
+                prepare()
+            if restricted_local() or not inference.cloud_has_api_key:
+                raise SessionError("unavailable", "Connect the Cloud model on the desktop first.")
 
     @staticmethod
     def _same_recipient(parent, view):
@@ -689,6 +745,7 @@ class ThreadCoordinator(QObject):
         self.right.show_values({"Active": str(self.active), "Runtime": health(self.views)})
         self.right.show_values({"Review": "Manual" if current._tool_approval_required else "Automatic"})
         self.metrics()
+        self.session.sync()
 
     def reload_catalog(self):
         if not self.closed:
@@ -721,6 +778,7 @@ class ThreadCoordinator(QObject):
         if self.closed:
             return
         self.closed = True
+        self.session.close()
         QToolTip.hideText()
         self.clock.stop()
         self.left.clear()
