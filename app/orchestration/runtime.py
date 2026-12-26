@@ -795,7 +795,8 @@ class AgentRuntime(ToolHost):
                         else:
                             response = self._decision.decide(provider_messages, definitions, timeout_seconds=remaining,
                                                             cancellation=token, recovery_level=bounded_level)
-                            if (response.kind == ModelResponseKind.PROTOCOL_FAILURE and response.protocol_failure.code
+                            if (not response.completion.incomplete
+                                    and response.kind == ModelResponseKind.PROTOCOL_FAILURE and response.protocol_failure.code
                                     == ModelProtocolFailureCode.UNSUPPORTED_CAPABILITY_CALLS):
                                 # A transport or provider error never causes this downgrade.
                                 text_fallback = True

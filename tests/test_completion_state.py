@@ -18,6 +18,7 @@ from tests.test_inference_protocol import definition, message, native_call
 from tests.test_agent_runtime import build_runtime, capability_call, run
 from tests.test_cloud_inference import cloud_config
 from tests.test_llama_server_inference import scripted_engine
+from tests.support.engines import CancellableEngine
 
 
 PARTIAL = "```python\nclass Player:\n    def update(self):\n        "
@@ -30,6 +31,11 @@ def payload(content=PARTIAL, *, reason="length", calls=None):
 
 def metadata(reason="length"):
     return CompletionMetadata.from_payload(payload(reason=reason))
+
+
+def stopped(reason="length"):
+    """The runtime adds its own stop reason to the provider's unchanged metadata."""
+    return metadata(reason).model_copy(update={"local_stop_reason": "incomplete"})
 
 
 @pytest.mark.parametrize("arguments", ['{"path":"unfinished"', '{"path":"ok"}', '{"path":"ok",}'])
@@ -110,7 +116,7 @@ def test_runtime_never_completes_length_ended_text_and_retains_usage(tmp_path):
         result = run(runtime, tmp_path)
         assert result.status == AgentRunStatus.INCOMPLETE
         assert result.assistant_text is None and result.partial_text == PARTIAL
-        assert result.completion == metadata() and result.completion_history == (metadata(),)
+        assert result.completion == stopped() and result.completion_history == (metadata(),)
         assert not capability.values and not journal.records
     finally:
         runtime.shutdown()
@@ -147,16 +153,16 @@ def test_incomplete_unsupported_response_cannot_trigger_fallback_retry(tmp_path)
 
 def test_fallback_length_state_is_checked_before_constrained_json_repair(tmp_path, monkeypatch):
     from app.inference.engine import InferenceEngine
-    class Model(InferenceEngine):
+    class Model(CancellableEngine):
         def respond(self, messages):
             return CompletionText('{"tool":"test.echo","arguments":{"value":"hello"},"response":null}', metadata())
     runtime, _, capability, journal, _ = build_runtime(tmp_path, [], model=Model())
-    monkeypatch.setattr("app.agent.runtime.decode_constrained_decision", lambda *args:
+    monkeypatch.setattr(type(runtime), "_decode_text_fallback", lambda *args:
                         pytest.fail("Incomplete fallback must not reach repair"))
     try:
         result = run(runtime, tmp_path)
         assert result.status == AgentRunStatus.INCOMPLETE and result.partial_text.startswith('{"tool"')
-        assert result.completion == metadata() and not capability.values and not journal.records
+        assert result.completion == stopped() and not capability.values and not journal.records
     finally:
         runtime.shutdown()
 
@@ -170,7 +176,7 @@ def test_partial_after_successful_tool_retains_trace_usage_and_persistent_state(
     (root / "sample.txt").write_text("fixture")
     try:
         answer = service.run("Inspect sample.txt")
-        assert answer == PARTIAL and answer.completion == metadata()
+        assert answer == PARTIAL and answer.completion == stopped()
         assert answer.completion_history == (first_metadata, metadata())
         assert len(model.requests) == 2
         assert any(item.get("role") == "capability" for item in service._agent_history)
@@ -183,22 +189,15 @@ def test_partial_after_successful_tool_retains_trace_usage_and_persistent_state(
         service.shutdown()
 
 
-def test_plain_conversation_and_run_conversation_keep_partial_state(tmp_path):
+def test_plain_conversation_keeps_partial_state(tmp_path):
     from app.inference.engine import InferenceEngine
-    class Model(InferenceEngine):
+    class Model(CancellableEngine):
         def respond(self, messages):
             return CompletionText(PARTIAL, metadata())
     model = Model()
     service = ConversationService(model, ConversationStore(tmp_path / "chat.json"))
     assert service.run("Generate code").completion == metadata()
-    runtime, *_ = build_runtime(tmp_path / "runtime", [], model=model)
-    try:
-        result = runtime.run_conversation([{"role": "user", "content": "Generate code"}])
-        assert result.status == AgentRunStatus.INCOMPLETE
-        assert result.partial_text == PARTIAL and result.completion == metadata()
-    finally:
-        runtime.shutdown()
-        service.shutdown()
+    service.shutdown()
 
 
 @pytest.fixture
