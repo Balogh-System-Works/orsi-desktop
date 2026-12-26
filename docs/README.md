@@ -4,6 +4,7 @@
 - [Application architecture](../ARCHITECTURE.md)
 - [How a Desktop run ends](completion-architecture.md)
 - [Portable maintenance policy](portable-maintenance.md)
+- [Phase 00 qualification](phase-00-qualification.md)
 - [Privacy, network access, and deletion](privacy.md)
 - [Security and trust boundaries](security-architecture.md)
 - [Push-to-talk and local speech](offline-voice.md)
