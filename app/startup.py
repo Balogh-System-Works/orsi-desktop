@@ -235,7 +235,7 @@ def build_application(
             error for error in (local_error, cloud_error) if error
         ) or "No inference backend is available."
 
-    service = None
+    service = memory = None
     if inference is not None:
         try:
             if thread_of is not None:
@@ -325,10 +325,19 @@ def build_application(
                     inference.restore_thread_mode(mode)
             from app.settings.interactive import InteractiveSettings
             from app.settings.workspace_switch import WorkspaceSwitchSettings
+            if thread_of is not None:
+                memory = thread_of.memory
+            else:
+                from app.memory.recall import ConversationMemory
+                from app.settings.memory import MemorySettings
+                from app.memory.vectors import DIRECTORY
+                memory = ConversationMemory(store, MemorySettings(JsonStore(state / "memory_v1.json")),
+                                            vectors=state / DIRECTORY)
             service = ConversationService(
                 inference,
                 store,
                 automatic_titles=True,
+                memory=memory,
                 skill_registry=skill_registry,
                 automatic_skills_enabled=False,
                 agent_runtime=agent_runtime,
@@ -353,6 +362,7 @@ def build_application(
                 response_language_settings=ResponseLanguageSettings(
                     JsonStore(state / "response_language_v1.json"), session=profile_session),
             )
+            service.owns_memory = thread_of is None
             service.settle_unrecoverable_task()
             if thread_of is None and service.pending_task is None:
                 # Ordinary launches retain the existing fresh-chat behavior.
@@ -360,6 +370,8 @@ def build_application(
         except (TurnHistoryError, OSError) as exc:
             code = history_startup_code(exc, stage="reconcile")
             log.error("Durable conversation outcomes could not be reconciled safely (%s).", code)
+            if memory is not None and thread_of is None:
+                memory.close()
             if agent_runtime is not None:
                 agent_runtime.shutdown()
             return None, {"hostname": socket.gethostname() or "Windows PC"}, \
@@ -373,6 +385,8 @@ def build_application(
         if profile_session is not None:
             service.profile_session = profile_session
             profile_session.open_conversations.add(store)
+            if service.owns_memory:
+                profile_session.register(stop=memory.stop, drain=memory.drain, clear=memory.close)
             profile_session.register(stop=service.stop_for_profile,
                 drain=service.drain_for_profile, clear=service.clear_for_profile)
             if not profile_session.encrypted:

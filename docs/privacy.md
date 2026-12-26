@@ -20,6 +20,31 @@ Switching to Cloud opens a separate conversation. Switching to Local can keep an
 unsent draft in an empty conversation. Changing between Local and Cloud in a
 populated conversation separates its context.
 
+**Memory** in General settings is on by default. Before each request, O.R.S.I.
+searches your own messages from other saved chats and adds short, relevant excerpts: at
+most 12 in Cloud mode and 4 in Local mode. It can also add which languages you write in,
+which is detected on this computer. In Cloud mode those excerpts go to the selected provider
+with the request. Replies, tool results, code blocks and messages with a recognizable
+credential are never used. Memory only uses chats that had the same provider and API key,
+or were also Local, and the same work folder. **Memory across folders** removes only the
+folder limit. With an API key that isn't saved in the profile, chats from before a
+restart no longer match. `/sources` requests and image generation use no memory.
+
+To keep one thread out of memory in both directions, right-click it and choose
+**Keep out of memory**. For a new chat, do this while its first message is still a draft.
+The thread itself stays saved until you delete it. The search index stays in RAM. It is
+built from the saved chats after an unlock and discarded at the next lock.
+
+To find related things that use other words, Cloud mode with OpenAI sends each new request
+(up to 2,000 characters) with the last few requests and reply of that chat, and your saved
+messages to OpenAI's embeddings service, which
+returns numbers that describe their meaning. This covers all your messages from chats that
+used the same key, in every work folder, and each passage is normally sent once. It is billed
+to your OpenAI account. Messages from Local chats or another key are never sent. The numbers
+are saved in the profile without the text, encrypted if the profile is, and removed when you
+delete a chat, keep it out of memory or turn Memory off. Local mode and other providers match
+by words only.
+
 Changing the working folder opens a separate chat by default. Turn on
 **Keep chat when changing folders** in General settings to keep the transcript
 visible and start fresh model context for the new folder.
@@ -101,6 +126,12 @@ New Chat archives the current conversation with its run links. An explicit
 non-archiving reset removes unarchived runs from the active encrypted profile
 with the conversation. Unlinked records left by earlier resets cannot be identified
 from an archive alone.
+
+Deleting a conversation, keeping it out of memory or turning Memory off applies from the
+next request, including in chats that already used it. Text that another chat's
+replies repeated stays in that chat. The saved checkpoint of a long task keeps the request
+as it was sent, including any excerpts, until you delete that task's own chat. An
+interrupted task whose excerpts are no longer available will not resume.
 
 Deleting records leaves shared assets, independent backups, exports, original files,
 and copies already sent to other services. Whole-profile deletion also covers the

@@ -52,7 +52,7 @@ def test_clean_settings_keep_labels_and_accessible_help_without_subtexts(app, th
         assert {label.text() for label in general.findChildren(QLabel) if label.isVisible()} == {
             "General", "Greeting", "Personality",
             "Response Language", "Web search", "Image generation", "Interactive responses",
-            "Follow up suggestions", "Keep chat when changing folders",
+            "Follow up suggestions", "Keep chat when changing folders", "Memory", "Memory across folders",
             "Tool execution approval", "Notifications", "Notification sound",
         }
         notification_labels = [label for label in general.findChildren(QLabel)

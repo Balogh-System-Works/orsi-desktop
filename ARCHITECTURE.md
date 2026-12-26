@@ -2,6 +2,7 @@
 
 - app/main.py and app/startup.py initialize the Windows Qt application, choose the installation root, and compose the selected model backend and conversation runtime. The launcher and portable packaging scripts keep app dependencies under the installation directory.
 - app/conversation/ owns conversation state, attachments, history, source selection, and context compaction. A cloud connection and project folder are part of the authority used to decide which sources can be reused. /sources scopes one request to its submitted text and selected attachments.
+- app/memory/ recalls the user's own statements from other saved chats. One in-memory index per unlocked profile is shared by all threads. Meaning vectors come from the same provider and key as the source chat and are saved without text. The Portable release does not contain it.
 - app/orchestration/ and app/task_engine/ track work, tool results, recovery, and completion evidence. app/capabilities/ registers the available operations. app/execution/ and app/security/ enforce prepared-operation approvals and access policy on the host side of the model boundary.
 - app/inference/ contains OpenAI Responses and optional local GGUF adapters. Model definitions and settings are versioned in config/. Connected models and provider requests depend on the account and selected mode.
 - app/vault/ manages profile creation, encrypted storage, credentials, history, and backups. app/portable/ manages installation identity and development tooling. Runtime state and personal data are created locally.

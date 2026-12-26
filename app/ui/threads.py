@@ -301,6 +301,20 @@ class ThreadCoordinator(QObject):
                 view.web_search_toggle.setChecked(enabled)
             view._update_context_window()
 
+    def sync_memory(self):
+        for view in self.views:
+            view.sync_memory()
+
+    def set_remembered(self, identity, remembered):
+        """Choose whether one thread takes part in memory, in both directions."""
+        if self.closed or identity not in self.records:
+            return
+        try:
+            self.root.memory.exclude(identity, not remembered)
+        except Exception as error:
+            log.warning("Thread memory choice failed (%s).", type(error).__name__)
+            self.owner.window._attachment_notice("That choice could not be saved.")
+
     def new_thread(self):
         self.left.search.clear()
         self.select(None)
@@ -530,6 +544,11 @@ class ThreadCoordinator(QObject):
         finish.triggered.connect(lambda: self.set_finished(identity, not finished))
         for action in (rename, pin, finish):
             action.setEnabled(not record["empty"])  # An unsent draft has no saved thread yet.
+        memory = getattr(self.root, "memory", None)
+        if memory is not None and memory.settings.enabled:
+            excluded = identity in memory.settings.excluded
+            remember = menu.addAction("Use in memory" if excluded else "Keep out of memory")
+            remember.triggered.connect(lambda: self.set_remembered(identity, excluded))
         if is_active(self._live().get(identity)):
             finish.setEnabled(False)
         menu.aboutToHide.connect(menu.deleteLater)

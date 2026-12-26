@@ -44,7 +44,7 @@ def agent_for(root, number, shared):
 
 
 @contextmanager
-def desktop(tmp_path, *, tools=False, encrypted=False, reopen=False):
+def desktop(tmp_path, *, tools=False, encrypted=False, reopen=False, remember=None):
     app = QApplication.instance() or QApplication([])
     root = tmp_path / "installation"
     root.mkdir(exist_ok=True)
@@ -63,7 +63,9 @@ def desktop(tmp_path, *, tools=False, encrypted=False, reopen=False):
                 profile_session.storage_path("state/conversation_v1/conversation.json"))
             service = ConversationService(agent.model if agent else engine, store, agent_runtime=agent,
                                           automatic_titles=True,
+                                          memory=(services[0].memory if services else remember(store)) if remember else None,
                                           portable_root=root if agent else None)
+            service.owns_memory = bool(remember) and not services
             service.profile_session = profile_session
             service.workstation_thread = True
             profile_session.register(stop=service.stop_for_profile, drain=service.drain_for_profile,
@@ -662,6 +664,46 @@ def test_presses_on_rows_that_just_moved_are_ignored(tmp_path):
         assert picked == ["b", "a", "c", "b"]
 
 
+def test_memory_choices_in_settings_and_the_thread_menu(tmp_path):
+    from PySide6.QtWidgets import QMenu
+    from app.memory.recall import ConversationMemory
+    from app.settings.memory import MemorySettings
+    from app.state.storage import JsonStore
+
+    def item(host, key):
+        host.left.moved.clear()
+        right_click(host.left, key)
+        menu = next(menu for menu in host.left.findChildren(QMenu) if menu.isVisible())
+        menu.close()
+        return next((action for action in menu.actions() if action.text() in {"Keep out of memory", "Use in memory"}), None)
+
+    path = tmp_path / "memory_v1.json"
+    with desktop(tmp_path, remember=lambda store: ConversationMemory(store, MemorySettings(JsonStore(path)))) as owner:
+        host, memory = owner.threads, owner.threads.root.memory
+        first = owner.window
+        first.input.setPlainText("A private draft")
+        host.refresh()
+        key = first.service.store.session_id
+        # A new chat can be kept out before its first message is sent.
+        item(host, key).trigger()
+        assert memory.settings.excluded == {key}
+        assert item(host, key).text() == "Use in memory"
+        item(host, key).trigger()
+        assert not memory.settings.excluded
+        host.new_thread()
+        second = owner.window
+        assert second is not first and second.service.memory is memory
+        assert second.memory_toggle.isChecked() and not second.memory_folders_toggle.isChecked()
+        second.memory_folders_toggle.click()
+        assert first.memory_folders_toggle.isChecked()
+        second.memory_toggle.click()
+        for view in (first, second):
+            assert not view.memory_toggle.isChecked() and not view.memory_folders_toggle.isEnabled()
+        assert JsonStore(path).load()["enabled"] is False
+        assert item(host, key) is None
+        shot(owner, "memory-settings")
+
+
 def test_pin_and_rename_from_thread_menu(tmp_path):
     from PySide6.QtWidgets import QInputDialog, QLineEdit, QMenu
 
@@ -965,6 +1007,7 @@ def test_real_composition_credential_policy_and_reopen(tmp_path, monkeypatch):
         assert child and not error and child.inference is not main.inference
         assert main.agent_runtime.executor is child.agent_runtime.executor
         assert child.skill_registry is main.skill_registry
+        assert child.memory is main.memory and main.owns_memory and not child.owns_memory
         assert "thread.open" in main.agent_runtime.registry.enabled_names
         assert "thread.open" not in main.agent_capabilities  # Offered only once a Desktop view is attached.
         assert main.agent_runtime.thread_access is not child.agent_runtime.thread_access
@@ -984,6 +1027,7 @@ def test_real_composition_credential_policy_and_reopen(tmp_path, monkeypatch):
             main.open_thread(identity)
         assert child.store.rename_session(identity, "Durable draft")
         manager.lock()
+        assert not main.memory._thread.is_alive() and not main.memory.settings.enabled
         manager.unlock(password)
         reopened, _, _, _ = startup.build_application(profile_session=manager.session, agent_config_override=flags)
         assert any(row["title"] == "Durable draft" for row in reopened.store.thread_catalog())

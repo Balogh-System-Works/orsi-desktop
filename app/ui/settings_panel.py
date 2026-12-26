@@ -361,6 +361,7 @@ class SettingsPanel(QFrame):
 
         window.workspace_switch_toggle.clicked.connect(select_workspace_switch)
         window.workspace_switch_toggle.setEnabled(workspace_settings is not None)
+        self._memory_controls(window, general)
         window.tool_approval_toggle = NotificationSwitch(self)
         window.tool_approval_toggle.setAccessibleName(ui_text('Tool execution approval'))
         window.tool_approval_toggle.setAccessibleDescription(
@@ -508,6 +509,52 @@ class SettingsPanel(QFrame):
         label.setObjectName("settingsSectionTitle")
         layout.addWidget(label)
         layout.addSpacing(32)
+
+    def _memory_controls(self, window, group):
+        memory = getattr(window.service, "memory", None)
+        settings = getattr(memory, "settings", None)
+        self.memory_feedback = FeedbackLabel()
+        self.memory_feedback.setObjectName("settingsDescription")
+
+        def sync():
+            usable = settings is not None and not settings.load_error
+            for toggle, value in ((window.memory_toggle, usable and settings.enabled),
+                                  (window.memory_folders_toggle, usable and settings.any_folder)):
+                toggle.setChecked(value)  # Only a click saves a choice.
+            window.memory_toggle.setEnabled(usable)
+            window.memory_folders_toggle.setEnabled(usable and settings.enabled)
+
+        def control(title, summary, detail, choice):
+            toggle = NotificationSwitch(self)
+            toggle.setAccessibleName(title)
+            toggle.setAccessibleDescription(detail)
+            toggle.use_description_as_tooltip()
+            self._row(group, title, summary, toggle, control_size=(44, 24))
+
+            def select(value):
+                try:
+                    memory.select(**{choice: value})
+                except (OSError, ValueError, RuntimeError, VaultError):
+                    self.memory_feedback.setText(ui_extra("The memory setting could not be saved."))
+                else:
+                    self.memory_feedback.setText("")
+                if window.threads:
+                    window.threads.sync_memory()
+                else:
+                    sync()
+            toggle.clicked.connect(select)
+            return toggle
+
+        window.memory_toggle = control(ui_extra("Memory"), ui_extra("Use what you said in earlier chats"), ui_extra(
+            "Adds relevant things you wrote in saved chats with the same provider to new requests. "
+            "In Cloud mode, OpenAI compares what they mean. "
+            "Deleted chats are never used."), "enabled")
+        window.memory_folders_toggle = control(
+            ui_extra("Memory across folders"), ui_extra("Share it between work folders"), ui_extra(
+            "Off: a chat only uses what you said in chats with the same work folder."), "any_folder")
+        group.addWidget(self.memory_feedback)
+        window.sync_memory = sync
+        sync()
 
     @staticmethod
     def _row(layout, title, hint, control, *, indent=0, separator=True,

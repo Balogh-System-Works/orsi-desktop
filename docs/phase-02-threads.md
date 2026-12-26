@@ -423,3 +423,7 @@ network integration or web client. Keep these release checks open.
   installation. Run the existing online Portable release checks separately.
 - Resolve or explicitly disposition the archive issue before release. Approve
   integration separately after reviewing these findings.
+
+On 26 December 2026 the product owner reported that the hands-on checks passed:
+sleep and resume, Windows sign-in, microphone and Live voice while switching and
+locking, and several threads with a real provider. No test output was recorded.

@@ -12,7 +12,8 @@ from app.security.network_transport import tls_context
 
 
 _OPENAI_HOST = "api.openai.com"
-_OPENAI_ENDPOINTS = {"/v1/responses", "/v1/responses/input_tokens", "/v1/audio/transcriptions"}
+_OPENAI_ENDPOINTS = {"/v1/responses", "/v1/responses/input_tokens", "/v1/audio/transcriptions",
+                     "/v1/embeddings"}
 _WIRE_HEADERS = {"accept", "accept-encoding", "content-type", "content-length", "transfer-encoding"}
 
 

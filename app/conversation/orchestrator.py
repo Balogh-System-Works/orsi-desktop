@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 import logging
 import json
 import re
@@ -210,6 +211,7 @@ class ConversationService:
         voice_settings: VoiceSettings | None = None,
         workspace_switch_settings: WorkspaceSwitchSettings | None = None,
         automatic_titles: bool = False,
+        memory=None,
     ):
         if type(automatic_skills_enabled) is not bool:
             raise TypeError("Automatic skill selection must be an explicit boolean.")
@@ -245,6 +247,11 @@ class ConversationService:
         )
         self._irui_requested = False
         self.store = store
+        # Shared by the profile's threads. Notes stay attached to their request, by
+        # its position among the user messages, so later requests repeat the same text.
+        self.memory = memory
+        self.owns_memory = False
+        self._notes = {}
         self.titles = None
         if automatic_titles:
             from app.conversation.titles import ConversationTitles
@@ -880,6 +887,8 @@ class ConversationService:
                     if self._references.scope is not None:
                         self.store.record_reference_scope(turn_id, self._references.scope)
                 self._agent_history = self._stored_agent_history()
+                if self.memory is not None and not scoped and not image_turn:
+                    self._recall_notes(text, processing_scope, resume=_resume_turn_id is not None, cancellation=source.token)
                 if image_turn or decision.route == "chat" or self.agent_runtime is None:
                     # Tool-capable provider requests may continue after returning text.
                     # Agent answers enter chat only through the committed turn result.
@@ -1100,6 +1109,67 @@ class ConversationService:
                 + json.dumps(payload, ensure_ascii=False)
             ),
         }
+
+    def _recall_notes(self, text, processing_scope, *, resume, cancellation=None):
+        """Attach relevant notes from earlier conversations. Recall never fails a request."""
+        requests = [message["content"] for message in self._agent_history if message.get("role") == "user"]
+        self._notes.pop(len(requests) - 1, None)
+        try:
+            if resume:
+                self._restore_notes(requests, processing_scope)
+                return
+            from app.memory.recall import follow_up_context
+            contains_secret = embed = None
+            if processing_scope.startswith("cloud:"):
+                backend = (capture_recipient(self.inference) or (None,))[0]
+                request = getattr(backend, "embed_texts", None)
+                if callable(request):
+                    # Bound to the provider and key that these conversations already used.
+                    embed = partial(request, scope=processing_scope)
+                check = getattr(self.inference, "contains_cloud_credential", None)
+                contains_secret = (lambda note: check(note, source=True)) if callable(check) else None
+            notes = self.memory.recall(text, session_id=self._session_id, scope=processing_scope,
+                directory=self._selected_directory, contains_secret=contains_secret, embed=embed, cancellation=cancellation,
+                context=follow_up_context(self._agent_history), used={note for notes in self._notes.values() for note in notes})
+        except Exception as error:
+            log.warning("Skipped optional recall (%s).", type(error).__name__)
+            return
+        if notes:
+            self._notes[len(requests) - 1] = notes
+
+    def _restore_notes(self, requests, processing_scope):
+        """A resumed task must send exactly the request that its checkpoint recorded."""
+        from app.memory.recall import quoted_notes
+        checkpoint = self.agent_runtime.recoverable_context(self._session_id, self._active_turn_id)
+        if checkpoint is None:
+            return
+        recorded = [message["content"] for message in checkpoint.source_messages if message.get("role") == "user"]
+        for offset, content in enumerate(reversed(recorded), start=1):
+            if offset > len(requests):
+                return
+            quoted = quoted_notes(content, requests[-offset])
+            if quoted:
+                notes = self.memory.restore(quoted, session_id=self._session_id, scope=processing_scope,
+                                            directory=self._selected_directory)
+                # Without its notes the request no longer matches, and the runtime declines to resume.
+                if notes is not None:
+                    self._notes[len(requests) - offset] = notes
+
+    def _with_notes(self, history):
+        """Quote each request's notes while their source remains available."""
+        if not self._notes:
+            return history
+        from app.memory.recall import with_notes
+        history, position = list(history), -1
+        for index, message in enumerate(history):
+            if message.get("role") != "user":
+                continue
+            position += 1
+            if position in self._notes:
+                notes = self._notes[position] = tuple(note for note in self._notes[position]
+                    if self.memory.available(note, session_id=self._session_id, directory=self._selected_directory))
+                history[index] = {**message, "content": with_notes(message["content"], notes)}
+        return history
 
     def _run_chat_turn(self, source: CancellationSource, activity=None, *, context_observer=None, voice_context=(),
                        submitted=None, retain_provider_replay=True) -> str:
@@ -1351,6 +1421,7 @@ class ConversationService:
             self.agent_runtime.purge_terminal_records()
     def _clear_workspace_context_locked(self):
      self._agent_history = []
+     self._notes = {}
      self._documents.clear()
      self._active_skill_name = None
      self._references.reset()
@@ -1400,6 +1471,7 @@ class ConversationService:
             self._active_turn_id = None
             self._turn_result = None
             self._history_persistence_failed = False
+            self._notes = {}
             self._documents.clear()
             self._active_skill_name = None
             self._references.reset()
@@ -1633,6 +1705,8 @@ class ConversationService:
                 self._closed = True
             if self.titles is not None:
                 self.titles.stop()
+            if self.owns_memory:
+                self.memory.stop()
             try:
                 try:
                     self.cancel_current_task()
@@ -1679,6 +1753,8 @@ class ConversationService:
                     self.voice_settings.close()
         finally:
             self._run_lock.release()
+            if self.owns_memory:
+                self.memory.close()
 
     def stop_for_profile(self):
         if self._shutdown_complete:
@@ -1712,6 +1788,7 @@ class ConversationService:
             self._references.reset()
             self._reference_runtime = None
             self._agent_history = []
+            self._notes = {}
             self._active_skill_name = None
             self._automatic_skill = None
             self._active_turn_id = None
@@ -1883,7 +1960,7 @@ class ConversationService:
         else:
             prompt = AGENT_CONVERSATION_SYSTEM_PROMPT if self.agent_enabled else SYSTEM_PROMPT
             history = [] if fresh or submitted is not None else self._stored_agent_history(capability_names=())
-        history = [submitted] if submitted is not None else project_voice_context(history, voice_context)
+        history = [submitted] if submitted is not None else project_voice_context(self._with_notes(history), voice_context)
         # Typing the first draft must not initialize a lazy local model.
         offline = preview and not history and getattr(self.inference, "mode", None) != "cloud"
         schema_reserve = self._capability_schema_reserve(capabilities, offline=offline) if use_agent else 0
@@ -1927,6 +2004,13 @@ class ConversationService:
             available=use_agent and "skill.read_reference" in capabilities)
         prompt = with_active_skill(core_prompt, skill, references=references)
         latest_user = next((message for message in reversed(history) if message.get("role") == "user"), None)
+        if (self._notes and not preview and not fresh and submitted is None and latest_user
+                and not calculate_context_budget(counter, [{"role": "system", "content": prompt}, latest_user],
+                                                 reserved_tokens=schema_reserve).fits):
+            # Optional notes must never displace or truncate the user's own request.
+            self._notes = {}
+            return self._model_request(capability_turn=capability_turn, capability_names=capability_names,
+                progress_narrative=progress_narrative, live_delegated=live_delegated, voice_context=voice_context)
         if not preview and latest_user and latest_user.get("attachments") and not calculate_context_budget(
                 counter, [{"role": "system", "content": prompt}, latest_user],
                 reserved_tokens=schema_reserve).fits:
@@ -1969,7 +2053,7 @@ class ConversationService:
             # Current and unfinished turns remain whole; only terminal completed
             # exchanges are summarized. All user messages/attachments stay literal.
             history = self._stored_agent_history(capability_names=capabilities if use_agent else (), summarize_completed=True)
-            history = project_voice_context(history, voice_context)
+            history = project_voice_context(self._with_notes(history), voice_context)
             summarized = select_context_request(counter, system_prompt=prompt, history=history,
                 reserved_tokens=schema_reserve, recovery_enabled=True)
             if summarized.budget.total_estimated_request_tokens < request.budget.total_estimated_request_tokens:

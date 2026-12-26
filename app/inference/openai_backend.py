@@ -704,6 +704,56 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
         except (openai.APIError, CancelledError, TaskCancelled):
             raise SpeechInputError("The OpenAI transcription connection was interrupted.") from None
 
+    def embed_texts(self, texts, *, scope, cancellation=None):
+        """Return meaning vectors for text that this exact recipient already processed."""
+        import openai
+        from app.memory.vectors import DIMENSIONS, MODEL
+        from app.security.confidentiality import restricted_local
+
+        with self._lock:
+            self._ensure_open()
+            recipient = require_recipient(self)
+            if not self._api_key or recipient[0] != scope:
+                raise recipient_changed()
+            api_key = self._api_key
+            # Replies own the main runner. Recall must neither wait for one nor cancel it.
+            runner = OpenAIRequestRunner()
+            self._title_runners.add(runner)
+
+        async def guard_recipient(_request):
+            if cancellation is not None:
+                cancellation.raise_if_cancelled()
+            if restricted_local():
+                raise PermissionError("External inference is disabled for this Restricted Local launch.")
+            if recipient != self.processing_recipient():
+                raise recipient_changed()
+
+        async def request():
+            async with asyncio.timeout(8):
+                client = self._ensure_http_client(runner, openai, api_key)
+                runner.http_client.event_hooks = {"request": [openai_wire_guard(api_key), guard_recipient]}
+                work = asyncio.create_task(client.embeddings.create(model=MODEL, dimensions=DIMENSIONS,
+                    input=list(texts), encoding_format="float", timeout=8))
+                try:
+                    while cancellation is not None and not work.done():
+                        cancellation.raise_if_cancelled()
+                        await asyncio.wait((work,), timeout=0.05)
+                    result = await work
+                finally:
+                    if not work.done():
+                        work.cancel()
+                        await asyncio.gather(work, return_exceptions=True)
+                if [item.index for item in result.data] != list(range(len(texts))):
+                    raise ValueError("OpenAI returned incomplete meaning vectors.")
+                return [item.embedding for item in result.data]
+
+        try:
+            return runner.run(request)
+        finally:
+            with self._lock:
+                self._title_runners.discard(runner)
+            self._close_runner(runner)
+
     def generate_images(self, messages):
         from app.inference.image_generation import image_result
         if not self.image_settings.enabled:

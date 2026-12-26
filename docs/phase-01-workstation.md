@@ -142,6 +142,10 @@ hardware, and a real provider session. Registry changes were tested in memory.
 The test did not enable auto-start on this machine. Full online Portable
 redeployment and hardware requalification remain outside this offline check.
 
+On 26 December 2026 the product owner reported that the hands-on checks passed:
+sleep and resume, Windows sign-in, microphone and Live voice while switching and
+locking, and several threads with a real provider. No test output was recorded.
+
 The disposable state/phase01 tree was checked for unexpected entries and
 links, removed in full and verified absent. Keep the implementation branch
 in the existing checkout for review. Main and the original tags are unchanged.

@@ -1670,6 +1670,41 @@ class ConversationStore:
                         names[item.call.capability] = None
             return tuple(names)[:6]
 
+    def memory_sources(self):
+        """Saved conversations by identity, with the revision that recall was built from."""
+        sources = {identity: (path, tuple(self._archive_signature(path)))
+                   for identity, (path, _) in self._archived_conversations().items()
+                   if path == self._archive_path(identity)}
+        with self._lock:
+            # The open conversation is newer than any archived copy of it.
+            sources.pop(self.session_id, None)
+            if self.path.is_file():
+                sources[self.session_id] = (self.path, tuple(self._archive_signature(self.path)))
+        return sources
+
+    @staticmethod
+    def read_memory_source(session_id, path):
+        """Only what the user wrote in the current workspace, without tool results or replies."""
+        if path.stat().st_size > 64 * 1024 * 1024:
+            raise ValueError("Archive exceeds the history size limit.")
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict) or value.get("conversation_id") != session_id:
+            return None
+        scope, folder, start = (value.get(key) for key in ("processing_scope", "working_directory", "workspace_context_start"))
+        if not isinstance(scope, str) or not (folder is None or isinstance(folder, str)):
+            return None  # An unknown recipient can never be matched to a later request.
+        messages = value["messages"][start if type(start) is int and start > 0 else 0:]
+        return {"scope": scope, "folder": folder, "messages": [
+            (str(message.get("timestamp", ""))[:10], message["content"]) for message in messages
+            if isinstance(message, dict) and message.get("role") == "user" and isinstance(message.get("content"), str)]}
+
+    def has_saved_conversation(self, session_id):
+        with self._lock:
+            if session_id == self.session_id:
+                return True
+            path = self._archive_path(session_id)
+        return path.is_file() and not (isinstance(path, Path) and path.is_symlink())
+
     def thread_catalog(self):
         return [summary for identity, (path, summary) in self._archived_conversations().items()
                 if identity != self.session_id and path == self._archive_path(identity)]
