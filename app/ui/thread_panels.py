@@ -4,11 +4,11 @@ from pathlib import Path
 from time import monotonic
 from typing import NamedTuple
 
-from PySide6.QtCore import Qt, Signal, QEvent, QPoint, QPointF, QSignalBlocker, QSize, QTimer, QRectF
+from PySide6.QtCore import Qt, Signal, QEvent, QPoint, QPointF, QSignalBlocker, QSize, QTimer, QRect, QRectF
 from PySide6.QtGui import QIcon, QTransform, QPainter, QFont, QColor, QPen, QPainterPath, QPixmap
 from PySide6.QtWidgets import (QFrame, QLabel, QListWidget, QListWidgetItem, QPushButton,
                                QVBoxLayout, QHBoxLayout, QScrollArea, QWidget, QSizePolicy, QLineEdit,
-                               QStyledItemDelegate, QStyle)
+                               QStyledItemDelegate, QStyle, QToolTip)
 
 from app.ui.backdrop_blur import gaussian_backdrop
 from app.ui.observability import UNKNOWN
@@ -82,7 +82,17 @@ class ThreadRow(NamedTuple):
     directory: str | None
     active: bool = False
     pinned: bool = False
-    elapsed: int | None = None  # Final run time while a finished thread is unopened or asks a question.
+    elapsed: int | None = None  # Final run time while a stopped thread is unopened or asks a question.
+    unfinished: bool = False  # The user has not finished this thread.
+
+    @property
+    def can_finish(self):
+        """Whether the row shows the Finish button. Pinned threads stay in place and use the menu."""
+        return self.unfinished and not self.active and not self.pinned and self.status != "Draft"
+
+
+def finish_area(rect):
+    return QRect(rect.right() - 25, rect.center().y() - 12, 24, 24)
 
 
 def duration(seconds):
@@ -104,7 +114,27 @@ def paint_pin(painter, center):
     painter.restore()
 
 
+def paint_check(painter, area, hovered):
+    painter.save()
+    ink = painter.pen().color()
+    if hovered:
+        fill = QColor(ink)
+        fill.setAlpha(40)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(fill)
+        painter.drawRoundedRect(area, 6, 6)
+    else:
+        ink.setAlpha(150)
+    painter.setPen(QPen(ink, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.translate(QRectF(area).center())
+    painter.drawPolyline([QPointF(-4.5, 0.5), QPointF(-1.5, 3.5), QPointF(4.5, -3.5)])
+    painter.restore()
+
+
 class ThreadDelegate(QStyledItemDelegate):
+    pointer = None  # Mouse position over the list, for the Finish button's highlight.
+
     def paint(self, painter, option, index):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -157,7 +187,10 @@ class ThreadDelegate(QStyledItemDelegate):
         text = status if elapsed is None else f"{status} · {duration(elapsed)}"
         if row.pinned:
             paint_pin(painter, QPointF(rect.right() - 13, rect.center().y()))
-        area = rect.adjusted(22 if indent else 5, 0, -26 if row.pinned else -5, 0)
+        elif row.can_finish:
+            button_area = finish_area(rect)
+            paint_check(painter, button_area, self.pointer is not None and button_area.contains(self.pointer))
+        area = rect.adjusted(22 if indent else 5, 0, -28 if row.pinned or row.can_finish else -5, 0)
         font.setPixelSize(15)
         font.setWeight(QFont.Weight.DemiBold if indent or row.unread else QFont.Weight.Normal)
         painter.setFont(font)
@@ -242,6 +275,7 @@ class Navigation(GlassPanel):
     tint_mode = QPainter.CompositionMode.CompositionMode_Lighten
     picked = Signal(str)
     menu_requested = Signal(str, QPoint)
+    finish_requested = Signal(str)
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -272,8 +306,6 @@ class Navigation(GlassPanel):
         self.items.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.items.itemClicked.connect(self._pick)
         self.items.itemActivated.connect(self._pick)
-        self.items.installEventFilter(self)
-        self.items.viewport().installEventFilter(self)
         self.layout_box.addWidget(self.items, 1)
         self.finished_expanded = False
         self.finished_header = None
@@ -281,17 +313,22 @@ class Navigation(GlassPanel):
         self.running = {}
         self.moved = {}
         self.dropped = False
+        self.finishing = None
         self.last_input = float("-inf")
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self.items.viewport().update)
-        self.items.setItemDelegate(ThreadDelegate(self))
+        self.delegate = ThreadDelegate(self)
+        self.items.setItemDelegate(self.delegate)
         apply_theme_style(self, _NAV_STYLE)
+        self.items.installEventFilter(self)
+        self.items.viewport().installEventFilter(self)
 
     def clear(self):
         self.timer.stop()
         self.running.clear()
         self.moved.clear()
+        self.finishing = None
         self.finished_header = None
         self.items.clear()
         self.search.clear()
@@ -305,6 +342,22 @@ class Navigation(GlassPanel):
     def _just_moved(self, item):
         return bool(item) and monotonic() - self.moved.get(
             item.data(Qt.ItemDataRole.UserRole), float("-inf")) < _MOVED_ROW_SECONDS
+
+    def _finish_target(self, point):
+        """The thread whose Finish button is at this position."""
+        item = self.items.itemAt(point)
+        if item and item.data(Qt.ItemDataRole.UserRole) and item.data(_ROW)[0].can_finish \
+                and finish_area(self.items.visualItemRect(item)).contains(point):
+            return item.data(Qt.ItemDataRole.UserRole)
+        return None
+
+    def _track_pointer(self, point):
+        view = self.items.viewport()
+        hovered = point is not None and self._finish_target(point) is not None
+        if hovered or self.delegate.pointer is not None:
+            view.update()
+        self.delegate.pointer = point if hovered else None
+        view.setCursor(Qt.CursorShape.PointingHandCursor if hovered else Qt.CursorShape.ArrowCursor)
 
     def eventFilter(self, watched, event):  # noqa: N802
         kind = event.type()
@@ -323,13 +376,34 @@ class Navigation(GlassPanel):
             return True
         if watched is self.items.viewport():
             if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+                self.finishing = None
                 self.dropped = self._just_moved(self.items.itemAt(event.position().toPoint()))
                 if self.dropped:
                     self.last_input = float("-inf")
                     return True
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self.finishing = self._finish_target(event.position().toPoint())
+                    if self.finishing:
+                        return True
                 # A right click opens the menu without highlighting a thread that is not open.
                 return event.button() == Qt.MouseButton.RightButton
             if kind == QEvent.Type.MouseButtonRelease and self.dropped:
+                return True
+            if kind == QEvent.Type.MouseMove and event.buttons() and (self.dropped or self.finishing):
+                return True  # Dragging after such a press must not select other rows.
+            if self.finishing and kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                identity, self.finishing = self.finishing, None
+                if self._finish_target(event.position().toPoint()) == identity:
+                    # The next row moves under the pointer. Do not let a double click finish or open it too.
+                    self.last_input = float("-inf")
+                    self.finish_requested.emit(identity)
+                return True
+            if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+                self._track_pointer(event.position().toPoint())
+            elif kind == QEvent.Type.HoverLeave:
+                self._track_pointer(None)
+            elif kind == QEvent.Type.ToolTip and self._finish_target(event.pos()):
+                QToolTip.showText(event.globalPos(), "Finish thread", self.items.viewport())
                 return True
         return super().eventFilter(watched, event)
 
@@ -425,7 +499,8 @@ class Navigation(GlassPanel):
                             heading.setToolTip("<qt>" + escape(directory) + "</qt>")
                     last_directory = folder
                     item = QListWidgetItem(self.items)
-                    row = row._replace(status="Finished" if row.status == "Completed" else row.status)
+                    if row.status == "Completed" and not row.unfinished:
+                        row = row._replace(status="Finished")
                     if row.active:
                         self.running[identity] = previous.get(identity, monotonic())
                     item.setData(Qt.ItemDataRole.UserRole, identity)

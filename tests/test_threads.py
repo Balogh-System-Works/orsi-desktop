@@ -269,7 +269,7 @@ def test_new_thread_reuses_blank_composer_and_ignores_empty_archives(tmp_path):
         assert [row["session_id"] for row in store.thread_catalog()] == [empty.session_id]
 
         first.input.setPlainText("Keep my unsent draft")
-        assert thread_groups(host) == {"Finished": [store.session_id]}
+        assert thread_groups(host) == {"Active": [store.session_id]}
         for _ in range(10):
             owner.window.new_session_button.click()
         blank = owner.window
@@ -302,7 +302,7 @@ def test_attachment_only_draft_is_preserved_when_opening_new_thread(tmp_path):
         assert first.attachment_tray.count == 1
         host.new_thread()
         assert owner.window is not first and not owner.window.attachment_tray.count
-        assert thread_groups(host) == {"Finished": [first.service.store.session_id]}
+        assert thread_groups(host) == {"Active": [first.service.store.session_id]}
         host.select(first.service.store.session_id)
         assert owner.window is first and first.attachment_tray.count == 1
 
@@ -317,14 +317,14 @@ def test_finished_toggle_includes_all_inactive_outcomes(tmp_path):
             host.records[outcome] = dict(host.records[draft], session_id=outcome, status=outcome,
                                          title=outcome, named=True, activity_at=f"2000-01-0{index + 1}")
         host.refresh()
-        assert thread_groups(host) == {"Finished": []}
+        assert thread_groups(host) == {"Active": [draft], "Finished": []}
         nav = host.left
         toggle = nav.items.itemWidget(nav.finished_header)
-        assert toggle.text() == "Finished threads  (6)"
+        assert toggle.text() == "Finished threads  (5)"
         toggle.click()
-        assert thread_groups(host) == {"Finished": [draft, *reversed(outcomes)]}
+        assert thread_groups(host) == {"Active": [draft], "Finished": [*reversed(outcomes)]}
         toggle.click()
-        assert all(nav.items.item(i).isHidden() for i in range(1, nav.items.count()))
+        assert all(item_for(nav, outcome).isHidden() for outcome in outcomes)
         nav.search.setText("failed")
         assert toggle.text() == "Finished threads  (1)"
         toggle.click()
@@ -372,13 +372,14 @@ def test_switch_concurrent_streams_detach_and_cancel(tmp_path):
         fourth = owner.window
         draft = fourth.service.store.session_id
         fourth.input.setPlainText("Keep this draft")
-        assert thread_groups(host) == {"Active": [latest, other, key], "Finished": [draft]}
+        assert thread_groups(host) == {"Active": [draft, latest, other, key]}
         shot(owner, "grouped")
         sampler = host.sampler
         before = monotonic()
         items = host.left.items
         first_item = next(items.item(index) for index in range(items.count())
                           if items.item(index).data(Qt.ItemDataRole.UserRole) == key)
+        host.left.moved.clear()  # The draft set by the test moved rows without a real key press.
         QTest.mouseClick(items.viewport(), Qt.MouseButton.LeftButton, pos=items.visualItemRect(first_item).center())
         assert monotonic() - before < 2 and owner.window is first and host.sampler is sampler
         assert first.chat.stream_preview.text() == first.runtime.partial_text
@@ -390,15 +391,15 @@ def test_switch_concurrent_streams_detach_and_cancel(tmp_path):
         first.cancel_current_task()
         until(lambda: first.thread is None)
         assert first.inference.local.stopped.is_set() and not second.inference.local.stopped.is_set()
-        assert thread_groups(host) == {"Active": [latest, other], "Finished": [key, draft]}
+        assert thread_groups(host) == {"Active": [key, draft, latest, other]}
         third.inference.local.release.set()
         until(lambda: third.thread is None)
         second.inference.local.release.set()
         until(lambda: second.thread is None)
-        assert thread_groups(host) == {"Active": [other, latest], "Finished": [key, draft]}
+        assert thread_groups(host) == {"Active": [other, latest, key, draft]}
         assert host.unread == {other, latest} and host.active == 0 and not host.left.timer.isActive()
         assert host.right.fields["Active"].text() == "0"
-        assert {key: listed(host, key).status for key in (other, latest)} == dict.fromkeys((other, latest), "Finished")
+        assert {key: listed(host, key).status for key in (other, latest)} == dict.fromkeys((other, latest), "Completed")
         assert listed(host, other).elapsed == host.elapsed[other] == host.state.load()["elapsed"][other]
         shot(owner, "unread")
         host.select(other)
@@ -407,7 +408,7 @@ def test_switch_concurrent_streams_detach_and_cancel(tmp_path):
         assert "Draft 2" not in str(first.service.store.messages())
         host.select(draft)
         assert fourth.input.toPlainText() == "Keep this draft"
-        assert thread_groups(host) == {"Active": [latest], "Finished": [other, key, draft]}
+        assert thread_groups(host) == {"Active": [other, latest, key, draft]}
         assert other not in host.elapsed
 
 
@@ -428,7 +429,105 @@ def right_click(nav, identity):
     QApplication.sendEvent(view, QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point, view.mapToGlobal(point)))
 
 
-def test_finished_threads_stay_listed_until_opened_after_restart(tmp_path):
+def test_threads_stay_active_until_the_user_finishes_them(tmp_path):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QMenu
+    from app.ui.thread_panels import finish_area
+
+    def button_at(nav, key):
+        return finish_area(nav.items.visualItemRect(item_for(nav, key))).center()
+
+    def finish_action(host, key):
+        host.left.moved.clear()
+        right_click(host.left, key)
+        menu = next(menu for menu in host.left.findChildren(QMenu) if menu.isVisible())
+        menu.close()
+        return next(action for action in menu.actions() if action.text() in {"Finish", "Move to active"})
+
+    with desktop(tmp_path) as owner:
+        host, nav = owner.threads, owner.threads.left
+        view = nav.items.viewport()
+        keys = []
+        for prompt in ("Review the release notes", "Check the installation guide", "Compare the two drafts"):
+            window = send(owner, prompt)
+            key = window.service.store.session_id
+            assert not listed(host, key).can_finish and not finish_action(host, key).isEnabled()
+            window.inference.local.release.set()
+            until(lambda: window.thread is None and listed(host, key).status == "Completed")
+            keys.append(key)
+            host.new_thread()
+        first, second, third = keys
+        blank = owner.window
+        for key in keys:  # Opening threads changes nothing.
+            host.select(key)
+        host.select(blank.service.store.session_id)
+        assert thread_groups(host) == {"Active": [third, second, first]}
+        assert all(listed(host, key).can_finish for key in keys)
+
+        # A press that leaves the button does nothing, and the button never opens the thread.
+        nav.moved.clear()
+        QTest.mousePress(view, Qt.MouseButton.LeftButton, pos=button_at(nav, third))
+        QTest.mouseRelease(view, Qt.MouseButton.LeftButton, pos=button_at(nav, third) - QPoint(80, 0))
+        assert thread_groups(host) == {"Active": [third, second, first]} and owner.window is blank
+        # A second quick click lands on the row that moved up and is ignored.
+        point = button_at(nav, third)
+        QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=point)
+        assert button_at(nav, second) == point
+        QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=point)
+        show_finished(host)
+        assert thread_groups(host) == {"Active": [second, first], "Finished": [third]}
+        assert owner.window is blank and listed(host, third).status == "Finished"
+        assert not listed(host, third).can_finish
+
+        # The menu does the same and can undo it. A pinned thread keeps its place.
+        action = finish_action(host, third)
+        assert action.text() == "Move to active"
+        action.trigger()
+        assert thread_groups(host) == {"Active": [third, second, first]}
+        host.toggle_pin(second)
+        assert not listed(host, second).can_finish
+        finish_action(host, second).trigger()
+        assert thread_groups(host)["Pinned"] == [second] and listed(host, second).status == "Finished"
+        host.toggle_pin(second)
+        finish_action(host, first).trigger()
+        assert thread_groups(host) == {"Active": [third], "Finished": [second, first]}
+        # New work makes a finished thread active again.
+        host.select(first)
+        assert thread_groups(host) == {"Active": [third], "Finished": [second, first]}
+        window = owner.window
+        window.inference.local.release.clear()
+        send(owner, "Continue the review")
+        assert thread_groups(host) == {"Active": [first, third], "Finished": [second]}
+        window.inference.local.release.set()
+        until(lambda: window.thread is None and listed(host, first).status == "Completed")
+    with desktop(tmp_path, reopen=True) as owner:
+        host = owner.threads
+        show_finished(host)
+        assert thread_groups(host) == {"Active": [first, third], "Finished": [second]}
+
+
+def test_saved_history_without_an_open_list_stays_finished(tmp_path):
+    with desktop(tmp_path) as owner:
+        host = owner.threads
+        keys = []
+        for prompt in ("Review the release notes", "Check the installation guide"):
+            window = send(owner, prompt)
+            window.inference.local.release.set()
+            until(lambda: window.thread is None)
+            keys.append(window.service.store.session_id)
+            host.new_thread()
+        state = host.state
+        host.unread = {keys[1]}
+        host.save()
+    saved = state.load()
+    del saved["open"]
+    state.save(saved)
+    with desktop(tmp_path, reopen=True) as owner:
+        show_finished(owner.threads)
+        assert thread_groups(owner.threads) == {"Active": [keys[1]], "Finished": [keys[0]]}
+
+
+def test_unopened_thread_keeps_its_run_time_after_restart(tmp_path):
     with desktop(tmp_path) as owner:
         host = owner.threads
         owner.window.input.setPlainText("Keep this draft")
@@ -439,7 +538,7 @@ def test_finished_threads_stay_listed_until_opened_after_restart(tmp_path):
         host.left.running[key] -= 75
         view.inference.local.release.set()
         until(lambda: view.thread is None and key in host.unread)
-        assert thread_groups(host) == {"Active": [key], "Finished": []}
+        assert thread_groups(host) == {"Active": [key, owner.threads.views[0].service.store.session_id]}
         assert listed(host, key).elapsed >= 75
         elapsed = host.elapsed[key]
         QTest.qWait(1100)
@@ -456,7 +555,8 @@ def test_finished_threads_stay_listed_until_opened_after_restart(tmp_path):
         assert thread_groups(host) == {"Active": [key]}
         assert listed(host, key).unread and listed(host, key).elapsed == elapsed
         host.select(key)
-        assert thread_groups(host) == {"Finished": []} and key not in host.elapsed
+        assert thread_groups(host) == {"Active": [key]} and key not in host.elapsed
+        assert not listed(host, key).unread
         assert not host.state.load()["elapsed"]
 
 
@@ -496,17 +596,17 @@ def test_unanswered_question_replaces_finished_status(tmp_path, monkeypatch):
         assert row.status == "Question" and row.elapsed == host.state.load()["elapsed"][key]
         view._answer_in_chat()
         ask(owner, "Answered: a short one")
-        until(lambda: view.thread is None and listed(host, key).status == "Finished")
-        assert "Active" not in thread_groups(host) and not host.state.load()["elapsed"]
-        # A question asked in the open thread also stays listed; one from older history does not.
+        until(lambda: view.thread is None and listed(host, key).status == "Completed")
+        assert thread_groups(host)["Active"] == [key] and not host.state.load()["elapsed"]
+        # A question asked in the open thread also stays listed, until the user finishes it.
         host.new_thread()
         view = ask(owner, "Create a document about the pond")
         until(lambda: view.thread is None and view._latest_questions()[1] is not None)
         latest = view.service.store.session_id
-        assert latest not in host.unread and thread_groups(host)["Active"] == [latest]
-        host.elapsed.clear()
-        host.refresh()
-        assert "Active" not in thread_groups(host) and listed(host, latest).status == "Question"
+        assert latest not in host.unread and thread_groups(host)["Active"] == [latest, key]
+        host.set_finished(latest, True)
+        assert thread_groups(host)["Active"] == [key]
+        assert listed(host, latest).status == "Question" and listed(host, latest).elapsed is None
 
 
 def test_question_mark_replaces_dot_in_the_same_color(tmp_path):
@@ -585,6 +685,7 @@ def test_pin_and_rename_from_thread_menu(tmp_path):
         other = second.service.store.session_id
         until(lambda: host.records[other]["named"])
         show_finished(host)
+        host.set_finished(key, True)
         assert thread_groups(host) == {"Active": [other], "Finished": [key]}
         choose(host, key, "Pin")
         assert thread_groups(host) == {"Pinned": [key], "Active": [other]} and listed(host, key).pinned
@@ -1126,7 +1227,7 @@ def test_archived_title_arrives_after_workspace_change_without_reordering(tmp_pa
             view._show_new_scope()
             new = view.service.store.session_id
             order = thread_groups(host)
-            assert new not in order["Finished"] and key in order["Finished"]
+            assert new not in order["Active"] and key in order["Active"]
         finally:
             release.set()
         until(lambda: host.records[key]["named"], 5)
@@ -1154,7 +1255,7 @@ def test_search_release_and_continue_encrypted_thread(tmp_path):
         original.inference.local.release.set()
         until(lambda: original.thread is None)
         assert original.service.store.rename_session(key, "Field manual")
-        host.refresh()
+        host.set_finished(key, True)
         host.left.search.setText("manual")
         assert sum(not host.left.items.item(i).isHidden() for i in range(host.left.items.count())) == 1
         toggle = host.left.items.itemWidget(host.left.finished_header)

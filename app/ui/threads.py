@@ -94,7 +94,7 @@ class ThreadCoordinator(QObject):
         try:
             settings = self.state.load({})
             if not isinstance(settings, dict) or any(not isinstance(settings.get(key, kind()), kind) for key, kind in
-                    (("unread", list), ("pinned", list), ("elapsed", dict), ("names", dict))):
+                    (("unread", list), ("open", list), ("pinned", list), ("elapsed", dict), ("names", dict))):
                 raise ValueError
         except Exception:
             self.state = None
@@ -104,6 +104,8 @@ class ThreadCoordinator(QObject):
         # Final run times of threads that still need the user: not opened yet, or asking a question.
         self.elapsed = {key: value for key, value in settings.get("elapsed", {}).items()
                         if type(value) is int and value >= 0}
+        # Threads the user has not finished. History saved before this list existed stays finished.
+        self.open = {key for key in settings.get("open", [*self.unread, *self.elapsed]) if isinstance(key, str)}
         # Names chosen while a run still owns the saved conversation; applied when it ends.
         self.names = {key: value for key, value in settings.get("names", {}).items()
                       if isinstance(value, str) and value.strip() and len(value) <= THREAD_TITLE_MAX_CHARS}
@@ -112,6 +114,7 @@ class ThreadCoordinator(QObject):
         self.left = Navigation(owner.window)
         self.left.picked.connect(self.select)
         self.left.menu_requested.connect(self.show_menu)
+        self.left.finish_requested.connect(lambda identity: self.set_finished(identity, True))
         self.resume = button("Resume checkpoint", "Continue this verified checkpoint")
         self.resume.clicked.connect(lambda: owner.window._resume_checkpoint_task())
         self.left.layout_box.insertWidget(1, self.resume)
@@ -234,7 +237,7 @@ class ThreadCoordinator(QObject):
         if self.state and not self.closed:
             try:
                 self.state.save(dict(threads=self.visible[0], inspector=self.visible[1], unread=sorted(self.unread),
-                                     pinned=self.pinned, names=self.names, elapsed=self.elapsed))
+                                     open=sorted(self.open), pinned=self.pinned, names=self.names, elapsed=self.elapsed))
             except Exception:
                 self.owner.window._attachment_notice("Thread view preferences could not be saved.")
 
@@ -415,8 +418,13 @@ class ThreadCoordinator(QObject):
         rename.triggered.connect(lambda: self.ask_name(identity))
         pin = menu.addAction("Unpin" if identity in self.pinned else "Pin")
         pin.triggered.connect(lambda: self.toggle_pin(identity))
-        for action in (rename, pin):
+        finished = identity not in self.open
+        finish = menu.addAction("Move to active" if finished else "Finish")
+        finish.triggered.connect(lambda: self.set_finished(identity, not finished))
+        for action in (rename, pin, finish):
             action.setEnabled(not record["empty"])  # An unsent draft has no saved thread yet.
+        if is_active(self._live().get(identity)):
+            finish.setEnabled(False)
         menu.aboutToHide.connect(menu.deleteLater)
         menu.popup(position)
 
@@ -429,6 +437,18 @@ class ThreadCoordinator(QObject):
             self.pinned.append(identity)
         self.save()
         self.left.note_input()
+        self.refresh()
+
+    def set_finished(self, identity, finished):
+        """Only the user finishes a thread. New work in it makes it active again."""
+        if self.closed or identity not in self.records or is_active(self._live().get(identity)):
+            return
+        if finished:
+            self.open.discard(identity)
+            self.unread.discard(identity)
+        else:
+            self.open.add(identity)
+        self.save()
         self.refresh()
 
     def ask_name(self, identity):
@@ -494,7 +514,7 @@ class ThreadCoordinator(QObject):
                for view in self.views):
             self.reload_catalog()
         self._apply_names(live)
-        saved = dict(self.elapsed)
+        saved = dict(self.elapsed), set(self.open)
         for key, started in self.left.running.items():
             view = live.get(key)
             if not is_active(view):
@@ -512,9 +532,12 @@ class ThreadCoordinator(QObject):
             view._listed_thread = item["session_id"]
             view._listed_draft = item["empty"] and has_draft(view)
             self.records[item["session_id"]] = item
+            if is_active(view):
+                self.open.add(item["session_id"])
+        self.open |= self.unread
         self.elapsed = {key: value for key, value in self.elapsed.items() if not is_active(live.get(key))
                         and (key in self.unread or self.records.get(key, {}).get("question"))}
-        if self.elapsed != saved:
+        if (self.elapsed, self.open) != saved:
             self.save()
         groups = {"Pinned": [], "Active": [], "Finished": []}
         for record in sorted(self.records.values(), key=lambda row: (row["activity_at"], row["session_id"]), reverse=True):
@@ -528,12 +551,12 @@ class ThreadCoordinator(QObject):
             elif state == "Completed" and record["question"]:
                 state = "Question"
             active, unread, pinned = is_active(view), key in self.unread and state != "Draft", key in self.pinned
-            # Questions from before run times were kept stay in history instead of all returning at once.
-            waiting = unread or state == "Question" and key in self.elapsed
-            section = "Pinned" if pinned else "Active" if active or waiting else "Finished"
+            unfinished = key in self.open or state == "Draft"
+            waiting = unread or unfinished and state == "Question"
+            section = "Pinned" if pinned else "Active" if unfinished else "Finished"
             groups[section].append(ThreadRow(key, self.names.get(key) or navigation_title(record), state, unread,
                                              record["directory"], active, pinned,
-                                             self.elapsed.get(key) if waiting else None))
+                                             self.elapsed.get(key) if waiting else None, unfinished))
         groups["Pinned"].sort(key=lambda row: self.pinned.index(row.identity))
         self.left.populate(list(groups.items()), selected)
         self.resume.setVisible(current.service.pending_task is not None)
@@ -544,7 +567,8 @@ class ThreadCoordinator(QObject):
     def reload_catalog(self):
         if not self.closed:
             self.records = {row["session_id"]: row for row in self.root.store.thread_catalog()}
-            self.unread.intersection_update(self.records.keys() | self._live().keys())
+            for keys in (self.unread, self.open):
+                keys.intersection_update(self.records.keys() | self._live().keys())
             self.save()
 
     def sample(self):
@@ -577,6 +601,7 @@ class ThreadCoordinator(QObject):
         self.right.show_values(dict.fromkeys(self.right.fields, ""))
         self.records.clear()
         self.unread.clear()
+        self.open.clear()
         self.pinned.clear()
         self.elapsed.clear()
         self.names.clear()
