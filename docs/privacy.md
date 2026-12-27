@@ -187,6 +187,8 @@ Without an encrypted profile she refuses instead of saving a plain file.
 
 - **Settings → General → Private area** shows the files, copies your own files in, exports copies and deletes files. An
   exported copy is an ordinary file and is not protected.
+- Text and pictures open right there, without an export. Pictures are decoded in memory and never written as a file. Common
+  formats, SVG, AVIF, JPEG 2000 and Photoshop files work everywhere. HEIC photos and raw camera files need the image extensions of Windows.
 - **Copy in** encrypts a copy of files or a whole folder. **The originals always stay where they are**, unencrypted. O.R.S.I.
   never deletes them. If you want a file to exist only in the private area, delete the original yourself.
 - You can also ask O.R.S.I. to copy a file or folder there. She has the same reach as for ordinary copies. While **Tool execution

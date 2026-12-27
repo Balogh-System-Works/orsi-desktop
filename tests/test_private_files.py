@@ -1,7 +1,10 @@
 """The user's private area in the encrypted profile. Synthetic data, no provider, no real profile."""
+import os
 from pathlib import Path
 from threading import Timer
 from types import SimpleNamespace
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # On the desktop, a click of the user could close a tested window.
 
 import pytest
 
@@ -741,14 +744,148 @@ def test_locking_or_closing_during_a_copy_waits_and_changes_nothing(area, window
 
 def test_the_preview_explains_files_it_can_not_show(area, window, monkeypatch):
     from app.ui import private_files
-    area.files.write("a.png", b"\x89PNG\0", expected=None)
+    area.files.write("a.bin", b"\1\0\2" * 50, expected=None)
     area.files.write("b.txt", b"x" * 3000, expected=None)
+    area.files.write("c.png", b"\x89PNG\0", expected=None)
     monkeypatch.setattr(private_files, "_PREVIEW_BYTES", 2000)
     window.dialog.reload()
-    for row, text in ((0, "not text"), (1, "too large")):
-        window.dialog.list.clearSelection()
-        window.dialog.list.item(row).setSelected(True)
+    for row, text in ((0, "not text"), (1, "too large"), (2, "image can't be shown")):
+        select(window.dialog, row)
         assert window.dialog.body.toPlainText() == "" and text in window.dialog.body.placeholderText()
+        assert window.dialog.contents.currentWidget() is window.dialog.body
+
+
+def select(dialog, row):
+    from PySide6.QtTest import QTest
+    dialog.list.clearSelection()
+    dialog.list.item(row).setSelected(True)
+    for _ in range(2000):
+        if dialog._looking is None:
+            return
+        QTest.qWait(10)
+    raise AssertionError("The picture did not open.")
+
+
+def drawn(kind, size=(60, 40), **options):
+    from io import BytesIO
+    from PIL import Image
+    data = BytesIO()
+    image = Image.new("RGB", size, "#3a6ea5")
+    image.paste("#ff0000", (0, 0, size[0] // 2, size[1] // 2))
+    image.save(data, kind, **options)
+    return data.getvalue()
+
+
+@pytest.mark.parametrize("name, kind", [("a.png", "PNG"), ("a.jpg", "JPEG"), ("a.webp", "WEBP"), ("a.gif", "GIF"), ("a.bmp", "BMP"),
+    ("a.tif", "TIFF"), ("a.tga", "TGA"), ("a.avif", "AVIF"), ("a.jp2", "JPEG2000"), ("a.pcx", "PCX"), ("a.dds", "DDS"),
+    ("wrong.png", "JPEG"), ("no ending", "PNG")])
+def test_pictures_of_many_kinds_are_decoded_in_memory(name, kind, monkeypatch):
+    from app.ui import image_decoding
+    data = drawn(kind)
+    monkeypatch.setattr("tempfile.mkstemp", lambda *a, **k: pytest.fail("A private picture must not reach the disk."))
+    image = image_decoding.decode(data, name).image
+    corner, rest = image.pixelColor(3, 3), image.pixelColor(56, 36)
+    assert (image.width(), image.height()) == (60, 40) and corner.red() > 200 and rest.blue() > 120 and rest.red() < 100
+
+
+def test_pictures_are_turned_bounded_and_drawings_are_sharp():
+    from PIL import Image
+    from app.ui import image_decoding
+    turned = Image.Exif()
+    turned[274] = 6
+    for kind in ("JPEG", "AVIF"):
+        image = image_decoding.decode(drawn(kind, exif=turned), f"a.{kind.lower()}").image
+        assert (image.width(), image.height()) == (40, 60) and image.pixelColor(36, 3).red() > 200
+    large = image_decoding.decode(drawn("PNG", (6000, 1500)), "a.png").image
+    assert (large.width(), large.height()) == (4096, 1024)
+    drawing = b'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="12"><rect width="24" height="12" fill="#f00"/></svg>'
+    assert image_decoding.decode(drawing, "a.svg").image.width() == 2048
+    assert image_decoding.decode(drawn("ICO", (256, 256), sizes=[(16, 16), (256, 256)]), "a.ico").image.width() == 256
+
+
+@pytest.mark.parametrize("name", ["a.png", "a.heic", "a.dng", "a.psd", "a.svg", "a", "a.pdf"])
+def test_bytes_that_are_no_picture_are_refused(name):
+    from app.ui import image_decoding
+    for data in (b"", b"\0", b"%PDF-1.4\n\0", bytes(range(256)) * 40, drawn("PNG")[:40]):
+        assert image_decoding.decode(data, name) is None
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows codecs")
+def test_windows_codecs_give_the_same_picture():
+    from app.ui import image_decoding
+    image = image_decoding._windows(drawn("PNG", (6000, 1500)), "png").image
+    assert (image.width(), image.height()) == (4096, 1024)
+    assert image.pixelColor(3, 3).name() == "#ff0000" and image.pixelColor(4000, 1000).name() == "#3a6ea5"
+
+
+def test_the_window_shows_a_picture_and_clears_it(area, window):
+    from PySide6.QtTest import QTest
+    from PIL import Image
+    from io import BytesIO
+    frames, moving = [Image.new("RGB", (30, 20), color) for color in ("red", "blue")], BytesIO()
+    frames[0].save(moving, "GIF", save_all=True, append_images=frames[1:], duration=20, loop=0)
+    for name, data in (("a.png", drawn("PNG")), ("b.gif", moving.getvalue()), ("c.jpg", b"Only words"), ("d.txt", TEXT.encode())):
+        area.files.write(name, data, expected=None)
+    dialog = window.dialog
+    dialog.reload()
+    select(dialog, 0)
+    assert dialog.contents.currentWidget() is dialog.picture and dialog.picture.shown().width() == 60
+    assert dialog.picture.place(dialog.picture.shown()).size() == dialog.picture.shown().size() / dialog.devicePixelRatioF()
+    select(dialog, 1)
+    seen = set()
+    for _ in range(200):
+        seen.add(dialog.picture.shown().pixelColor(5, 5).name())
+        if len(seen) == 2:
+            break
+        QTest.qWait(10)
+    assert len(seen) == 2
+    for row, text in ((2, "Only words"), (3, TEXT)):
+        select(dialog, row)
+        assert dialog.contents.currentWidget() is dialog.body and dialog.body.toPlainText() == text and dialog.picture.shown() is None
+    select(dialog, 1)
+    picture = dialog.picture
+    area.manager.lock()
+    assert picture.shown() is None and picture._source is None and not dialog.isVisible()
+
+
+@pytest.mark.parametrize("end", ["select", "lock", "close"])
+def test_a_picture_that_is_still_opening_is_never_shown_late(area, window, monkeypatch, end):
+    from threading import Event
+    from PySide6.QtTest import QTest
+    from app.ui import private_files
+    started, original, opened = Event(), private_files.decode, []
+
+    def slow(data, name):
+        opened.append(name)
+        started.set()
+        __import__("time").sleep(.2)
+        return original(data, name)
+    monkeypatch.setattr(private_files, "decode", slow)
+    for name, size in (("a.png", (60, 40)), ("b.png", (50, 40)), ("c.png", (70, 40))):
+        area.files.write(name, drawn("PNG", size), expected=None)
+    dialog = window.dialog
+    dialog.reload()
+    dialog.list.item(0).setSelected(True)
+    assert started.wait(10)
+    picture = dialog.picture
+    if end == "select":
+        dialog.list.clearSelection()
+        dialog.list.item(1).setSelected(True)
+        select(dialog, 2)
+        assert picture.shown().width() == 70 and opened == ["a.png", "c.png"]
+        return
+    area.manager.lock() if end == "lock" else dialog.reject()
+    assert picture.shown() is None and dialog._looking is None and not dialog.isVisible()
+    QTest.qWait(50)
+    assert opened == ["a.png"]
+
+
+def test_long_lines_stay_inside_the_window(area, window):
+    area.files.write("a.txt", (b"some words " * 60) + b"x" * 400, expected=None)
+    window.dialog.reload()
+    select(window.dialog, 0)
+    body = window.dialog.body
+    assert body.horizontalScrollBar().maximum() == 0 and body.document().firstBlock().layout().lineCount() > 5
 
 
 def test_the_window_shows_exports_deletes_hides_and_clears_on_lock(area, monkeypatch):

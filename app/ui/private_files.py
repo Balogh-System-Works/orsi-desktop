@@ -2,13 +2,15 @@
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal, Slot
-from PySide6.QtGui import QFontDatabase
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-                               QMenu, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QVBoxLayout)
+from PySide6.QtCore import QBuffer, QIODevice, QRect, QSignalBlocker, Qt, QThread, Signal, Slot
+from PySide6.QtGui import QMovie, QPainter, QTextOption
+from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+                               QMenu, QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStackedWidget, QVBoxLayout)
 
 from app.runtime.cancellation import CancellationSource, TaskCancelled
+from app.ui.image_decoding import SUFFIXES, decode, suffix
 from app.ui.localization import ui_extra, ui_text
+from app.ui.motion_runtime import motion_policy
 from app.ui.personal_profile import confirm
 from app.ui.settings_style import DEPLOYMENT_DIALOG_GRADIENT
 from app.ui.theme_runtime import apply_theme_style
@@ -17,16 +19,18 @@ from app.vault.profiles import public_error
 from app.vault.types import VaultError
 
 log = logging.getLogger(__name__)
-_PREVIEW_BYTES, _PREVIEW_CHARS = 8 * 1024 * 1024, 500_000
+_PREVIEW_BYTES, _PREVIEW_CHARS, _PICTURE_BYTES = 8 * 1024 * 1024, 500_000, 512 * 1024 * 1024
 
 _STYLE = f"QDialog#privateDialog {{background:{DEPLOYMENT_DIALOG_GRADIENT};}}" + """
 QLabel {color:#dce2ee; background:transparent; font-size:14px;}
 QLabel#privateTitle {font-size:20px; font-weight:500;}
 QLabel#privateDetail {color:#a6aebe; font-size:12px;}
 QListWidget, QPlainTextEdit {color:#eeeeef; background:#292d36; border:1px solid #4b505d; border-radius:6px; padding:6px;}
-QListWidget::item {padding:6px;}
+QFrame#privatePicture {background:#292d36; border:none; border-radius:6px; padding:6px;}
+QListWidget {outline:none;}
+QPlainTextEdit {font-family:Consolas, "DejaVu Sans Mono", monospace; font-size:14px; padding:6px 8px;}
+QListWidget::item {padding:6px; border-radius:4px;}
 QListWidget::item:selected {background:#2d4059; color:#eeeeef;}
-QListWidget:focus, QPlainTextEdit:focus {border:1px solid #91bfe0;}
 QSplitter::handle {background:transparent;}
 QPushButton {color:#dce2ee; background:#243247; border:1px solid #40536d; border-radius:6px; padding:6px 14px;}
 QPushButton:hover {background:#2d4059;}
@@ -68,15 +72,80 @@ class _Work(QThread):
         self.progress.emit(min(1000, self._done * 1000 // max(1, self._total)))
 
 
+class _Picture(QFrame):
+    """A picture as large as fits, but never larger than it is. Only in memory."""
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("privatePicture")
+        self._image = self._movie = self._source = None
+
+    def show_picture(self, picture, name):
+        self.clear()
+        self._image = picture.image
+        self.setAccessibleName(name)
+        if picture.animation is not None and not motion_policy(self).reduced_motion:
+            self._source = QBuffer(self)
+            self._source.setData(picture.animation)
+            self._source.open(QIODevice.OpenModeFlag.ReadOnly)
+            self._movie = QMovie(self._source, b"", self)
+            self._movie.frameChanged.connect(lambda _: self.update())
+            self._movie.start()
+        self.update()
+
+    def clear(self):
+        for item in (self._movie, self._source):
+            if item is not None:
+                item.stop() if item is self._movie else item.close()
+                item.deleteLater()
+        self._image = self._movie = self._source = None
+        self.setAccessibleName("")
+        self.update()
+
+    def shown(self):
+        """The picture of this moment, or None."""
+        frame = self._movie.currentImage() if self._movie is not None else None
+        return self._image if frame is None or frame.isNull() else frame
+
+    def place(self, image):
+        area, ratio = self.contentsRect(), self.devicePixelRatioF()
+        size = image.size() / ratio
+        if size.width() > area.width() or size.height() > area.height():
+            size = image.size().scaled(area.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        place = QRect(area.topLeft(), size)
+        place.moveCenter(area.center())
+        return place
+
+    def paintEvent(self, event):  # noqa: N802
+        super().paintEvent(event)
+        image = self.shown()
+        if image is None:
+            return
+        place = self.place(image)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if image.hasAlphaChannel():  # Both dark and light drawings stay visible on gray squares.
+            painter.fillRect(place, Qt.GlobalColor.gray)
+            painter.setClipRect(place)
+            for row, top in enumerate(range(place.top(), place.bottom() + 1, 10)):
+                for left in range(place.left() + row % 2 * 10, place.right() + 1, 20):
+                    painter.fillRect(left, top, 10, 10, Qt.GlobalColor.darkGray)
+        # Scaled first: drawing a large picture directly at a much smaller size makes its edges rough.
+        wanted = place.size() * self.devicePixelRatioF()
+        painter.drawImage(place, image if image.size() == wanted else image.scaled(
+            wanted, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+
 class PrivateFilesDialog(QDialog):
     def __init__(self, parent, files):
         super().__init__(parent)
         self._files = files
         self._work = None
+        self._looking = self._wanted = None  # The picture that is being opened, and the one to show.
         self._closing = False
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setObjectName("privateDialog")
         self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)  # For a larger look at a picture.
         self.setWindowTitle(ui_extra("Private area"))
         self.resize(860, 620)
         self.setMinimumSize(680, 400)
@@ -100,9 +169,13 @@ class PrivateFilesDialog(QDialog):
         self.body = QPlainTextEdit()
         self.body.setReadOnly(True)
         self.body.setAccessibleName(ui_extra("Private file contents"))
-        self.body.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
-        self.body.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        split.addWidget(self.body)
+        self.body.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.body.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.picture = _Picture()
+        self.contents = QStackedWidget()
+        self.contents.addWidget(self.body)
+        self.contents.addWidget(self.picture)
+        split.addWidget(self.contents)
         split.setStretchFactor(0, 2)
         split.setStretchFactor(1, 3)
         split.setChildrenCollapsible(False)
@@ -188,8 +261,9 @@ class PrivateFilesDialog(QDialog):
             self.stop_button.setEnabled(False)
 
     def _drain(self):
-        if self._work is not None:
-            self._work.wait()
+        for work in (self._work, self._looking):
+            if work is not None:
+                work.wait()
 
     def reject(self):
         if self._work is not None:  # Stop first, and close when the current file is safe.
@@ -209,8 +283,12 @@ class PrivateFilesDialog(QDialog):
     def _selected(self):
         return [item.data(Qt.ItemDataRole.UserRole) for item in self.list.selectedItems()]
 
+    def _empty_list(self):
+        with QSignalBlocker(self.list):  # Otherwise the file that was selected is opened once more.
+            self.list.clear()
+
     def reload(self):
-        self.list.clear()
+        self._empty_list()
         for file in self._files.entries():
             item = QListWidgetItem(f"{file.name}  ·  {_size(file.size)}")
             item.setData(Qt.ItemDataRole.UserRole, file.name)
@@ -222,6 +300,9 @@ class PrivateFilesDialog(QDialog):
     def _show(self):
         names = self._selected()
         self._sync()
+        self._wanted = None
+        self.picture.clear()
+        self.contents.setCurrentWidget(self.body)
         self.body.clear()
         if len(names) == 1:
             self._attempt(lambda: self._preview(names[0]))
@@ -231,13 +312,59 @@ class PrivateFilesDialog(QDialog):
             self.body.setPlaceholderText(ui_extra("Select a file to see it."))
 
     def _preview(self, name):
-        if self._files.size(name) > _PREVIEW_BYTES:
+        image = suffix(name) in SUFFIXES
+        if self._files.size(name) > (_PICTURE_BYTES if image else _PREVIEW_BYTES):
             self.body.setPlaceholderText(ui_extra("This file is too large for a preview. Export a copy to open it."))
             return
-        data = self._files.read(name)[2]
-        if b"\0" in data:
-            self.body.setPlaceholderText(ui_extra("This file is not text. Export a copy to open it."))
+        if image:
+            self._look(name)
             return
+        data = self._files.read(name)[2]
+        if b"\0" in data:  # Not text, but perhaps a picture without its usual ending.
+            self._look(name)
+            return
+        self._show_text(data)
+
+    def _look(self, name):
+        """Open a picture in the background. Only the last one that was selected is shown."""
+        self._wanted = name
+        self.body.setPlaceholderText(ui_text("Opening image…"))
+        if self._looking is not None:
+            return  # The next one starts when this one is done.
+
+        def opened(token, report):
+            data = self._files.read(name)[2]
+            return data if (picture := decode(data, name)) is None else picture
+        self._looking = _Work(self, opened, 1)
+        self._looking.name = name
+        self._looking.finished.connect(self._looked)
+        self._looking.start()
+
+    @Slot()
+    def _looked(self):
+        work, self._looking = self._looking, None
+        if work is None:
+            return  # The profile was locked or the window closed in the meantime.
+        name, result, error, wanted = work.name, work.result, work.error, self._wanted
+        work.result = None
+        work.deleteLater()
+        if wanted != name:
+            if wanted is not None:
+                self._look(wanted)
+            return
+        if error is not None:
+            self.body.setPlaceholderText("")
+            self.notice.setText(self._reason(error))
+        elif not isinstance(result, bytes):
+            self.picture.show_picture(result, name)
+            self.contents.setCurrentWidget(self.picture)
+        elif b"\0" not in result and len(result) <= _PREVIEW_BYTES:
+            self._show_text(result)  # Text with the name of a picture.
+        else:
+            self.body.setPlaceholderText(ui_extra("This image can't be shown here. Export a copy to open it.") if suffix(name) in SUFFIXES
+                                         else ui_extra("This file is not text. Export a copy to open it."))
+
+    def _show_text(self, data):
         self.body.setPlaceholderText(ui_extra("This file is empty."))
         text = data.decode("utf-8", errors="replace")
         self.body.setPlainText(text[:_PREVIEW_CHARS])
@@ -328,5 +455,10 @@ class PrivateFilesDialog(QDialog):
 
     def _clear(self):
         self._release()
+        looking, self._looking, self._wanted = self._looking, None, None
+        if looking is not None:
+            looking.wait()
+            looking.result = None
+        self.picture.clear()
         self.body.clear()
-        self.list.clear()
+        self._empty_list()
