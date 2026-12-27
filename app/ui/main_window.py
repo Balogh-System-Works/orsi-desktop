@@ -89,6 +89,7 @@ from app.voice.skills import resolve_spoken_skill
 from app.conversation.personality import DEFAULT_PERSONALITY_ID
 from app.settings.personality import PersonalitySettings
 from app.settings.response_language import ResponseLanguageSettings
+from app.ui.temporary_chat import TemporaryChatControl
 from app.ui.theme_runtime import (ThemeController, apply_theme_style, paint_theme_background,
                                  paint_composer_shadow, set_theme_icon, controller_for, color, theme_color)
 from app.ui.themes import ORIGINAL_FALLBACK_COLORS
@@ -678,6 +679,7 @@ class MainWindow(QMainWindow):
         self.startup_greeting_opacity.setOpacity(1.0)
         self.startup_greeting.setGraphicsEffect(self.startup_greeting_opacity)
 
+        self.temporary_control = TemporaryChatControl(content)
         self.composer = ComposerFrame(content)
         self.composer.setObjectName("composer")
         self.composer.setFixedHeight(_COMPOSER_HEIGHT)
@@ -1992,6 +1994,7 @@ class MainWindow(QMainWindow):
         self._position_startup_greeting(target)
         self.bottom_glass.raise_()
         self.startup_greeting.raise_()
+        self.temporary_control.raise_()  # Above the glass, or it can't be seen.
         self.composer.raise_()
         if self._voice_model_panel.isVisible():
             self._voice_model_panel.reposition()
@@ -2063,6 +2066,10 @@ class MainWindow(QMainWindow):
         y = max(24, composer_geometry.y() - _STARTUP_GREETING_GAP - _STARTUP_GREETING_HEIGHT)
         self.startup_greeting.setGeometry(x, y, width, _STARTUP_GREETING_HEIGHT)
         self.startup_greeting.setVisible(self._intro_active or self._intro_transition is not None)
+        control = self.temporary_control
+        control.setGeometry(x, composer_geometry.bottom() + 16, width, control.sizeHint().height())
+        control.setVisible(bool(self._intro_active and self.threads and not self._voice_view_active
+                                and not getattr(self, "_profile_locked", False)))
 
     def _leave_intro_mode(self) -> None:
         if not self._intro_active:
@@ -2117,6 +2124,7 @@ class MainWindow(QMainWindow):
         self._position_startup_greeting(target)
         self.startup_greeting.show()
         self.startup_greeting.raise_()
+        self.temporary_control.raise_()
         self.composer.raise_()
         if not self.isVisible():
             self.startup_greeting_opacity.setOpacity(1.0)
@@ -2895,6 +2903,7 @@ class MainWindow(QMainWindow):
             self._intro_transition = None
         self._intro_active = False
         self.startup_greeting.hide()
+        self.temporary_control.hide()
         self.skill_picker.popup.hide()
         self.questions_back.hide()
         height = self._question_height()
@@ -2997,6 +3006,7 @@ class MainWindow(QMainWindow):
             self._intro_transition = None
         self._intro_active = False
         self.startup_greeting.hide()
+        self.temporary_control.hide()
         self.settings_panel.hide()
         self.skill_picker.popup.hide()
         # Enter approves. Never let one that was meant for the message box do that.

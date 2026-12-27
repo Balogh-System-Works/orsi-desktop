@@ -18,6 +18,8 @@ _LABELS = {
     "shell.run": ui_extra("Shell command"), "application.launch": ui_extra("Launch app"),
     "project.verify": ui_extra("Project build or tests"), "project.inspect": ui_extra("App inspection"),
     "thread.open": ui_extra("Open thread"),
+    "memory.search": ui_extra("Think back"), "memory.read": ui_extra("Think back"),
+    "memory.save": ui_extra("Remember"), "memory.forget": ui_extra("Forget"),
     "filesystem.read_text": ui_extra("Read file"), "filesystem.search": ui_extra("Search file contents"),
     "filesystem.list": ui_extra("List folder"), "filesystem.find": ui_extra("Find file"),
     "filesystem.stat": ui_extra("Read file details"), "conversation.read_turn": ui_extra("Read earlier chat"),

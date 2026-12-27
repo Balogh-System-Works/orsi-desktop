@@ -166,6 +166,7 @@ _WEB_CAPABILITIES = frozenset({"web.search", "web.read"})
 _PROVIDER_CAPABILITIES = frozenset({"provider.models"})
 _DEPLOY_CAPABILITIES = frozenset({"deploy.preview", "deploy.publish", "deploy.verify", "deploy.rollback", "deploy.status"})
 _THREAD_CAPABILITIES = frozenset({"thread.open"})
+_MEMORY_CAPABILITIES = frozenset({"memory.search", "memory.read", "memory.save", "memory.forget"})
 _COUNT_WORDS = {
     1: "one",
     2: "two",
@@ -668,7 +669,7 @@ def compact_agent_system_prompt(
     if len(set(capability_names)) != len(capability_names) or not set(
         capability_names
     ).issubset(_SUPPORTED_CAPABILITIES | _WEB_CAPABILITIES | _PROVIDER_CAPABILITIES | _DEPLOY_CAPABILITIES
-                 | _THREAD_CAPABILITIES):
+                 | _THREAD_CAPABILITIES | _MEMORY_CAPABILITIES):
         raise ValueError("The compact agent prompt received an unsupported catalog.")
     if user_home is not None and not isinstance(user_home, str):
         raise TypeError("Compact agent user-home context must be text when supplied.")
@@ -805,6 +806,16 @@ def compact_agent_system_prompt(
         "Do the rest of the request here. Report which threads started, never results they have not returned."
         if _THREAD_CAPABILITIES.intersection(capability_names) else ""
     )
+    memory_guidance = (
+        " You can look into earlier chats with this user. When they refer to one, or an answer about them, their work or "
+        "something you two worked out depends on it and it is not in this chat, use memory.search before saying that you do not "
+        "know. When they ask what you know about them, or anything as broad, also list what is remembered and look through a few "
+        "more chats first. Then answer fully and concretely with everything that says something about them, including what their "
+        "questions and projects suggest, and do not pad it with what you do not know. "
+        "Answer like someone who remembers, without mentioning the search or where it was said. When they ask you to "
+        "remember, correct or forget something, use memory.save or memory.forget, and confirm it only after it succeeded."
+        if _MEMORY_CAPABILITIES.intersection(capability_names) else ""
+    )
     return (
         CORE_INSTRUCTIONS + "\n\nAnswer conversation and knowledge without tools. "
         "For computer tasks use only advertised native tools and schemas. "
@@ -812,7 +823,7 @@ def compact_agent_system_prompt(
         "explicit request or an explicit conversational reference. Preserve exact paths, names, "
         "text, and collision choices. Never guess destructive arguments. Read/metadata scope: "
         f"{scope}.{relative}{aliases} Fence machine-readable snippets."
-        f"{edit_guidance}{file_change_guidance}{reference_guidance}{web_guidance}{deployment_guidance}{thread_guidance}"
+        f"{edit_guidance}{file_change_guidance}{reference_guidance}{web_guidance}{deployment_guidance}{thread_guidance}{memory_guidance}"
         + filename_search_guidance
     )
 

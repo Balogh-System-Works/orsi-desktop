@@ -47,11 +47,14 @@ def build_application(
     session_credentials=False,
     thread_of=None,
     thread_id=None,
+    temporary=False,
 ):
     """Build inference, private conversation state, skills and the optional agent.
 
     Default skill discovery is global-only. An explicit registry override can
     supply a chosen project scope; the application's checkout is not inferred.
+    A temporary thread keeps its conversation, attachments and run records in
+    memory, and neither uses earlier chats nor adds to them.
     """
     from app.security.confidentiality import restricted_local
 
@@ -235,10 +238,16 @@ def build_application(
             error for error in (local_error, cloud_error) if error
         ) or "No inference backend is available."
 
-    service = memory = None
+    service = memory = temporary_session = None
     if inference is not None:
         try:
-            if thread_of is not None:
+            if temporary:
+                if thread_of is None or thread_id is not None:
+                    raise ValueError("Temporary chats are new threads of an open profile.")
+                from app.vault.temporary import TemporarySession, temporary_conversation
+                temporary_session = TemporarySession()
+                store = temporary_conversation(temporary_session)
+            elif thread_of is not None:
                 store = thread_of.store.open_thread(thread_id)
             elif profile_session is not None and profile_session.encrypted:
                 from app.vault.attachments import VaultAttachmentStore
@@ -300,6 +309,8 @@ def build_application(
                     **({"workstation_agent": thread_of.agent_runtime} if thread_of is not None else {}),
                     **({"deployment": deployment} if deployment is not None else {}),
                     **({"journal_path": state / "capability_journal_v1.json"} if profile_session is not None else {}),
+                    # The journal is shared and only holds digests. Run records hold what was said.
+                    **({"run_directory": temporary_session.storage_path("state") / "runs_v2"} if temporary_session else {}),
                 )
         except Exception:
             log.exception("The capability agent could not start safely.")
@@ -325,18 +336,25 @@ def build_application(
                     inference.restore_thread_mode(mode)
             from app.settings.interactive import InteractiveSettings
             from app.settings.workspace_switch import WorkspaceSwitchSettings
-            if thread_of is not None:
+            if temporary_session is not None:
+                pass
+            elif thread_of is not None:
                 memory = thread_of.memory
             else:
+                from app.memory import facts
                 from app.memory.recall import ConversationMemory
                 from app.settings.memory import MemorySettings
                 from app.memory.vectors import DIRECTORY
                 memory = ConversationMemory(store, MemorySettings(JsonStore(state / "memory_v1.json")),
-                                            vectors=state / DIRECTORY)
+                                            vectors=state / DIRECTORY, facts=state / facts.DIRECTORY,
+                                            forgotten=JsonStore(state / "memory_forgotten_v1.json"),
+                                            usage=JsonStore(state / "memory_usage_v1.json"),
+                                            saved=JsonStore(state / "memory_saved_v1.json"),
+                                            summaries=JsonStore(state / "memory_summary_v1.json"))
             service = ConversationService(
                 inference,
                 store,
-                automatic_titles=True,
+                automatic_titles=temporary_session is None,
                 memory=memory,
                 skill_registry=skill_registry,
                 automatic_skills_enabled=False,
@@ -363,6 +381,8 @@ def build_application(
                     JsonStore(state / "response_language_v1.json"), session=profile_session),
             )
             service.owns_memory = thread_of is None
+            if temporary_session is not None:
+                service.temporary, service.profile_memory = temporary_session, thread_of.memory
             service.settle_unrecoverable_task()
             if thread_of is None and service.pending_task is None:
                 # Ordinary launches retain the existing fresh-chat behavior.
@@ -385,6 +405,8 @@ def build_application(
         if profile_session is not None:
             service.profile_session = profile_session
             profile_session.open_conversations.add(store)
+            if temporary_session is not None:
+                profile_session.register(clear=temporary_session.lock)
             if service.owns_memory:
                 profile_session.register(stop=memory.stop, drain=memory.drain, clear=memory.close)
             profile_session.register(stop=service.stop_for_profile,
@@ -395,7 +417,7 @@ def build_application(
                 profile_session.register(clear=lambda: setattr(skill_registry, "_report", SkillDiscoveryReport()))
 
         if thread_of is None and service is not None:
-            def open_thread(identity=None):
+            def open_thread(identity=None, *, temporary=False):
                 if profile_session is not None:
                     profile_session.require_active()
                     if identity and any(item.session_id == identity for item in profile_session.open_conversations):
@@ -403,7 +425,7 @@ def build_application(
                 return build_application(agent_config_override=agent_config,
                     full_local_read_acknowledged=full_local_read_acknowledged,
                     skill_registry_override=service.skill_registry, profile_session=profile_session,
-                    session_credentials=session_credentials, thread_of=service, thread_id=identity)
+                    session_credentials=session_credentials, thread_of=service, thread_id=identity, temporary=temporary)
             service.open_thread = open_thread
         if service is not None:
             service.workstation_thread = True

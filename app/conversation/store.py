@@ -1707,7 +1707,7 @@ class ConversationStore:
 
     @staticmethod
     def read_memory_source(session_id, path):
-        """Only what the user wrote in the current workspace, without tool results or replies."""
+        """What the user wrote in the current workspace, and the replies apart from it. Never tool results."""
         if path.stat().st_size > 64 * 1024 * 1024:
             raise ValueError("Archive exceeds the history size limit.")
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -1717,10 +1717,18 @@ class ConversationStore:
         if not isinstance(scope, str) or not (folder is None or isinstance(folder, str)):
             return None  # An unknown recipient can never be matched to a later request.
         messages = value["messages"][start if type(start) is int and start > 0 else 0:]
-        return {"scope": scope, "folder": folder, "messages": [
-            (str(message.get("timestamp", ""))[:10], text) for message in messages
-            if isinstance(message, dict) and message.get("role") == "user" and isinstance(message.get("content"), str)
-            for text in (message["content"], *(item["text"] for item in message.get("guidance", ())))]}
+        exchanges = []
+        for message in messages:
+            if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+                continue
+            if message.get("role") == "user":
+                exchanges.append((str(message.get("timestamp", "")),
+                    [message["content"], *(item["text"] for item in message.get("guidance", ()))], []))
+            elif message.get("role") == "assistant" and exchanges:
+                exchanges[-1][2].append(message["content"])
+        return {"scope": scope, "folder": folder,
+                "messages": [(said, text) for said, texts, _ in exchanges for text in texts],
+                "exchanges": [(said, texts, "\n\n".join(replies)) for said, texts, replies in exchanges]}
 
     def has_saved_conversation(self, session_id):
         with self._lock:

@@ -22,17 +22,18 @@ populated conversation separates its context.
 
 **Memory** in General settings is on by default. Before each request, O.R.S.I.
 searches your own messages from other saved chats and adds short, relevant excerpts: at
-most 12 in Cloud mode and 4 in Local mode. It can also add which languages you write in,
+most 12 in Cloud mode and 4 in Local mode. A general question such as "What do you know about me?" adds up to
+100 in Cloud mode, from as many chats as possible. It can also add which languages you write in,
 which is detected on this computer. In Cloud mode those excerpts go to the selected provider
 with the request. Replies, tool results, code blocks and messages with a recognizable
-credential are never used. Memory only uses chats that had the same provider and API key,
+credential are never used for these excerpts. Memory only uses chats that had the same provider and API key,
 or were also Local, and the same work folder. **Memory across folders** removes only the
 folder limit. With an API key that isn't saved in the profile, chats from before a
 restart no longer match. `/sources` requests and image generation use no memory.
 
 To keep one thread out of memory in both directions, right-click it and choose
 **Keep out of memory**. For a new chat, do this while its first message is still a draft.
-The thread itself stays saved until you delete it. The search index stays in RAM. It is
+The thread itself stays saved until you delete it. For a chat that is never saved, use a temporary chat. The search index stays in RAM. It is
 built from the saved chats after an unlock and discarded at the next lock.
 
 To find related things that use other words, Cloud mode with OpenAI sends each new request
@@ -44,6 +45,28 @@ to your OpenAI account. Messages from Local chats or another key are never sent.
 are saved in the profile without the text, encrypted if the profile is, and removed when you
 delete a chat, keep it out of memory or turn Memory off. Local mode and other providers match
 by words only.
+
+With an OpenAI Cloud model, your messages are also sent to OpenAI in the background to note lasting
+facts, preferences and decisions. This follows the same key rule, reads each message once and stops at
+200,000 tokens a day, which are billed to your account. The facts are saved as readable sentences in the profile,
+encrypted if the profile is, and removed when you delete a chat, keep it out of memory or turn Memory off.
+**Remembered** in General settings shows them. **Forget** removes one there without changing the chat, and
+keeps hashes and meaning numbers of it, without text, so it isn't noted again.
+
+From those facts it also writes a short summary of you, saved the same way and sent with the first request of each
+Cloud chat. It is removed when something it was written from is forgotten or deleted.
+
+In Cloud mode O.R.S.I. can also search your earlier chats when a question needs it. What she finds, including
+her own earlier replies, goes to the same provider that had those chats, and is saved with the chat that asked. Messages and
+replies with a recognizable credential are left out.
+
+Things you ask her to remember, or add yourself in **Remembered**, are saved as readable sentences, encrypted if the profile is. They stay
+when you delete the chat or turn Memory off, until you use **Forget**. Those you add yourself are used with every
+provider you choose. **Forget everything** removes all of it and stops the use of everything said until then.
+
+A **Temporary chat** is held in RAM only and is erased when you end it, lock the profile or close
+O.R.S.I. It doesn't use or add to memory. The provider still receives it. Files O.R.S.I. changes for
+you stay, and Windows may write RAM to its page or hibernation file.
 
 **Phone access** in General settings is off by default. When on, a browser that signs in with
 the web password can read your threads, send messages, add to running work, stop runs and

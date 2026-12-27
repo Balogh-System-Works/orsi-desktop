@@ -514,7 +514,7 @@ class SettingsPanel(QFrame):
         layout.addSpacing(32)
 
     def _memory_controls(self, window, group):
-        memory = getattr(window.service, "memory", None)
+        memory = getattr(window.service, "profile_memory", None)
         settings = getattr(memory, "settings", None)
         self.memory_feedback = FeedbackLabel()
         self.memory_feedback.setObjectName("settingsDescription")
@@ -526,6 +526,7 @@ class SettingsPanel(QFrame):
                 toggle.setChecked(value)  # Only a click saves a choice.
             window.memory_toggle.setEnabled(usable)
             window.memory_folders_toggle.setEnabled(usable and settings.enabled)
+            window.memory_list_button.setEnabled(usable and settings.enabled and bool(window.threads))
 
         def control(title, summary, detail, choice):
             toggle = NotificationSwitch(self)
@@ -555,6 +556,16 @@ class SettingsPanel(QFrame):
         window.memory_folders_toggle = control(
             ui_extra("Memory across folders"), ui_extra("Share it between work folders"), ui_extra(
             "Off: a chat only uses what you said in chats with the same work folder."), "any_folder")
+        def show_list():
+            from app.ui.memory_list import MemoryList
+            dialog = window.memory_list = MemoryList(window, memory, window.threads.saved_title)
+            dialog.chat_requested.connect(window.threads.show_source)
+            dialog.open()
+        window.memory_list_button = QPushButton(ui_extra("View"))
+        window.memory_list_button.setAccessibleName(ui_extra("View what is remembered"))
+        window.memory_list_button.clicked.connect(show_list)
+        self._row(group, ui_extra("Remembered"), ui_extra("Facts, preferences and decisions from your chats"),
+                  window.memory_list_button, control_size=(72, 36))
         group.addWidget(self.memory_feedback)
         window.sync_memory = sync
         sync()

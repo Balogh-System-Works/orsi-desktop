@@ -74,6 +74,8 @@ Set it up once:
   **Tool execution approval** is off, its requests run without a review too.
 - **Only on the Desktop:** the web password, the switch, provider keys, and unlocking the profile.
 
+Temporary chats are not part of the session API. They stay in the Desktop window.
+
 Known limits:
 
 - Use from a phone doesn't postpone the idle lock, so a lock can interrupt it.

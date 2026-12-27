@@ -41,6 +41,7 @@ def build_agent_runtime(
     deployment=None,
     workstation_agent=None,
     thread_access=None,
+    run_directory=None,
 ) -> AgentRuntime | None:
     """Compose the enabled tool catalog, deterministic policy, and agent loop."""
     if not isinstance(config, AgentFeatureConfig):
@@ -104,7 +105,8 @@ def build_agent_runtime(
         executor = workstation_agent.executor
         if executor.journal.path != journal_location:
             raise AgentBootstrapError("Thread execution requires the same profile journal.")
-    run_directory = (journal_path.parent if journal_path is not None else state_directory) / "runs_v2"
+    if run_directory is None:
+        run_directory = (journal_path.parent if journal_path is not None else state_directory) / "runs_v2"
     environment = {"application_root": str(root), **(task_environment or {})}
     if workspace is not None:
         environment["workspace_root"] = str(workspace.root)

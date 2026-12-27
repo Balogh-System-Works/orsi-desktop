@@ -36,41 +36,34 @@ def record_name(session_id):
     return digest(session_id) + ".json"
 
 
-class VectorRecords:
+class ChatRecords:
+    """One derived record per saved chat."""
     def __init__(self, directory):
         self._directory = directory
 
-    def load(self, session_id):
-        """Return {text digest: vector}. Anything unusable is simply computed again."""
+    def _load(self, session_id):
         path = self._directory / record_name(session_id)
         try:
             if path.stat().st_size > _MAX_BYTES:
-                return {}
-            saved = json.loads(path.read_text(encoding="utf-8"))
-            if (saved["version"], saved["model"], saved["dimensions"]) != (1, MODEL, DIMENSIONS):
-                return {}
-            return {key: array("f", struct.unpack(f"<{DIMENSIONS}e", b64decode(value))).tobytes()
-                    for key, value in saved["vectors"].items()}
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, struct.error):
-            return {}
+                raise ValueError("The record is too large.")
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise
         except Exception as error:
             from app.vault.types import VaultError, VaultLocked
             if isinstance(error, VaultError) and not isinstance(error, VaultLocked):
-                return {}  # A missing or damaged derived record is never needed.
+                raise ValueError("The record is missing or damaged.") from None  # A derived record is never needed.
             raise
 
-    def save(self, session_id, vectors):
+    def _save(self, session_id, value):
         if not isinstance(self._directory, Path):
             with self._directory.session.operation() as vault:
                 if vault.available_personal_record_slots() < _SPARE_RECORDS:
                     return  # Leave the profile's remaining records to its own data.
-        JsonStore(self._directory / record_name(session_id)).save({
-            "version": 1, "model": MODEL, "dimensions": DIMENSIONS,
-            "vectors": {key: b64encode(struct.pack(f"<{DIMENSIONS}e", *array("f", value))).decode()
-                        for key, value in vectors.items()}})
+        JsonStore(self._directory / record_name(session_id)).save(value)
 
     def keep_only(self, session_ids):
-        """Remove the vectors of deleted and excluded conversations."""
+        """Remove the records of deleted and excluded conversations."""
         wanted = {record_name(session_id) for session_id in session_ids}
         if isinstance(self._directory, Path):
             for path in self._directory.glob("*.json"):
@@ -82,3 +75,22 @@ class VectorRecords:
             stale = [key for key in vault.list_paths() if key.startswith(prefix) and key[len(prefix):] not in wanted]
             if stale:
                 vault.delete(stale)
+
+
+class VectorRecords(ChatRecords):
+    def load(self, session_id):
+        """Return {text digest: vector}. Anything unusable is simply computed again."""
+        try:
+            saved = self._load(session_id)
+            if (saved["version"], saved["model"], saved["dimensions"]) != (1, MODEL, DIMENSIONS):
+                return {}
+            return {key: array("f", struct.unpack(f"<{DIMENSIONS}e", b64decode(value))).tobytes()
+                    for key, value in saved["vectors"].items()}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, struct.error):
+            return {}
+
+    def save(self, session_id, vectors):
+        self._save(session_id, {
+            "version": 1, "model": MODEL, "dimensions": DIMENSIONS,
+            "vectors": {key: b64encode(struct.pack(f"<{DIMENSIONS}e", *array("f", value))).decode()
+                        for key, value in vectors.items()}})

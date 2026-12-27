@@ -17,6 +17,7 @@ from app.inference.protocol import ModelCapabilityCall, ModelResponse
 from app.settings.agent import AgentFeatureConfig
 from app.ui.profile_application import ProfileApplication
 from app.ui.thread_panels import ThreadRow
+from app.vault.temporary import TemporarySession, temporary_conversation
 from app.vault.profiles import ProfileManager
 from app.vault.types import VaultLocked
 
@@ -55,18 +56,24 @@ def desktop(tmp_path, *, tools=False, encrypted=False, reopen=False, remember=No
     def builder(profile_session):
         services = []
 
-        def compose(identity=None):
+        def compose(identity=None, *, temporary=False):
             number = len(services) + 1
             agent = agent_for(root, number, services[0].agent_runtime if services else None) if tools else None
             engine = None if agent else StreamingLocal(local=Independent(number), cloud=None)
-            store = services[0].store.open_thread(identity) if services else ConversationStore(
+            chat = TemporarySession() if temporary else None
+            store = temporary_conversation(chat) if temporary else services[0].store.open_thread(
+                identity) if services else ConversationStore(
                 profile_session.storage_path("state/conversation_v1/conversation.json"))
             service = ConversationService(agent.model if agent else engine, store, agent_runtime=agent,
-                                          automatic_titles=True,
-                                          memory=(services[0].memory if services else remember(store)) if remember else None,
+                                          automatic_titles=not temporary,
+                                          memory=(services[0].memory if services else remember(store))
+                                          if remember and not temporary else None,
                                           portable_root=root if agent else None)
             service.owns_memory = bool(remember) and not services
             service.profile_session = profile_session
+            if temporary:
+                service.temporary, service.profile_memory = chat, services[0].memory
+                profile_session.register(clear=chat.lock)
             service.workstation_thread = True
             profile_session.register(stop=service.stop_for_profile, drain=service.drain_for_profile,
                                      clear=service.clear_for_profile)

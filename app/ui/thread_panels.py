@@ -84,11 +84,12 @@ class ThreadRow(NamedTuple):
     pinned: bool = False
     elapsed: int | None = None  # Final run time while a stopped thread is unopened or asks a question.
     unfinished: bool = False  # The user has not finished this thread.
+    temporary: bool = False  # It is never saved.
 
     @property
     def can_finish(self):
-        """Whether the row shows the Finish button. Pinned threads stay in place and use the menu."""
-        return self.unfinished and not self.active and not self.pinned and self.status != "Draft"
+        """Whether the row shows the Finish button. Pinned and temporary threads use the menu."""
+        return self.unfinished and not self.temporary and not self.active and not self.pinned and self.status != "Draft"
 
 
 def finish_area(rect):
@@ -185,6 +186,8 @@ class ThreadDelegate(QStyledItemDelegate):
             painter.setPen(ink)
         elapsed = monotonic() - started if status == "Running" else row.elapsed
         text = status if elapsed is None else f"{status} · {duration(elapsed)}"
+        if row.temporary:
+            text = "Temporary · " + text
         if row.pinned:
             paint_pin(painter, QPointF(rect.right() - 13, rect.center().y()))
         elif row.can_finish:

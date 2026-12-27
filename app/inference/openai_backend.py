@@ -720,8 +720,46 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
 
     def embed_texts(self, texts, *, scope, cancellation=None):
         """Return meaning vectors for text that this exact recipient already processed."""
-        import openai
         from app.memory.vectors import DIMENSIONS, MODEL
+        result = self._beside_replies(lambda client: client.embeddings.create(model=MODEL, dimensions=DIMENSIONS,
+            input=list(texts), encoding_format="float", timeout=8), scope=scope, cancellation=cancellation, seconds=8)
+        if [item.index for item in result.data] != list(range(len(texts))):
+            raise ValueError("OpenAI returned incomplete meaning vectors.")
+        return [item.embedding for item in result.data]
+
+    def read_facts(self, messages, schema, *, scope, cancellation=None):
+        """Have a small model fill the schema from text that this exact recipient already processed.
+
+        Return its answer and the tokens it used.
+        """
+        import openai
+        from app.memory.facts import MODEL
+
+        def ask(profile):
+            contract = CHAT_CONTRACTS[profile.id]
+            body = {"model": profile.id, "input": messages, "store": False, "truncation": "disabled",
+                    "max_output_tokens": min(4096, profile.max_output_tokens)}
+            if contract.structured_output:
+                body["text"] = {"format": {"type": "json_schema", "name": "notes", "strict": True, "schema": schema}}
+            if contract.efforts != ("none",):
+                body["reasoning"] = {"effort": contract.efforts[0]}
+            return self._beside_replies(lambda client: client.responses.create(**body, timeout=60),
+                                        scope=scope, cancellation=cancellation, seconds=60)
+        with self._lock:
+            current = self.catalog.current_profile
+            small = next((profile for profile in self.catalog.profiles if profile.id == MODEL), current)
+        try:
+            result = ask(small)
+        except (openai.NotFoundError, openai.PermissionDeniedError):
+            if small.id == current.id:
+                raise
+            result = ask(current)
+        usage = getattr(result, "usage", None)
+        return result.output_text if result.status == "completed" else "", getattr(usage, "total_tokens", None) or 0
+
+    def _beside_replies(self, send, *, scope, cancellation, seconds):
+        """One small request on its own connection. It never waits for a reply or cancels one."""
+        import openai
         from app.security.confidentiality import restricted_local
 
         with self._lock:
@@ -730,7 +768,6 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
             if not self._api_key or recipient[0] != scope:
                 raise recipient_changed()
             api_key = self._api_key
-            # Replies own the main runner. Recall must neither wait for one nor cancel it.
             runner = OpenAIRequestRunner()
             self._title_runners.add(runner)
 
@@ -743,23 +780,19 @@ class OpenAIResponsesInferenceEngine(InferenceEngine):
                 raise recipient_changed()
 
         async def request():
-            async with asyncio.timeout(8):
+            async with asyncio.timeout(seconds):
                 client = self._ensure_http_client(runner, openai, api_key)
                 runner.http_client.event_hooks = {"request": [openai_wire_guard(api_key), guard_recipient]}
-                work = asyncio.create_task(client.embeddings.create(model=MODEL, dimensions=DIMENSIONS,
-                    input=list(texts), encoding_format="float", timeout=8))
+                work = asyncio.create_task(send(client))
                 try:
                     while cancellation is not None and not work.done():
                         cancellation.raise_if_cancelled()
                         await asyncio.wait((work,), timeout=0.05)
-                    result = await work
+                    return await work
                 finally:
                     if not work.done():
                         work.cancel()
                         await asyncio.gather(work, return_exceptions=True)
-                if [item.index for item in result.data] != list(range(len(texts))):
-                    raise ValueError("OpenAI returned incomplete meaning vectors.")
-                return [item.embedding for item in result.data]
 
         try:
             return runner.run(request)

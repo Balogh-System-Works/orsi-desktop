@@ -472,6 +472,7 @@ class ProfileManager:
         from hashlib import sha256
         import re
         from app.conversation.store import _MAX_CONVERSATION_BYTES
+        from app.memory.facts import DIRECTORY as FACTS
         from app.memory.vectors import DIRECTORY, record_name
         from app.orchestration.store import command_identity
 
@@ -507,7 +508,7 @@ class ProfileManager:
                     if identity == current_identity or any(
                             store.session_id == identity for store in self.session.open_conversations):
                         raise VaultError("Open another conversation before deleting this one.")
-                    associated.add(f"state/{DIRECTORY}/{record_name(identity)}")
+                    associated.update(f"state/{directory}/{record_name(identity)}" for directory in (DIRECTORY, FACTS))
                     for turn in turns:
                         turn_id = turn["turn_id"]
                         if not isinstance(turn_id, str) or not re.fullmatch(r"turn-[1-9][0-9]*", turn_id):

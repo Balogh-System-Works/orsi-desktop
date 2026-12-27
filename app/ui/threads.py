@@ -10,7 +10,7 @@ from app.conversation import THREAD_TITLE_MAX_CHARS
 from app.security.confidentiality import inference_scope, restricted_local
 from app.session.events import SessionError
 from app.session.access import WebAccess
-from app.session.host import SessionHost
+from app.session.host import SessionHost, is_temporary
 from app.session.server import WebServer
 from app.state.storage import JsonStore
 from app.conversation.titles import fit_title, navigation_title
@@ -99,6 +99,7 @@ class ThreadCoordinator(QObject):
         self.thread_named.connect(self._receive_title, Qt.ConnectionType.QueuedConnection)
         self.state = JsonStore(preferences.path.parent / "thread_view_v1.json")
         self.records = {}
+        self.temporary = set()  # Conversations that nothing here may save.
         try:
             self.records = {item["session_id"]: item for item in self.root.store.thread_catalog()}
         except Exception:
@@ -167,6 +168,9 @@ class ThreadCoordinator(QObject):
         view.runtime.turn_stopped.connect(lambda: self._turn_stopped(view))
         self.session.attach(view)
         view.settings_panel.web_controls.bind(self.web)
+        view.sync_memory()
+        view.temporary_control.bind(is_temporary(view), lambda: self.toggle_temporary(view))
+        view._position_overlays()
         view.theme_controller.changed.connect(self.right.invalidate_background)
         view.new_session_button.clicked.disconnect(view.create_new_session)
         view.new_session_button.clicked.connect(self.new_thread)
@@ -259,11 +263,22 @@ class ThreadCoordinator(QObject):
 
     def save(self):
         if self.state and not self.closed:
+            self._note_temporary()
             try:
-                self.state.save(dict(threads=self.visible[0], inspector=self.visible[1], unread=sorted(self.unread),
-                                     open=sorted(self.open), pinned=self.pinned, names=self.names, elapsed=self.elapsed))
+                self.state.save(dict(threads=self.visible[0], inspector=self.visible[1],
+                                     unread=sorted(self.unread - self.temporary), open=sorted(self.open - self.temporary),
+                                     pinned=self.pinned, names=self.names, elapsed={
+                                         key: value for key, value in self.elapsed.items() if key not in self.temporary}))
             except Exception:
                 self.owner.window._attachment_notice("Thread view preferences could not be saved.")
+
+    def _note_temporary(self):
+        """Remember these for the whole unlock: a chat can take another identity, and rows outlive views."""
+        self.temporary.update(key for key, view in self._live().items() if is_temporary(view))
+
+    def shared(self):
+        """The loaded threads that other clients may know about."""
+        return {key: view for key, view in self._live().items() if not is_temporary(view)}
 
     def _live(self):
         return {view.service.store.session_id: view for view in self.views}
@@ -366,12 +381,50 @@ class ThreadCoordinator(QObject):
             view.unregister_profile()
         view.service.clear_for_profile()
         store.forget_protected_state()
+        if is_temporary(view):
+            view.service.temporary.lock()  # Nothing of it is left after this.
         self.views.remove(view)
         view.deleteLater()
         self.reload_catalog()
         self.refresh()
 
-    def select(self, identity):
+    def toggle_temporary(self, view):
+        """Turn a chat that was not started yet into one that is never saved, or back."""
+        if self.closed or view is not self.owner.window:
+            return
+        written = "" if view.attachment_tray.count else view.input.toPlainText()
+        self.select(None, temporary=not is_temporary(view))
+        opened = self.owner.window
+        if opened is not view and written.strip() and opened.input.document().isEmpty():
+            view.input.clear()
+            opened.input.setPlainText(written)
+
+    def end_temporary(self, identity):
+        """Erase a temporary chat now instead of at the next lock."""
+        view = self._live().get(identity)
+        if self.closed or view is None or not is_temporary(view) or view._closing:
+            return
+        if (is_active(view) or view.thread or view._settings_busy or view._voice_view_active or view._dictation
+                or view.attachment_tray.thread or view.skill_settings_page.thread):
+            self.owner.window._attachment_notice("Stop what this chat is doing before ending it.")
+            return
+        if view is self.owner.window:
+            self.select(None)
+            if view is self.owner.window:
+                return
+        self._release(view)
+
+    def saved_title(self, identity):
+        """The name the list shows for a saved thread, or None if it is gone."""
+        record = self.records.get(identity)
+        return None if record is None else self.names.get(identity) or navigation_title(record)
+
+    def show_source(self, identity):
+        """Open the thread that a remembered fact came from."""
+        self.owner.window.settings_panel.hide()
+        self.select(identity)
+
+    def select(self, identity, *, temporary=False):
         old = self.owner.window
         if self.closed or self.switching or self.owner._transitioning or old._closing:
             return
@@ -381,12 +434,12 @@ class ThreadCoordinator(QObject):
         if identity == old.service.store.session_id:
             return
         if identity is None:
-            if blank_composer(old):
+            if blank_composer(old) and is_temporary(old) is temporary:
                 old.input.setFocus()
                 return
             # Reuse a hidden blank only within the same workspace and recipient.
             for candidate in self.views:
-                if (candidate is not old and blank_composer(candidate)
+                if (candidate is not old and is_temporary(candidate) is temporary and blank_composer(candidate)
                         and candidate.service.selected_directory == old.service.selected_directory
                         and candidate.composer_model_selector.currentData() == old.composer_model_selector.currentData()
                         and inference_scope(candidate.inference) == inference_scope(old.inference)):
@@ -398,7 +451,7 @@ class ThreadCoordinator(QObject):
             if view and view._closing:
                 raise RuntimeError("Thread is still closing.")
             if view is None:
-                service, host, error, inference = self._open_service(identity)
+                service, host, error, inference = self._open_service(identity, temporary=temporary)
                 if identity is None and old.service.selected_directory:
                     try:
                         service.select_directory(old.service.selected_directory, keep_pending_chat=True)
@@ -428,8 +481,8 @@ class ThreadCoordinator(QObject):
         finally:
             self.switching = False
 
-    def _open_service(self, identity=None):
-        service, host, error, inference = self.root.open_thread(identity)
+    def _open_service(self, identity=None, *, temporary=False):
+        service, host, error, inference = self.root.open_thread(identity, **({"temporary": True} if temporary else {}))
         if service is None:
             if inference:
                 inference.close()
@@ -471,6 +524,8 @@ class ThreadCoordinator(QObject):
         """Start a thread for parent's task. The user's current view keeps its place."""
         if self.closed or self.switching or self.owner._transitioning or parent._closing:
             raise ThreadOpenError("The app is changing views or closing, so the thread was not opened.")
+        if is_temporary(parent):
+            raise ThreadOpenError("This is a temporary chat, and a new thread would be saved. The user can open one.")
         from app.conversation.orchestrator import source_selection
         try:
             source_selection(instructions, ())
@@ -516,6 +571,8 @@ class ThreadCoordinator(QObject):
         """The view another client asked for, and whether it was loaded for it."""
         if self.closed or self.switching or self.starting is not None or self.owner._transitioning:
             raise SessionError("busy", "O.R.S.I. is changing views. Try again.")
+        if identity in self.temporary:
+            raise SessionError("not_found", "This thread is unavailable.")
         view, loaded = self._live().get(identity), False
         if view is None:
             try:
@@ -647,6 +704,13 @@ class ThreadCoordinator(QObject):
             return
         menu = QMenu(self.left)
         apply_theme_style(menu, _MENU_STYLE)
+        if identity in self.temporary:
+            end = menu.addAction("End and erase")
+            end.triggered.connect(lambda: self.end_temporary(identity))
+            end.setEnabled(not is_active(self._live().get(identity)))
+            menu.aboutToHide.connect(menu.deleteLater)
+            menu.popup(position)
+            return
         rename = menu.addAction("Rename")
         rename.triggered.connect(lambda: self.ask_name(identity))
         pin = menu.addAction("Unpin" if identity in self.pinned else "Pin")
@@ -748,6 +812,7 @@ class ThreadCoordinator(QObject):
         current = self.owner.window
         selected = current.service.store.session_id
         live = self._live()
+        self._note_temporary()
         if any(getattr(view, "_listed_thread", None) not in (None, view.service.store.session_id)
                for view in self.views):
             self.reload_catalog()
@@ -794,7 +859,8 @@ class ThreadCoordinator(QObject):
             section = "Pinned" if pinned else "Active" if unfinished else "Finished"
             groups[section].append(ThreadRow(key, self.names.get(key) or navigation_title(record), state, unread,
                                              record["directory"], active, pinned,
-                                             self.elapsed.get(key) if waiting else None, unfinished))
+                                             self.elapsed.get(key) if waiting else None, unfinished,
+                                             key in self.temporary))
         groups["Pinned"].sort(key=lambda row: self.pinned.index(row.identity))
         self.left.populate(list(groups.items()), selected)
         self.resume.setVisible(current.service.pending_task is not None)
@@ -847,6 +913,7 @@ class ThreadCoordinator(QObject):
         self.pinned.clear()
         self.elapsed.clear()
         self.names.clear()
+        self.temporary.clear()
 
     def close_all(self, closing):
         self.stop()

@@ -41,11 +41,11 @@ class Echo(InferenceEngine):
 
 class Chats:
     """One profile's threads, composed the way startup shares memory between them."""
-    def __init__(self, state, session=None):
+    def __init__(self, state, session=None, **memory):
         self.state, self.session, self.services = state, session, []
         self.settings = MemorySettings(JsonStore(state / "memory_v1.json"))
         self.root = ConversationStore(state / "conversation_v1" / "conversation.json")
-        self.memory = ConversationMemory(self.root, self.settings, vectors=state / DIRECTORY)
+        self.memory = ConversationMemory(self.root, self.settings, vectors=state / DIRECTORY, **memory)
         if session is not None:
             session.register(stop=self.memory.stop, drain=self.memory.drain, clear=self.memory.close)
 
@@ -313,10 +313,12 @@ def test_a_slow_history_does_not_hold_up_the_request(chats, monkeypatch):
     release = Event()
     original = chats.root.memory_sources
     monkeypatch.setattr(chats.root, "memory_sources", lambda: release.wait(30) and original())
+    unlocked = ConversationMemory(chats.root, MemorySettings())
     try:
-        assert chats.memory.recall(QUESTION, session_id="new", scope="local", directory=None, timeout=.1) == ()
+        assert unlocked.recall(QUESTION, session_id="new", scope="local", directory=None, timeout=.1) == ()
     finally:
         release.set()
+        unlocked.close()
 
 
 def test_settings_survive_a_restart_and_damaged_settings_keep_memory_off(tmp_path):

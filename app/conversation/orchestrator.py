@@ -54,7 +54,7 @@ from app.conversation.questions import (
 )
 from app.conversation.question_projection import project_questions, projection_candidate
 from app.conversation.operation_review import InterruptedOperation, OperationReview
-from app.conversation.history_context import bind_history_runtime
+from app.conversation.history_context import bind_history_runtime, bind_memory_runtime
 from app.conversation.skill_references import ConversationSkillReferences
 from app.conversation.local_documents import LocalDocuments, LocalDocumentCounter, with_local_document_guidance, with_local_image_guidance
 from app.security.host_access import HostAccessPolicy, HostReadScope
@@ -252,6 +252,8 @@ class ConversationService:
         # its position among the user messages, so later requests repeat the same text.
         self.memory = memory
         self.owns_memory = False
+        self.temporary = None  # The storage of a chat that is never saved.
+        self.profile_memory = memory  # For its controls. A temporary chat has them without using memory.
         self._notes = {}
         self.titles = None
         if automatic_titles:
@@ -267,6 +269,7 @@ class ConversationService:
             storage=getattr(self.skill_registry, "reference_storage", None))
         self._reference_runtime = None
         agent_runtime = bind_history_runtime(agent_runtime, store)
+        agent_runtime, self._memory_access = bind_memory_runtime(agent_runtime, store, memory, inference)
         self.agent_runtime = agent_runtime
         self.portable_root = portable_root
         self.allowed_read_roots = (
@@ -408,7 +411,7 @@ class ConversationService:
                     raise ValueError("The selected folder is no longer available. Choose another folder.") from exc
             if directory == self._selected_directory:
                 return
-            if keep_pending_chat or self.workspace_switch_settings.keep_chat_on_workspace_change:
+            if keep_pending_chat or self.temporary or self.workspace_switch_settings.keep_chat_on_workspace_change:
                 if self._history_persistence_failed:
                     raise TurnHistoryError("Review the unsettled conversation before changing workspaces.")
 
@@ -900,6 +903,8 @@ class ConversationService:
                     if self._references.scope is not None:
                         self.store.record_reference_scope(turn_id, self._references.scope)
                 self._agent_history = self._stored_agent_history()
+                if self._memory_access is not None:
+                    self._open_memory(text, processing_scope, inbox)
                 if self.memory is not None and not scoped and not image_turn:
                     self._recall_notes(text, processing_scope, resume=_resume_turn_id is not None, cancellation=source.token)
                 if image_turn or decision.route == "chat" or self.agent_runtime is None:
@@ -1070,6 +1075,8 @@ class ConversationService:
                         used = usage.input_tokens + usage.output_tokens
                     if used is not None:
                         self._context_measurement = (self._context_measurement_key(), used)
+                if committed and self.memory is not None:
+                    self.memory.settled()
             except Exception:
                 log.warning("Conversation state could not be refreshed after the turn ended.")
             finally:
@@ -1129,6 +1136,34 @@ class ConversationService:
             ),
         }
 
+    def _provider_reading(self, processing_scope):
+        """How this request's own provider can work on earlier chats: (contains_secret, embed, read)."""
+        contains_secret = embed = read = None
+        if processing_scope.startswith("cloud:"):
+            backend = (capture_recipient(self.inference) or (None,))[0]
+            request = getattr(backend, "embed_texts", None)
+            if callable(request):
+                # Bound to the provider and key that these conversations already used.
+                embed = partial(request, scope=processing_scope)
+            request = getattr(backend, "read_facts", None)
+            if callable(request):
+                read = partial(request, scope=processing_scope)
+            check = getattr(self.inference, "contains_cloud_credential", None)
+            contains_secret = (lambda note: check(note, source=True)) if callable(check) else None
+        return contains_secret, embed, read
+
+    def _open_memory(self, text, processing_scope, inbox):
+        """Point the memory tools at this request. What the user adds while she works counts as asked too."""
+        access = self._memory_access
+        access.scope, access.directory = processing_scope, self._selected_directory
+        access.contains_secret, access.embed, _ = self._provider_reading(processing_scope)
+        delegated = getattr(getattr(self.agent_runtime, "thread_access", None), "delegated_turn", False)
+        # Another thread's instructions are not the user's own words.
+        access.asked = tuple if delegated else lambda: (text, *(item.text for item in inbox.delivered))
+        replies = [message["content"] for message in self._agent_history
+                   if message.get("role") == "assistant" and isinstance(message.get("content"), str)]
+        access.last_reply = "" if delegated or not replies else replies[-1]
+
     def _recall_notes(self, text, processing_scope, *, resume, cancellation=None):
         """Attach relevant notes from earlier conversations. Recall never fails a request."""
         requests = [message["content"] for message in self._agent_history if message.get("role") == "user"]
@@ -1138,17 +1173,9 @@ class ConversationService:
                 self._restore_notes(requests, processing_scope)
                 return
             from app.memory.recall import follow_up_context
-            contains_secret = embed = None
-            if processing_scope.startswith("cloud:"):
-                backend = (capture_recipient(self.inference) or (None,))[0]
-                request = getattr(backend, "embed_texts", None)
-                if callable(request):
-                    # Bound to the provider and key that these conversations already used.
-                    embed = partial(request, scope=processing_scope)
-                check = getattr(self.inference, "contains_cloud_credential", None)
-                contains_secret = (lambda note: check(note, source=True)) if callable(check) else None
+            contains_secret, embed, read = self._provider_reading(processing_scope)
             notes = self.memory.recall(text, session_id=self._session_id, scope=processing_scope,
-                directory=self._selected_directory, contains_secret=contains_secret, embed=embed, cancellation=cancellation,
+                directory=self._selected_directory, contains_secret=contains_secret, embed=embed, read=read, cancellation=cancellation,
                 context=follow_up_context(self._agent_history), used={note for notes in self._notes.values() for note in notes})
         except Exception as error:
             log.warning("Skipped optional recall (%s).", type(error).__name__)

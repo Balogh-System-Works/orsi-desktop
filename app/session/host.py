@@ -19,6 +19,11 @@ from app.conversation.titles import navigation_title
 from app.session.events import EventLog, SessionError
 
 log = logging.getLogger(__name__)
+
+
+def is_temporary(view):
+    """Whether a chat is never saved."""
+    return getattr(view.service, "temporary", None) is not None
 CALL_SECONDS = 10
 MAX_TEXT = 100_000
 MAX_FAILURE = 4000
@@ -74,13 +79,13 @@ class SessionHost(QObject):
 
     def _step(self, view, item):
         turn = view.runtime.turn
-        if not self._closed and turn is not None and (item.operation is not None or item.text.strip()):
+        if not self._closed and not is_temporary(view) and turn is not None and (item.operation is not None or item.text.strip()):
             self.events.publish("step", {"thread_id": view.service.store.session_id, "run_id": turn.run_id,
                                          **self._step_row(item)})
 
     def _text(self, view, text):
         turn = view.runtime.turn
-        if self._closed or turn is None or not text:
+        if self._closed or is_temporary(view) or turn is None or not text:
             return
         run, shown = self._texts.get(view, (None, ""))
         shown = shown if run == turn.run_id else ""
@@ -171,9 +176,11 @@ class SessionHost(QObject):
         from app.ui.approvals import approval_texts
         from app.ui.threads import status
         threads, rows, reviews, guidance = self._threads, {}, {}, {}
-        live = threads._live()
+        live = threads.shared()
         for identity, record in threads.records.items():
             view = live.get(identity)
+            if identity in threads.temporary:
+                continue  # Temporary chats stay in the window they were opened in.
             turn = view.runtime.turn if view else None
             if record["empty"] and turn is None:
                 continue  # Unsent drafts stay on the computer they were typed on.
@@ -229,7 +236,7 @@ class SessionHost(QObject):
     def history(self, thread_id, *, cursor=None, limit=20):
         """Saved messages of one thread, a page at a time from the newest."""
         def find():
-            view = self._threads._live().get(thread_id)
+            view = self._threads.shared().get(thread_id)
             if thread_id not in self._rows:
                 raise SessionError("not_found", "This thread is unavailable.")
             return (view.service if view else self._threads.root).store
@@ -282,7 +289,7 @@ class SessionHost(QObject):
             if reference is None or thread_id not in self._rows:
                 raise SessionError("not_found", "Open the thread again to see this picture.")
             references.append(reference)
-            view = self._threads._live().get(thread_id)
+            view = self._threads.shared().get(thread_id)
             return (view.service if view else self._threads.root).store.attachment_store
 
         def load(store):
@@ -365,7 +372,7 @@ class SessionHost(QObject):
             raise SessionError("invalid", "This file is empty." if not content else "Files can be up to 50 MB.")
 
         def find():
-            view = self._threads._live().get(thread_id) or self._threads.owner.window
+            view = self._threads.shared().get(thread_id) or self._threads.owner.window
             return self._store, getattr(view.service.inference, "mode", "local") == "cloud"
         store, cloud = self._call(find)
         reference = None
@@ -429,7 +436,7 @@ class SessionHost(QObject):
             raise SessionError("invalid", "This recording could not be read.")
 
         def find():
-            view = self._threads._live().get(thread_id) or self._threads.owner.window
+            view = self._threads.shared().get(thread_id) or self._threads.owner.window
             inference = view.service.inference
             prepare, cloud = getattr(inference, "prepare_cloud_credentials", None), getattr(inference, "cloud", None)
             if callable(prepare) and not getattr(inference, "cloud_has_api_key", False):
@@ -490,7 +497,7 @@ class SessionHost(QObject):
         """
         def act():
             self._check_start(generation, thread_id)
-            view, window = self._threads._live().get(thread_id), self._threads.owner.window
+            view, window = self._threads.shared().get(thread_id), self._threads.owner.window
             inference = (view or window).service.inference
             catalog = getattr(inference, "cloud_model_catalog", None)
             if getattr(inference, "mode", None) != "cloud" or catalog is None:
@@ -593,7 +600,7 @@ class SessionHost(QObject):
             pass  # Closing cleans up on its own.
 
     def _running(self, thread_id, run_id):
-        view = self._threads._live().get(thread_id)
+        view = self._threads.shared().get(thread_id)
         if view is None or view.runtime.turn is None or view.runtime.turn.run_id != run_id:
             raise SessionError("stale", "That run has already ended.")
         return view
