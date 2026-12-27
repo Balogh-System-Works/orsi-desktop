@@ -41,8 +41,15 @@ class ComposerModelSelector(ScrollSafeComboBox):
         super().__init__(parent)
         self._placing_popup = False
         self._model_popup = None
+        self.picker = None  # Takes the place of the plain list when there are providers to choose from.
 
     def showPopup(self):  # noqa: N802
+        if self.picker is not None:
+            if self.picker.isVisible():
+                self.picker.hide()
+            else:
+                self.picker.reveal()
+            return
         popup = self.view().window()
         if self.mapToGlobal(QPoint()).y() <= self.screen().availableGeometry().top() + 6:
             return

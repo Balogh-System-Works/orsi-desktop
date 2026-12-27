@@ -40,7 +40,9 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget as QtWidget
 from PySide6.QtWidgets import (QApplication, QBoxLayout, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QMenu, QStackedLayout, QToolButton, QVBoxLayout)
 
+from app.security.confidentiality import is_remote
 from app.security.host_access import HostReadScope
+from app.settings.model_capabilities import profile_label
 from app.inference.engine import InferenceUnavailable
 from app.inference.attachments import AttachmentError
 from app.inference.completion import CompletionText
@@ -598,6 +600,12 @@ class MainWindow(QMainWindow):
         # Settings is a sibling of the chat root, so its controls never inherit blur.
         self.settings_panel = SettingsPanel(self)
 
+        account = getattr(getattr(inference, "subscription", None), "account", None)
+        self.subscription_link = None
+        if account is not None:
+            from app.ui.subscription import SubscriptionLink
+            self.subscription_link = SubscriptionLink(account, self)
+            self.subscription_link.changed.connect(self._subscription_changed)
         self.model_selector = ScrollSafeComboBox()
         self.model_selector.setObjectName("modelSelector")
         self.model_selector.setFixedHeight(38)
@@ -609,6 +617,8 @@ class MainWindow(QMainWindow):
                 label = ui_text("Local")
                 if mode == "cloud":
                     label = ui_text("Cloud · {provider}", provider=inference.cloud_provider_name)
+                elif mode == "subscription":
+                    label = ui_text("Subscription · {provider}", provider=inference.subscription.provider_name)
                 self.model_selector.addItem(label, mode)
             self._sync_inference_selector()
             self.model_selector.currentIndexChanged.connect(self._select_inference_mode)
@@ -645,9 +655,8 @@ class MainWindow(QMainWindow):
         self.cloud_model_selector.setAccessibleName(ui_text('Cloud model'))
         self.cloud_model_selector.setFixedHeight(38)
         cloud_catalog = getattr(inference, "cloud_model_catalog", None)
-        from app.settings.model_capabilities import model_label
         for profile in getattr(cloud_catalog, "profiles", ()):
-            label = model_label(profile.id)
+            label = profile_label(profile)
             self.cloud_model_selector.addItem(label, profile.id)
         self.cloud_model_details = QLabel()
         self.cloud_model_details.setObjectName("settingsLabel")
@@ -822,6 +831,11 @@ class MainWindow(QMainWindow):
         self.composer_model_selector = composer_selector(composer_row, "Model", 190)
         self.composer_model_selector.setToolTip(ui_text('Model for your next message'))
         self.composer_model_selector.view().setMinimumWidth(300)
+        if self.subscription_link is not None:
+            from app.ui.model_picker import ModelPicker
+            self.composer_model_selector.setIconSize(QSize(18, 18))
+            self.composer_model_selector.picker = ModelPicker(self.composer_model_selector, self.subscription_link)
+            self.theme_controller.changed.connect(self._sync_composer_models)
         self.reasoning_selector = ReasoningSelector(composer_row)
         toolbar.addWidget(self.composer_tools, 0, Qt.AlignmentFlag.AlignVCenter)
         self.directory_badge = ComposerDirectory(composer_row)
@@ -924,7 +938,7 @@ class MainWindow(QMainWindow):
         if (self.thread is not None or self._settings_busy or getattr(self, "_closing", False)
                 or self.input.toPlainText().strip() or getattr(self.service, "pending_task", None) is None):
             return
-        if self.inference is not None and self.inference.mode == "cloud" and not self._ensure_cloud_ready():
+        if is_remote(self.inference) and not self._ensure_remote_ready():
             return
         self._leave_intro_mode()
         self._set_busy(True)
@@ -1032,10 +1046,16 @@ class MainWindow(QMainWindow):
     def _dictation_conversation(self):
         return self._attachment_conversation_id(), getattr(self.service.store, "session_id", None)
 
+    def _speech_backend(self):
+        """Who writes down speech, and whether it is connected. A subscription never uses the API key for it."""
+        if getattr(self.inference, "mode", None) == "subscription":
+            return self.inference.subscription, self.inference.subscription.ready
+        return getattr(self.inference, "cloud", None), bool(getattr(self.inference, "cloud_has_api_key", False))
+
     def _dictation_current(self):
         from app.security.confidentiality import capture_recipient
         recording = self._dictation
-        cloud = getattr(self.inference, "cloud", None)
+        cloud, _ = self._speech_backend()
         return (recording.conversation == self._dictation_conversation()
                 and recording.cloud is cloud and recording.recipient == capture_recipient(cloud))
 
@@ -1044,17 +1064,19 @@ class MainWindow(QMainWindow):
         if restricted_local():
             self._attachment_notice("GPT Transcribe is disabled in Restricted Local mode.")
             return
-        cloud = getattr(self.inference, "cloud", None)
-        transcribe = getattr(cloud, "transcribe_voice", None)
+        subscription = getattr(self.inference, "mode", None) == "subscription"
         prepare = getattr(self.inference, "prepare_cloud_credentials", None)
-        if callable(prepare) and not getattr(self.inference, "cloud_has_api_key", False):
+        if not subscription and callable(prepare) and not getattr(self.inference, "cloud_has_api_key", False):
             try:
                 prepare()
             except Exception:
                 self._attachment_notice("OpenAI credentials are unavailable. Check your connection in Settings.")
                 return
-        if not callable(transcribe) or not getattr(self.inference, "cloud_has_api_key", False):
-            self._attachment_notice("Connect OpenAI in Settings to use GPT Transcribe.")
+        cloud, connected = self._speech_backend()
+        transcribe = getattr(cloud, "transcribe_voice", None)
+        if not callable(transcribe) or not connected:
+            self._attachment_notice("Sign in with ChatGPT in Settings > Models to use speech." if subscription
+                                    else "Connect OpenAI in Settings to use GPT Transcribe.")
             return
         recipient = capture_recipient(cloud)
         self._dictation = _Dictation(self._dictation_conversation(), cloud, recipient)
@@ -1128,10 +1150,8 @@ class MainWindow(QMainWindow):
                 self._ptt.enable(prefs)
 
     def _live_backend(self):
-        cloud = getattr(self.inference, "cloud", None)
-        if getattr(self.inference, "mode", None) == "cloud" and callable(getattr(cloud, "open_live_voice", None)):
-            return cloud
-        return None
+        backend = getattr(self.inference, self.inference.mode, None) if is_remote(self.inference) else None
+        return backend if callable(getattr(backend, "open_live_voice", None)) else None
 
     def _start_live_voice(self, prefs):
         if getattr(self, "_closing", False) or not self._voice_view_active:
@@ -1146,8 +1166,8 @@ class MainWindow(QMainWindow):
         self.input.clear()
         self._live_caption.reset()
         if backend is None:
-            live.unavailable("Select OpenAI Cloud to use Live, or choose push-to-talk.")
-        elif not self._ensure_cloud_ready():
+            live.unavailable("Select OpenAI Cloud or your subscription to use Live, or choose push-to-talk.")
+        elif not self._ensure_remote_ready():
             live.unavailable("Connect an OpenAI account to use Live, or choose push-to-talk.")
         elif self._voice_view_active and not getattr(self, "_closing", False):
             live.start(backend, prefs, personality=self.service.personality_settings.current,
@@ -1648,6 +1668,8 @@ class MainWindow(QMainWindow):
         if self._live_voice is not None:
             self._live_voice.reset_chat()
         self.voice_settings_page.revoke()
+        if self.subscription_link is not None:
+            self.subscription_link.close()
         self._ptt.shutdown()
         self.history_dock.set_open(False, animated=False)
         if self._history_list_worker is not None:
@@ -2323,7 +2345,7 @@ class MainWindow(QMainWindow):
         if self._attachment_picker is not None:
             self._attachment_picker.raise_()
             return
-        dialog = create_attachment_file_dialog(self, cloud=getattr(self.inference, "mode", "local") == "cloud",
+        dialog = create_attachment_file_dialog(self, cloud=is_remote(self.inference),
                                                name_filter=SUPPORTED_FILE_FILTER)
         manager = getattr(self, "_profile_manager", None)
         if manager is not None and manager.guidance():
@@ -2349,7 +2371,7 @@ class MainWindow(QMainWindow):
             self._image_viewer.raise_()
             return
         viewer = ImageViewer(self.attachment_tray.store, references, index,
-                             cloud=getattr(self.inference, "mode", "local") == "cloud", parent=self)
+                             cloud=is_remote(self.inference), parent=self)
         self._image_viewer = viewer
         viewer.set_reply_available(self.thread is None and self.service is not None)
         viewer.reply_requested.connect(self._reply_from_image_viewer)
@@ -2575,7 +2597,7 @@ class MainWindow(QMainWindow):
         if self.startup_error:
             self.chat.add_message("Agent", self.startup_error, True)
             return
-        if self.inference is not None and self.inference.mode == "cloud" and not self._ensure_cloud_ready():
+        if is_remote(self.inference) and not self._ensure_remote_ready():
             return
         if getattr(self, "_closing", False) or (voice_submission and not self._voice_view_active and live_task_id is None):
             return
@@ -3414,8 +3436,7 @@ class MainWindow(QMainWindow):
         self.new_session_button.setEnabled(bool(self.threads) or not busy and not self._settings_busy and self.service is not None)
         self.cloud_model_selector.setEnabled(
             not busy and not self._settings_busy and self.service is not None and self.inference is not None
-            and self.inference.mode == "cloud"
-            and getattr(self.inference, "cloud_model_catalog", None) is not None
+            and is_remote(self.inference) and self._remote_catalog() is not None
         )
         self.skill_settings_page.set_available(not busy and not getattr(self, "_closing", False))
         if refresh_controls:
@@ -3881,6 +3902,9 @@ class MainWindow(QMainWindow):
                 read_status += f" · Move {approval_mode}"
             if "filesystem.trash" in getattr(self.service, "agent_capabilities", ()):
                 read_status += f" · Trash {approval_mode}"
+            if self.inference.mode == "subscription":
+                return (ui_text('Ready · Subscription · Agent · {value_0}', value_0=f'{read_status}') if self.inference.subscription.ready
+                        else ui_text('Sign-in needed · Agent · {value_0}', value_0=f'{read_status}'))
             if self.inference.mode == "cloud":
                 return (
                     ui_text('Cloud key needed · Agent · {value_0}', value_0=f'{read_status}')
@@ -3888,6 +3912,9 @@ class MainWindow(QMainWindow):
                     else ui_text('Ready · Cloud · Agent · {value_0}', value_0=f'{read_status}')
                 )
             return ui_text('Ready · Local · Agent · {value_0}', value_0=f'{read_status}')
+        if self.inference.mode == "subscription":
+            return (ui_text('Ready · Subscription · Chat only') if self.inference.subscription.ready
+                    else ui_text('Sign-in needed · Chat only'))
         if self.inference.mode == "cloud":
             return (
                 ui_text('Cloud key needed · Chat only')
@@ -3908,7 +3935,7 @@ class MainWindow(QMainWindow):
             self._attachment_notice("Send or clear the draft before changing processing mode.")
             self._sync_inference_selector()
             return
-        if requested == "cloud" and not self._ensure_cloud_ready():
+        if requested != "local" and not self._ensure_remote_ready(requested):
             if not getattr(self, "_closing", False):
                 self._sync_inference_selector()
             return
@@ -3940,28 +3967,33 @@ class MainWindow(QMainWindow):
             self._attachment_notice(ui_text('Local mode allows one attachment per message. Remove the extra attachments to continue.'))
         self._update_context_window()
         self.activity.set_activity(self._ready_status())
+        if self.inference.mode == "subscription":
+            self.subscription_link.refresh()  # Starts Codex now, so the first message does not wait for it.
+        if self.threads:
+            self.threads.refresh()  # The list shows who answers.
 
     def _sync_cloud_model_selector(self):
         self._sync_image_settings(busy=self.thread is not None or self._settings_busy)
-        catalog = getattr(self.inference, "cloud_model_catalog", None)
+        catalog = self._remote_catalog()
+        self.cloud_model_label.setText(ui_text('Subscription Model') if getattr(self.inference, "mode", None) == "subscription"
+                                       else ui_text('Cloud Model'))
         available = catalog is not None
         self.api_models_panel.setVisible(bool(available and self.inference.mode == "cloud"
             and self.api_models_panel.discovery is not None))
         for widget in (self.cloud_model_row, self.cloud_model_label, self.cloud_model_selector):
-            widget.setVisible(available and self.inference.mode == "cloud")
+            widget.setVisible(available and is_remote(self.inference))
         self.cloud_model_details.hide()
         self.cloud_model_selector.blockSignals(True)
         self.cloud_model_selector.clear()
         if available:
-            from app.settings.model_capabilities import model_label
             for profile in catalog.profiles:
-                self.cloud_model_selector.addItem(model_label(profile.id), profile.id)
+                self.cloud_model_selector.addItem(profile_label(profile), profile.id)
         self.cloud_model_selector.setCurrentIndex(
             self.cloud_model_selector.findData(catalog.current_id) if available else -1
         )
         self.cloud_model_selector.blockSignals(False)
         self.cloud_model_selector.setEnabled(bool(
-            available and self.service is not None and self.inference.mode == "cloud"
+            available and self.service is not None and is_remote(self.inference)
             and self.thread is None and not self._settings_busy
         ))
         if available:
@@ -3996,9 +4028,12 @@ class MainWindow(QMainWindow):
             getattr(self.service, "select_image_generation", None)))
         apply_settings = getattr(self.service, "select_image_settings", None)
         available = getattr(self.inference, "supports_image_generation", False) is True
-        self.image_settings_page.set_context(store, apply_settings, available=available, busy=busy)
+        chosen_by_provider = available and self.inference.mode == "subscription"
+        self.image_settings_page.set_context(store, apply_settings, available=available and not chosen_by_provider, busy=busy)
+        self.image_settings_page.setVisible(not chosen_by_provider)
         self.image_settings_page.set_catalog(getattr(cloud, "catalog", None))
         self.settings_panel.image_hint.setText(
+            ui_text('With a subscription, ChatGPT chooses the model, size and quality of each image.') if chosen_by_provider else
             "" if available and store is not None else
             ui_text('Image generation is unavailable in the current mode. Choose a supported cloud model in Models.'))
 
@@ -4008,7 +4043,7 @@ class MainWindow(QMainWindow):
         self.settings_panel.raise_()
 
     def _select_cloud_model(self, index):
-        catalog = getattr(self.inference, "cloud_model_catalog", None)
+        catalog = self._remote_catalog()
         if self.thread is not None or self._settings_busy or self.service is None or catalog is None or index < 0:
             self._sync_cloud_model_selector()
             return
@@ -4067,11 +4102,15 @@ class MainWindow(QMainWindow):
         available = self.inference is not None and self.service is not None
         mode = getattr(self.inference, "mode", "local")
         local = getattr(self.inference, "model_catalog", None)
-        cloud = getattr(self.inference, "cloud_model_catalog", None)
+        cloud, remote = getattr(self.inference, "cloud_model_catalog", None), self._remote_catalog()
+        subscription = getattr(getattr(self.inference, "subscription", None), "catalog", None)
         selector = self.composer_model_selector
         selector.blockSignals(True)
         selector.clear()
-        for option in getattr(self.inference, "available_modes", ("local",)):
+        # A subscription and paid API models are never offered side by side. Settings changes between them.
+        offered = [option for option in getattr(self.inference, "available_modes", ("local",))
+                   if (option == "subscription") == (mode == "subscription")]
+        for option in offered:
             if option == "local":
                 models = getattr(local, "models", ())
                 for model in models:
@@ -4081,25 +4120,36 @@ class MainWindow(QMainWindow):
             elif option == "cloud":
                 profiles = getattr(cloud, "profiles", ())
                 for profile in profiles:
-                    from app.settings.model_capabilities import model_label
-                    label = model_label(profile.id)
-                    selector.addItem(label, "cloud:" + profile.id)
+                    selector.addItem(profile_label(profile), "cloud:" + profile.id)
                 if not profiles:
                     selector.addItem(ui_text('Cloud'), "cloud:")
-        current_id = getattr(cloud if mode == "cloud" else local, "current_id", None)
+            elif option == "subscription":
+                for profile in subscription.profiles:
+                    selector.addItem(profile_label(profile), "subscription:" + profile.id)
+                if not subscription.profiles:
+                    selector.addItem(ui_text('Subscription'), "subscription:")
+        current_id = getattr(remote if is_remote(self.inference) else local, "current_id", None)
         selector.setCurrentIndex(selector.findData(mode + ":" + (current_id or "")))
-        selector.setFixedWidth(min(220, max(110, selector.fontMetrics().horizontalAdvance(selector.currentText()) + 38)))
+        icon_width = 0
+        if selector.picker is not None:
+            from app.ui.model_picker import provider_icon
+            selector.picker.providers(offered)
+            selector.setItemIcon(selector.currentIndex(), provider_icon(selector, mode))
+            icon_width = 24
+        selector.setFixedWidth(min(220 + icon_width, max(110, selector.fontMetrics().horizontalAdvance(
+            selector.currentText()) + 38 + icon_width)))
         selector.blockSignals(False)
         selector.setEnabled(available and not busy)
         reason = self.reasoning_selector
-        if cloud is not None and mode == "cloud":
-            profile = cloud.current_profile
+        if remote is not None and is_remote(self.inference):
+            profile = remote.current_profile
             reason.set_context(profile.supported_reasoning_efforts, profile.reasoning_effort, selector.currentText())
-            reason.setToolTip(ui_text('Reasoning level sent to the API for your next message'))
+            reason.setToolTip(ui_text('Reasoning level sent to the API for your next message') if mode == "cloud"
+                              else ui_text('Reasoning level for your next message'))
         else:
             reason.set_context((), None, selector.currentText())
             reason.setToolTip(ui_text('Reasoning level is available for supported cloud models'))
-        reason.setEnabled(available and not busy and cloud is not None and mode == "cloud")
+        reason.setEnabled(available and not busy and remote is not None and is_remote(self.inference))
         self._voice_model_button.setEnabled(available and not busy)
         talking = self._live_selected or self._client_voice
         if talking and self._live_voice is not None and self._live_voice.transport is not None and self._live_backend() is None:
@@ -4120,7 +4170,7 @@ class MainWindow(QMainWindow):
         if mode != self.inference.mode:
             self.model_selector.setCurrentIndex(self.model_selector.findData(mode))
         if mode == self.inference.mode and model_id:
-            selector = self.cloud_model_selector if mode == "cloud" else self.local_model_selector
+            selector = self.local_model_selector if mode == "local" else self.cloud_model_selector
             selector.setCurrentIndex(selector.findData(model_id))
         self._sync_composer_models()
 
@@ -4140,9 +4190,9 @@ class MainWindow(QMainWindow):
         """Another client chose a cloud model and level for the next message here."""
         try:
             self.input.dismiss_suggestion()
-            if model_id != self.inference.cloud_model_catalog.current_id:
+            if model_id != self._remote_catalog().current_id:
                 self.service.select_cloud_model(model_id)
-            if effort != self.inference.cloud_model_catalog.current_profile.reasoning_effort:
+            if effort != self._remote_catalog().current_profile.reasoning_effort:
                 self.service.select_cloud_reasoning(effort)
         finally:
             self._sync_cloud_model_selector()
@@ -4188,6 +4238,33 @@ class MainWindow(QMainWindow):
             return
         self._local_model_selected()
         self.chat.add_message("Agent", f"Could not switch models: {reason}\nThe previous selection was kept.", True)
+
+    def _ensure_remote_ready(self, mode=None) -> bool:
+        """Whether the provider of a mode can be used. The user connects it, never a request."""
+        if (mode or self.inference.mode) != "subscription":
+            return self._ensure_cloud_ready()
+        from app.security.confidentiality import restricted_local
+        if restricted_local() or getattr(self, "_closing", False):
+            return False
+        if self.inference.subscription.ready:
+            return True
+        self._attachment_notice("Sign in with ChatGPT first. Open the model list below, or Settings > Models.")
+        return False
+
+    def _subscription_changed(self):
+        """The account, its models or its usage changed, possibly while another thread was in view."""
+        if getattr(self, "_closing", False) or self.inference is None:
+            return
+        if self.thread is None and not self._settings_busy:
+            self._sync_cloud_model_selector()
+            self._update_context_window()
+            self.activity.set_activity(self._ready_status())
+
+    def _remote_catalog(self):
+        """The models of the provider in use. Local mode keeps showing the Cloud choice, as before."""
+        if getattr(self.inference, "mode", None) == "subscription":
+            return self.inference.remote_model_catalog
+        return getattr(self.inference, "cloud_model_catalog", None)
 
     def _ensure_cloud_ready(self) -> bool:
         from app.security.confidentiality import restricted_local

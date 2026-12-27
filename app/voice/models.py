@@ -23,6 +23,11 @@ LIVE_VOICES = (
     "noeul", "nuri", "pearl", "quartz", "ripple", "sage", "shida", "shimmer",
     "sillage", "stone", "tempo", "verse", "vesper", "willow",
 )
+# Live on a subscription goes through Codex, whose voices are different ones.
+SUBSCRIPTION_VOICES = (
+    "arbor", "aube", "breeze", "bubbie", "cove", "ember", "juniper", "maple", "rivage", "sol", "spruce", "vale",
+)
+DEFAULT_SUBSCRIPTION_VOICE = "cove"
 PACKS = {
     ENGLISH_PACK: SpeechPack("English · Vosk (Larger)", {
         "am/final.mdl": "c8586dfa7f571b8b01bac8217ef96493690c65aa512b72e6ce5acde39c262afe",

@@ -28,7 +28,8 @@ from app.conversation.context import (
 )
 from app.conversation.capability_routing import select_turn_capabilities
 from app.security.confidentiality import (
-    bind_recipient, capture_recipient, inference_scope, inside_workspace, scope_accepts, validate_bound_recipient,
+    bind_recipient, capture_recipient, inference_scope, inside_workspace, is_remote, remote_backend, scope_accepts,
+    validate_bound_recipient,
 )
 from app.conversation.prompt import (
     AGENT_CONVERSATION_SYSTEM_PROMPT,
@@ -181,7 +182,7 @@ class ConversationService:
 
     def _stored_agent_history(self, *, capability_names=None, summarize_completed=False):
         contains_secret = (getattr(self.inference, "contains_cloud_credential", None)
-                           if summarize_completed and getattr(self.inference, "mode", None) == "cloud" else None)
+                           if summarize_completed and is_remote(self.inference) else None)
         return self.store.agent_messages(capability_names=self.agent_capabilities if capability_names is None else capability_names,
             openai_replay=getattr(self.inference, "supports_openai_replay", False) is True,
             reference_scope=self._references.scope if self._reference_runtime is not None else None,
@@ -557,6 +558,11 @@ class ConversationService:
             return confirmed_file_action(self._turn_result.settled_calls)
 
     @property
+    def uses_memory(self):
+        """Memory does not work with a subscription yet, so nothing is recalled or read there."""
+        return self.memory is not None and getattr(self.inference, "mode", None) != "subscription"
+
+    @property
     def image_generation_enabled(self):
         cloud = getattr(self.inference, "cloud", self.inference)
         return getattr(getattr(cloud, "image_settings", None), "enabled", True)
@@ -610,12 +616,13 @@ class ConversationService:
         pricing = default_pricing()
         stats = aggregate_conversation({}, pricing=pricing) if fresh else self.store.status_snapshot(pricing=pricing)
         model = self.inference
-        cloud = getattr(model, "mode", None) == "cloud"
-        backend = getattr(model, "cloud" if cloud else "local", None) or model
-        catalog = getattr(model, "cloud_model_catalog" if cloud else "model_catalog", None)
+        cloud, backend = is_remote(model), remote_backend(model) or getattr(model, "local", None) or model
+        catalog = (getattr(backend, "catalog", None) if getattr(model, "mode", None) == "subscription"
+                   else getattr(model, "cloud_model_catalog" if cloud else "model_catalog", None))
         profile = getattr(catalog, "current_profile", None)
         active = getattr(backend, "active_model", None) or getattr(catalog, "current_id", None)
-        provider = getattr(model, "cloud_provider_name", None) if cloud else "Local"
+        provider = ("Local" if not cloud else "ChatGPT subscription" if model.mode == "subscription"
+                    else getattr(model, "cloud_provider_name", None))
         limit = number(getattr(model, "context_length", None))
         used, basis = None, "Unavailable"
         latest = self.latest_context_budget() if not fresh else None
@@ -906,9 +913,9 @@ class ConversationService:
                     if self._references.scope is not None:
                         self.store.record_reference_scope(turn_id, self._references.scope)
                 self._agent_history = self._stored_agent_history()
-                if self._memory_access is not None:
+                if self._memory_access is not None and self.uses_memory:
                     self._open_memory(text, processing_scope, inbox)
-                if self.memory is not None and not scoped and not image_turn:
+                if self.uses_memory and not scoped and not image_turn:
                     self._recall_notes(text, processing_scope, resume=_resume_turn_id is not None, cancellation=source.token)
                 if image_turn or decision.route == "chat" or self.agent_runtime is None:
                     inbox.close()  # One reply without steps. There is no point where it could read more.
@@ -1078,7 +1085,7 @@ class ConversationService:
                         used = usage.input_tokens + usage.output_tokens
                     if used is not None:
                         self._context_measurement = (self._context_measurement_key(), used)
-                if committed and self.memory is not None:
+                if committed and self.uses_memory:
                     self.memory.settled()
             except Exception:
                 log.warning("Conversation state could not be refreshed after the turn ended.")
@@ -1121,7 +1128,7 @@ class ConversationService:
             raise TurnHistoryError("Mention a more specific topic from the earlier workspace.")
 
         payload = {"question": question, "earlier_workspace_exchange": exchange}
-        if processing_scope.startswith("cloud:"):
+        if processing_scope != "local":
             from app.security.credential_data import contains_credential
 
             check = getattr(self.inference, "contains_cloud_credential", None)
@@ -1437,7 +1444,7 @@ class ConversationService:
         """Add a message to the request being worked on. The run reads it between two steps."""
         text = checked_text(text)
         check = getattr(self.inference, "contains_cloud_credential", None)
-        if getattr(self.inference, "mode", None) == "cloud" and callable(check) and check(text):
+        if is_remote(self.inference) and callable(check) and check(text):
             # Inside a running request it would stop the whole task.
             raise GuidanceRefused("invalid", "This looks like it contains a password or key, so it was not sent.")
         with self._cancellation_lock:
@@ -1707,7 +1714,8 @@ class ConversationService:
             with self._cancellation_lock:
                 if self._closed:
                     raise RuntimeError("The conversation is closed.")
-            if getattr(self.inference, "supports_image_generation", False) is not True:
+            if (getattr(self.inference, "supports_image_generation", False) is not True
+                    or getattr(self.inference, "mode", None) == "subscription"):
                 raise InferenceUnavailable("Switch to Cloud to change image settings.")
             cloud = getattr(self.inference, "cloud", self.inference)
             settings.tool(cloud.active_model)
@@ -2008,7 +2016,7 @@ class ConversationService:
             self.agent_capabilities if capability_names is None else capability_names
         )
         if use_agent:
-            cloud = getattr(self.inference, "mode", None) == "cloud"
+            cloud = is_remote(self.inference)
             prompt = compact_agent_system_prompt(
                 self.host_read_scope or HostReadScope.PORTABLE_ROOT,
                 capabilities,
@@ -2030,7 +2038,7 @@ class ConversationService:
             history = [] if fresh or submitted is not None else self._stored_agent_history(capability_names=())
         history = [submitted] if submitted is not None else project_voice_context(self._with_notes(history), voice_context)
         # Typing the first draft must not initialize a lazy local model.
-        offline = preview and not history and getattr(self.inference, "mode", None) != "cloud"
+        offline = preview and not history and not is_remote(self.inference)
         schema_reserve = self._capability_schema_reserve(capabilities, offline=offline) if use_agent else 0
         document_inputs = has_attachments(history) and self._local_documents_enabled()
         counter = LocalDocumentCounter(self.inference, self._documents) if document_inputs else self.inference

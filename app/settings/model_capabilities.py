@@ -140,3 +140,8 @@ MODEL_ROLES.update({variant: MODEL_ROLES[family] for variant, family in MODEL_VA
 def model_label(model_id):
     contract = CHAT_CONTRACTS.get(model_id)
     return contract.name if contract is not None else model_id
+
+
+def profile_label(profile):
+    """The name of a model to choose. A subscription names its own models."""
+    return getattr(profile, "name", None) or model_label(profile.id)

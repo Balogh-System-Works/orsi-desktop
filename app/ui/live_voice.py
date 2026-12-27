@@ -120,7 +120,9 @@ class LiveVoiceController(QObject):
         self._auto_read_answers = prefs.live_answer_readback
         self._device = prefs.input_device
         self._set_status("Connecting to OpenAI Live…")
-        self.transport = wire = LiveConnection(self, voice=prefs.live_voice, personality=personality,
+        connection = getattr(backend, "live_connection", None)  # A subscription has its own way in, and its own voices.
+        self.transport = wire = (connection or LiveConnection)(
+            self, voice=prefs.live_voice if connection is None else prefs.subscription_voice, personality=personality,
                                                language_code=language_code, worker_label=self.tasks.worker_label)
         wire.started.connect(self._ready)
         wire.audio_received.connect(self._output)
@@ -154,6 +156,8 @@ class LiveVoiceController(QObject):
     def _selected_worker_label(self):
         # Only pass a public catalog label into the session instructions.
         contract = CHAT_CONTRACTS.get(getattr(self._backend, "active_model", None))
+        if contract is None and getattr(self._backend, "mode", None) == "subscription":
+            return self._backend.catalog.current_profile.name
         return contract.name if contract else None
 
     def sync_worker_model(self):

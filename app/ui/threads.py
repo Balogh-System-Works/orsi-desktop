@@ -1,12 +1,13 @@
 """Profile-scoped thread admission, navigation and telemetry routing."""
 from contextlib import contextmanager
 import logging
-from time import monotonic
+from time import monotonic, time
 
 from PySide6.QtCore import QObject, QEvent, QTimer, QSignalBlocker, Signal, Qt
 from PySide6.QtWidgets import QInputDialog, QLineEdit, QMenu, QStackedWidget, QToolTip, QLabel
 
 from app.conversation import THREAD_TITLE_MAX_CHARS
+from app.inference.engine import InferenceUnavailable
 from app.security.confidentiality import inference_scope, restricted_local
 from app.session.events import SessionError
 from app.session.access import WebAccess
@@ -20,6 +21,9 @@ from app.ui.theme_runtime import apply_theme_style
 from app.ui.workstation import WorkstationRuntime
 
 log = logging.getLogger(__name__)
+
+_PLAN_SECONDS = 300  # Codex reports use during a run. Other use of the plan and a reset have to be asked for.
+_PLAN_RESET_SECONDS = 30
 
 _MENU_STYLE = """
 QMenu {color:#dce2ee; background:#252830; border:1px solid #414550; padding:5px;}
@@ -132,6 +136,7 @@ class ThreadCoordinator(QObject):
         self.resume.clicked.connect(lambda: owner.window._resume_checkpoint_task())
         self.left.layout_box.insertWidget(1, self.resume)
         self.right = Inspector(owner.window, lambda: self.toggle(1, False), self.inspect)
+        self.plan_asked = float("-inf")
         self.sampler = HostSampler(owner.manager.application_root)
         self.clock = QTimer(self)
         self.clock.timeout.connect(self.sample)
@@ -180,6 +185,8 @@ class ThreadCoordinator(QObject):
         view.inspect_button = button("", "Show or hide inspector")
         inspector_icon(view)
         view.theme_controller.changed.connect(lambda: inspector_icon(view))
+        if getattr(view, "subscription_link", None) is not None:
+            view.subscription_link.changed.connect(self.show_plan)
         view.input.textChanged.connect(lambda: self._draft_changed(view))
         view.attachment_tray.changed.connect(lambda: self._sources_changed(view))
         view.notification_toggle.toggled.connect(self.sync_notifications)
@@ -451,7 +458,8 @@ class ThreadCoordinator(QObject):
             if view and view._closing:
                 raise RuntimeError("Thread is still closing.")
             if view is None:
-                service, host, error, inference = self._open_service(identity, temporary=temporary)
+                service, host, error, inference = self._open_service(
+                    identity, temporary=temporary, like=old if identity is None else None)
                 if identity is None and old.service.selected_directory:
                     try:
                         service.select_directory(old.service.selected_directory, keep_pending_chat=True)
@@ -481,12 +489,20 @@ class ThreadCoordinator(QObject):
         finally:
             self.switching = False
 
-    def _open_service(self, identity=None, *, temporary=False):
+    def _open_service(self, identity=None, *, temporary=False, like=None):
+        """Load a thread. A new one goes to the same recipient as the view it is like, not to the default."""
         service, host, error, inference = self.root.open_thread(identity, **({"temporary": True} if temporary else {}))
         if service is None:
             if inference:
                 inference.close()
             raise RuntimeError
+        mode = getattr(like.service.inference, "mode", None) if like is not None else None
+        if mode is not None and mode != getattr(service.inference, "mode", None):
+            try:
+                service.inference.restore_thread_mode(mode)
+            except Exception:
+                self._discard(WorkstationRuntime(service, inference))
+                raise
         return service, host, error, inference
 
     def _discard(self, runtime):
@@ -555,16 +571,17 @@ class ThreadCoordinator(QObject):
 
     def _add_like(self, parent):
         """Load a new thread with the folder and model connection of another one."""
-        service, host, error, inference = self._open_service()
+        unavailable = "This workspace folder or model connection is unavailable to a new thread."
         try:
-            mode = getattr(parent.service.inference, "mode", None)
-            if mode != getattr(service.inference, "mode", None):
-                service.inference.restore_thread_mode(mode)
+            service, host, error, inference = self._open_service(like=parent)
+        except InferenceUnavailable as failure:
+            raise ThreadOpenError(unavailable) from failure
+        try:
             if parent.service.selected_directory:
                 service.select_directory(parent.service.selected_directory, keep_pending_chat=True)
         except Exception as failure:
             self._discard(WorkstationRuntime(service, inference))
-            raise ThreadOpenError("This workspace folder or model connection is unavailable to a new thread.") from failure
+            raise ThreadOpenError(unavailable) from failure
         return self._add_view(service, host, error, inference)
 
     def open_for_client(self, identity, *, talking=False):
@@ -654,13 +671,15 @@ class ThreadCoordinator(QObject):
             raise SessionError("busy", "This thread is still working.")
         inference = view.service.inference
         if talking and view._live_backend() is None:
-            raise SessionError("unavailable", "Voice needs an OpenAI Cloud model. Choose one on the computer.")
+            raise SessionError("unavailable", "Voice needs an OpenAI Cloud or subscription model. Choose one on the computer.")
         if getattr(inference, "mode", None) == "cloud":
             prepare = getattr(inference, "prepare_cloud_credentials", None)
             if callable(prepare):
                 prepare()
             if restricted_local() or not inference.cloud_has_api_key:
                 raise SessionError("unavailable", "Connect the Cloud model on the desktop first.")
+        elif getattr(inference, "mode", None) == "subscription" and (restricted_local() or not inference.subscription.ready):
+            raise SessionError("unavailable", "Sign in to the subscription on the desktop first.")
 
     @staticmethod
     def _same_recipient(parent, view):
@@ -671,6 +690,8 @@ class ThreadCoordinator(QObject):
                 prepare()
             if not inference.cloud_has_api_key:
                 return False
+        elif getattr(inference, "mode", None) == "subscription" and not inference.subscription.ready:
+            return False
         return inference_scope(parent.service.inference) == inference_scope(inference)
 
     def _turn_stopped(self, view):
@@ -857,16 +878,20 @@ class ThreadCoordinator(QObject):
             unfinished = key in self.open or state == "Draft"
             waiting = unread or unfinished and state == "Question"
             section = "Pinned" if pinned else "Active" if unfinished else "Finished"
+            # An unused thread goes to whoever is chosen now. After that it stays with who answered in it.
+            provider = (view.inference.mode if view and view.inference is not None
+                        and not view.service.store.has_processing_history else record.get("provider"))
             groups[section].append(ThreadRow(key, self.names.get(key) or navigation_title(record), state, unread,
                                              record["directory"], active, pinned,
                                              self.elapsed.get(key) if waiting else None, unfinished,
-                                             key in self.temporary))
+                                             key in self.temporary, provider))
         groups["Pinned"].sort(key=lambda row: self.pinned.index(row.identity))
         self.left.populate(list(groups.items()), selected)
         self.resume.setVisible(current.service.pending_task is not None)
         self.right.show_values({"Active": str(self.active), "Runtime": health(self.views)})
         self.right.show_values({"Review": "Manual" if current._tool_approval_required else "Automatic"})
         self.metrics()
+        self.show_plan()
         self.session.sync()
 
     def reload_catalog(self):
@@ -880,6 +905,33 @@ class ThreadCoordinator(QObject):
         if not self.closed:
             cpu, ram, disk = self.sampler.sample()
             self.right.show_values({"CPU": cpu, "RAM": ram, "Storage": disk})
+            self.show_plan()
+            self._ask_plan()
+
+    def _plan_link(self):
+        """The subscription of the thread in view, while it is the one in use."""
+        view = self.owner.window
+        link = getattr(view, "subscription_link", None)
+        return link if (link is not None and getattr(view.inference, "mode", None) == "subscription"
+                        and link.account.signed_in) else None
+
+    def show_plan(self):
+        if self.closed:
+            return
+        link = self._plan_link()
+        usage = link.account.usage if link else None
+        self.right.show_plan(usage.windows if usage else ())
+
+    def _ask_plan(self):
+        """Keep the shown numbers current. Reading them costs nothing from the plan."""
+        link = self._plan_link()
+        if link is None or self.right.isHidden():
+            return
+        usage = link.account.usage
+        reset = usage is None or any(window.resets_at and window.resets_at <= time() for window in usage.windows)
+        if monotonic() - self.plan_asked >= (_PLAN_RESET_SECONDS if reset else _PLAN_SECONDS):
+            self.plan_asked = monotonic()
+            link.refresh()
 
     def metrics(self):
         view = self.owner.window
@@ -894,6 +946,7 @@ class ThreadCoordinator(QObject):
         if self.closed:
             return
         self.metrics()
+        self.plan_asked = float("-inf")
         self.sample()
 
     def stop(self):
@@ -907,6 +960,7 @@ class ThreadCoordinator(QObject):
         self.clock.stop()
         self.left.clear()
         self.right.show_values(dict.fromkeys(self.right.fields, ""))
+        self.right.show_plan(())
         self.records.clear()
         self.unread.clear()
         self.open.clear()

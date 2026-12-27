@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from app.conversation.context import ContextBudget, calculate_context_budget
+from app.security.confidentiality import is_remote
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,7 +239,7 @@ def recover_context_request(inference, messages: list[dict], *, reserved_tokens:
     stage('projection')
     projected = deepcopy(messages)
     credential_check = (getattr(inference, "contains_cloud_credential", None)
-                        if getattr(inference, "mode", None) == "cloud" else None)
+                        if is_remote(inference) else None)
 
     def can_excerpt(value):
         return credential_check is None or not credential_check(value)

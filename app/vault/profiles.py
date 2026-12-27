@@ -346,6 +346,9 @@ class ProfileManager:
         try:
             self.lock()
             removed = self.copies.remove()
+            from app.subscription.codex_install import forget_home
+            for root in removed:
+                forget_home(root)
             self.bootstrap.path.unlink(missing_ok=True)
             self.copies.pending.path.unlink()
         except Exception as error:

@@ -515,6 +515,134 @@ def test_threads_stay_active_until_the_user_finishes_them(tmp_path):
         assert thread_groups(host) == {"Active": [first, third], "Finished": [second]}
 
 
+def test_provider_logo_stays_in_the_corner_of_unfinished_threads(tmp_path):
+    from PySide6.QtCore import QRect
+    from app.ui.thread_panels import finish_area, provider_area
+
+    rect = QRect(0, 0, 210, 46)
+    row = ThreadRow("a", "A long title that would run under the logo", "Running", False, None, True, provider="subscription")
+    done = row._replace(active=False, status="Completed", unfinished=True)
+    assert row.shows_provider and done.shows_provider and done.can_finish and not row.can_finish
+    assert not done._replace(unfinished=False).shows_provider and not row._replace(provider=None).shows_provider
+    assert rect.contains(provider_area(rect)) and rect.contains(finish_area(rect))
+    assert not provider_area(rect).intersects(finish_area(rect))
+    with desktop(tmp_path) as owner:
+        host, nav = owner.threads, owner.threads.left
+
+        def pixels(shown):
+            nav.populate([("Active", [shown])], None)
+            image = nav.items.viewport().grab(provider_area(nav.items.visualItemRect(item_for(nav, "a")))).toImage()
+            return {image.pixel(x, y) for x in range(image.width()) for y in range(image.height())}
+        def title(shown):
+            nav.populate([("Active", [shown])], None)
+            place = nav.items.visualItemRect(item_for(nav, "a"))
+            return nav.items.viewport().grab(place.adjusted(0, 0, -28, -22)).toImage()
+        for shown in (row, done):  # The title keeps its full width.
+            assert title(shown) == title(shown._replace(provider=None))
+        for shown in (row, done):  # The logo is drawn there, and no title reaches it.
+            blank = shown._replace(title="A")
+            assert len(pixels(blank)) > 5 and pixels(shown) == pixels(blank)
+            assert len(pixels(blank._replace(provider=None))) == 1
+        # The same place while it runs, when it is done, and pinned.
+        assert pixels(row._replace(title="A")) == pixels(done) == pixels(done._replace(pinned=True))
+        window = send(owner, "Review the release notes")
+        key = window.service.store.session_id
+        assert listed(host, key).provider == "local" and listed(host, key).shows_provider
+        window.inference.local.release.set()
+        until(lambda: window.thread is None and listed(host, key).status == "Completed")
+        assert listed(host, key).can_finish and listed(host, key).shows_provider
+        host.new_thread()
+        latest = send(owner, "Check the installation guide")
+        latest.inference.local.release.set()
+        until(lambda: latest.thread is None)
+        keys = {key, latest.service.store.session_id}
+    with desktop(tmp_path, reopen=True) as owner:  # Known without opening the thread.
+        host = owner.threads
+        key, = keys - host._live().keys()
+        assert listed(host, key).provider == "local" and listed(host, key).shows_provider
+        host.set_finished(key, True)
+        show_finished(host)
+        assert not listed(host, key).shows_provider
+
+
+def test_inspector_keeps_the_plan_in_view_only_while_it_is_used(tmp_path, monkeypatch):
+    from time import time
+    from types import SimpleNamespace
+    from app.subscription.codex_account import Usage, UsageWindow
+
+    with desktop(tmp_path) as owner:
+        host, panel = owner.threads, owner.threads.right
+        height = panel.maximumHeight()
+        host.show_plan()
+        assert panel.plan.isHidden()
+        asked = []
+        account = SimpleNamespace(signed_in=True, usage=Usage(
+            (UsageWindow(300, 42, time() + 3600), UsageWindow(10_080, 91, time() + 5 * 86_400)), False))
+        view = owner.window
+        view.subscription_link = SimpleNamespace(account=account, refresh=lambda: asked.append(1), close=lambda: None)
+        real = view.inference
+        view.inference = SimpleNamespace(mode="subscription")
+        try:
+            host.sample()
+            assert not panel.plan.isHidden() and [row.bar.used for row in panel.plan_rows] == [42, 91]
+            assert str(panel.plan_rows[0].detail.text()).startswith("42% · resets ")
+            assert "42% used" in panel.plan_rows[0].toolTip() and panel.maximumHeight() > height
+            assert len(asked) == 1
+            host.sample()
+            assert len(asked) == 1  # Not with every reading of the computer.
+            account.usage = Usage((UsageWindow(300, 100, time() - 5),), True)
+            host.plan_asked -= 60
+            host.sample()
+            assert len(asked) == 2 and panel.plan_rows[1].isHidden()  # A passed reset is asked for sooner.
+            host.toggle(1, False)
+            host.plan_asked = float("-inf")
+            host.sample()
+            assert len(asked) == 2  # Nothing is asked for a hidden inspector.
+            host.toggle(1, True)
+            assert len(asked) == 3
+            account.signed_in = False
+            host.show_plan()
+            assert panel.plan.isHidden() and panel.maximumHeight() == height
+            account.signed_in, view.inference.mode = True, "cloud"
+            host.show_plan()
+            assert panel.plan.isHidden()
+        finally:
+            view.inference, view.subscription_link = real, None
+
+
+@pytest.mark.parametrize("temporary", (False, True))
+def test_a_new_thread_keeps_the_mode_of_the_one_in_view(tmp_path, monkeypatch, temporary):
+    from app.subscription.codex_engine import CodexInferenceEngine
+    from tests.test_subscription_engine import FakeServer
+    from tests.test_subscription_ui import WindowAccount
+
+    account = WindowAccount(FakeServer())
+    engine = StreamingLocal
+    monkeypatch.setitem(globals(), "StreamingLocal", lambda **engines: engine(
+        **engines, subscription=CodexInferenceEngine(account)))  # It starts in Local mode, like a configured default.
+    with desktop(tmp_path) as owner:
+        host, first = owner.threads, owner.window
+        assert first.inference.mode == "local"
+        first.model_selector.setCurrentIndex(first.model_selector.findData("subscription"))
+        assert first.inference.mode == "subscription"
+        first.input.setPlainText("Synthetic draft")
+        host.select(None, temporary=temporary)
+        opened = owner.window
+        assert opened is not first and opened.inference.mode == "subscription"
+        assert opened.model_selector.currentData() == "subscription"
+        assert str(opened.composer_model_selector.currentData()).startswith("subscription:")
+        assert first.inference.mode == "subscription" and first.input.toPlainText() == "Synthetic draft"
+
+        # Never another recipient in silence: without the mode, no thread opens.
+        monkeypatch.setattr(engine, "restore_thread_mode", lambda *_: (_ for _ in ()).throw(RuntimeError()))
+        opened.input.setPlainText("Another draft")
+        count = len(host.views)
+        host.select(None, temporary=temporary)
+        assert owner.window is opened and len(host.views) == count
+        opened.input.clear()
+        first.input.clear()
+
+
 def test_saved_history_without_an_open_list_stays_finished(tmp_path):
     with desktop(tmp_path) as owner:
         host = owner.threads

@@ -328,6 +328,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Provider logo
+
+The OpenAI logo in `app/ui/assets/openai.svg` marks the ChatGPT subscription as
+the provider in use. It is a trademark of OpenAI and is not covered by this
+project's license. It does not imply an endorsement. The outline data comes from
+[T3 Code](https://github.com/pingdotgg/t3code) (MIT).
+
 ## Source distribution and optional runtimes
 
 This distribution contains application source, licensed font and icon assets,

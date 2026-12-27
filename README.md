@@ -33,6 +33,8 @@ Reopening checks file structure and selected content. Visual checks for clipping
 
 The shipped OpenAI Responses configuration lists gpt-6-luna and gpt-6.1-sol. Settings can discover models available to the connected account subject to the application's model contracts. Voice settings offer compatible OpenAI Live and transcription models, and a separately installed local Vosk pack. Local CPU and CUDA builds require a supported GGUF model and an appropriate runtime. The [shipped profile definitions](config/cloud.json) and [local model configuration](config/model.json) list the packaged defaults.
 
+**Subscription mode** uses your ChatGPT plan in place of an API key. It needs OpenAI's Codex program, version 0.178 or later, installed on the same PC. Choose **Subscription** under **Settings → Models → Mode** and sign in once. The composer then offers only your plan's models, and the inspector shows how much of its limits is used. API and local models return when you change the mode back. Memory doesn't work in this mode yet.
+
 ## Privacy and security
 
 Cloud requests can include prompts, selected conversation context, attachments, tool results, or microphone audio depending on the operation. Cloud credentials and recipient scope are handled separately from public web research and Live voice. Tool execution follows local permissions and approval settings. An approved general command runs with the Windows account's authority. Restricted Local disables the application's external connectors and general execution. See [privacy and deletion](docs/privacy.md), [security architecture](docs/security-architecture.md), and the [vulnerability reporting policy](SECURITY.md).

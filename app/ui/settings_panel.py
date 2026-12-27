@@ -395,13 +395,18 @@ class SettingsPanel(QFrame):
         models_page = models
         models = settings_group(models)
         window.model_selector.setAccessibleName(ui_text('Mode'))
-        self._row(models, ui_text('Mode'), ui_text('Local or cloud inference'), window.model_selector)
+        self._row(models, ui_text('Mode'), ui_text('Local, cloud or subscription') if window.subscription_link is not None
+                  else ui_text('Local or cloud inference'), window.model_selector)
         window.local_model_row = self._row(models, window.local_model_label,
             ui_text('Choose a local BALOGH SYSTEM WORKS model.'), window.local_model_selector)
         models.addWidget(window.local_model_details)
         window.cloud_model_row = self._row(models, window.cloud_model_label,
             ui_text('Choose your cloud model.'), window.cloud_model_selector)
         models.addWidget(window.cloud_model_details)
+        if window.subscription_link is not None:
+            from app.ui.subscription import SubscriptionPanel
+            window.subscription_panel = SubscriptionPanel(window.subscription_link)
+            models.addWidget(window.subscription_panel)
         cloud_notice = QLabel(ui_text(
             'In Cloud mode, the provider can receive chat context, attachments, tool results and inspection images. Deleting local history does not recall copies sent to providers.'))
         cloud_notice.setObjectName("settingsDescription")

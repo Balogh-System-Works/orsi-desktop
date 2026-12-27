@@ -15,11 +15,25 @@ def restricted_local():
     return setting not in {"", "0", "false"}
 
 
+# Modes that send a request to a provider. A subscription is a recipient of its own, never the Cloud one.
+REMOTE_MODES = ("cloud", "subscription")
+
+
+def is_remote(inference):
+    """Whether requests leave this computer, so its private details must be kept out of them."""
+    return getattr(inference, "mode", None) in REMOTE_MODES
+
+
+def remote_backend(inference):
+    """The provider engine of the selected mode, or None on this computer."""
+    return (getattr(inference, inference.mode, None) or inference) if is_remote(inference) else None
+
+
 def inference_scope(inference):
     """Persist a non-secret recipient identity. Models at one recipient share it."""
-    if getattr(inference, "mode", None) != "cloud":
+    backend = remote_backend(inference)
+    if backend is None:
         return "local"
-    backend = getattr(inference, "cloud", None) or inference
     processing = getattr(backend, "processing_recipient", None)
     if callable(processing):
         bound = _recipient.get()
@@ -43,9 +57,7 @@ def credential_scope(config, activation):
 
 
 def capture_recipient(inference):
-    if getattr(inference, "mode", None) != "cloud":
-        return None
-    backend = getattr(inference, "cloud", None) or inference
+    backend = remote_backend(inference)
     processing = getattr(backend, "processing_recipient", None)
     return (backend, processing()) if callable(processing) else None
 

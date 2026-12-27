@@ -12,6 +12,12 @@ Choose **Mute microphone** in the voice options or task menu to send silence whi
 
 Both versions [cost $0.05 per active audio minute](https://developers.openai.com/api/docs/pricing#live-session-duration), including muted time. The app records the final duration and estimated audio cost separately from chat token costs in session diagnostics. If the connection drops before final usage arrives, the last duration is provisional and no final cost is estimated.
 
+## Live with a ChatGPT subscription
+
+In Subscription mode, Live runs on your ChatGPT plan through Codex. Choose **Live · ChatGPT plan** under **Speech model**. Your plan decides which voice model answers. **Live voice** lists the voices available this way. The sound travels over WebRTC through a hidden page that can't open websites or the microphone. O.R.S.I. records and plays the sound as usual, and delegated work, approvals and screening stay the same. Live counts toward your plan's limits. No price is shown.
+
+Dictation works as well. With **Dictation · ChatGPT plan** selected, the recording is transcribed by a model of your plan that accepts audio. If your plan has none, dictation is unavailable in this mode.
+
 ## Checking a session
 
 Use headphones and a disposable workspace. Put `1200 647` in a file named `counts.txt`. Ask Live to sum the two counts, interrupt a spoken update and confirm the worker continues. Approve any file access in the app. Listen for **1,847** after progress ends. With manual readback enabled, request the excerpt from the task menu. Check mute and unmute, disconnect, reconnect and verify the task does not run twice. Switch workspaces and verify that the previous task is unavailable for readback.

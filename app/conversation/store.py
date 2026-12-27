@@ -212,7 +212,7 @@ class Conversation(BaseModel):
     session_status: Literal["active", "closed"] = "active"
     working_directory: str | None = None
     workspace_context_start: int | None = Field(default=None, ge=0)
-    processing_scope: str | None = Field(default=None, pattern=r"^(local|cloud:[0-9a-f]{64})$")
+    processing_scope: str | None = Field(default=None, pattern=r"^(local|(cloud|subscription):[0-9a-f]{64})$")
     turns: list[TurnRecord] = Field(default_factory=list, max_length=10_000)
     # Presentation/selection calls have usage, but no execution authority or task outcome.
     auxiliary_completions: list[CompletionMetadata] = Field(default_factory=list, max_length=10_000)
@@ -1632,6 +1632,12 @@ class ConversationStore:
             return True
 
     @staticmethod
+    def _provider(scope):
+        """The kind of recipient a conversation belongs to. Older records may not say."""
+        kind = scope.partition(":")[0] if isinstance(scope, str) else None
+        return kind if kind in {"local", "cloud", "subscription"} else None
+
+    @staticmethod
     def _session_summary(document):
         return {"session_id": document.conversation_id,
             "title": document.title or next((" ".join(message.content.split())[:90] or "Attached files"
@@ -1657,6 +1663,7 @@ class ConversationStore:
     def _thread_summary(cls, document):
         last = document.turns[-1] if document.turns else None
         return {**cls._session_summary(document), "named": bool(document.title), "directory": document.working_directory,
+                "provider": cls._provider(document.processing_scope),
                 "empty": not (document.messages or document.turns or document.title),
                 "question": cls._awaits_answer(document.messages, document.workspace_context_start),
                 "activity_at": document.messages[-1].timestamp if document.messages else document.created_at,
@@ -1764,6 +1771,7 @@ class ConversationStore:
         summary["activity_at"] = activity if isinstance(activity, str) else header.updated_at
         directory = value.get("working_directory")
         summary["directory"] = directory if isinstance(directory, str) else None
+        summary["provider"] = cls._provider(value.get("processing_scope"))
         turns = value.get("turns")
         summary["empty"] = not (messages or turns or header.title)
         last = turns[-1] if isinstance(turns, list) and turns else None

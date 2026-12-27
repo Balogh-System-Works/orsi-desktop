@@ -10,6 +10,7 @@ from app.inference.attachments import AttachmentError, has_attachments
 from app.inference.local_images import has_image_inputs
 from app.inference.openai_replay import neutral_messages
 from app.runtime.activity import report_activity
+from app.security.confidentiality import is_remote, remote_backend
 from app.inference.protocol import (
     ModelCapabilityDefinition,
     ModelResponse,
@@ -150,15 +151,16 @@ class LazyInferenceEngine(InferenceEngine):
 
 
 class HybridInferenceEngine(InferenceEngine):
-    """Selects the local or cloud conversational model."""
+    """Selects the local, cloud or subscription conversational model."""
 
     def __init__(self, *, local: InferenceEngine | None,
                  cloud: InferenceEngine | None,
                  default_mode: str = "local", local_error: str | None = None,
                  fallback_to_local: bool = True, model_catalog=None, local_factory=None,
-                 credential_provider=None, connection_id="cloud-chat"):
+                 credential_provider=None, connection_id="cloud-chat", subscription: InferenceEngine | None = None):
         self.local = local
         self.cloud = cloud
+        self.subscription = subscription
         self.credential_provider = credential_provider
         self.connection_id = connection_id
         if credential_provider is not None and cloud is not None:
@@ -189,6 +191,8 @@ class HybridInferenceEngine(InferenceEngine):
             modes.append("local")
         if self.cloud is not None:
             modes.append("cloud")
+        if self.subscription is not None:
+            modes.append("subscription")
         return tuple(modes)
 
     @property
@@ -215,18 +219,22 @@ class HybridInferenceEngine(InferenceEngine):
         return getattr(self._engine_for(self.mode), "supports_native_attachment_tools", False) is True
 
     def set_attachment_store(self, store):
-        setter = getattr(self.cloud, "set_attachment_store", None)
-        if callable(setter):
-            setter(store)
+        self._each_remote("set_attachment_store", store)
+
+    def _each_remote(self, name, *values):
+        for engine in (self.cloud, self.subscription):
+            method = getattr(engine, name, None)
+            if callable(method):
+                method(*values)
 
     @property
     def supports_image_generation(self):
-        return self.mode == "cloud" and getattr(self.cloud, "supports_image_generation", False) is True
+        return getattr(remote_backend(self), "supports_image_generation", False) is True
 
     def generate_images(self, messages):
         if not self.supports_image_generation:
             raise InferenceUnavailable("Switch to Cloud to generate images.")
-        return self._engine_for("cloud").generate_images(messages)
+        return self._engine_for(self.mode).generate_images(messages)
 
     def admit_attachment_inputs(self, references, *, cancellation=None):
         admit = getattr(self._engine_for(self.mode), "admit_attachment_inputs", None)
@@ -259,8 +267,9 @@ class HybridInferenceEngine(InferenceEngine):
         self._refresh_limits(self.local)
 
     def count_image_message_tokens(self, messages):
-        if self.mode == "cloud" and getattr(self.cloud, "supports_native_attachment_tools", False) is True:
-            return self.cloud.count_image_message_tokens(messages)
+        backend = remote_backend(self)
+        if getattr(backend, "supports_native_attachment_tools", False) is True:
+            return backend.count_image_message_tokens(messages)
         if not self.supports_local_image_inputs:
             raise AttachmentError("The selected mode/model cannot account for local images.")
         return self.local.count_image_message_tokens(messages)
@@ -305,20 +314,16 @@ class HybridInferenceEngine(InferenceEngine):
             return getattr(self._engine_for(self._mode), "supports_text_streaming", False) is True
 
     def set_text_observer(self, observer=None):
-        setter = getattr(self.cloud, "set_text_observer", None)
-        if callable(setter):
-            setter(observer)
+        self._each_remote("set_text_observer", observer)
 
     def set_activity_observer(self, observer=None):
-        for engine in (self.local, self.cloud):
+        for engine in (self.local, self.cloud, self.subscription):
             setter = getattr(engine, "set_activity_observer", None)
             if callable(setter):
                 setter(observer)
 
     def set_request_cancellation(self, token=None):
-        setter = getattr(self.cloud, "set_request_cancellation", None)
-        if callable(setter):
-            setter(token)
+        self._each_remote("set_request_cancellation", token)
 
     def restore_thread_mode(self, mode: str) -> None:
         """Select history's adapter during composition, before any requests."""
@@ -342,7 +347,7 @@ class HybridInferenceEngine(InferenceEngine):
                 self.prepare_cloud_credentials()
             else:
                 self.credential_provider.end(self.connection_id)
-        if normalized == "cloud":
+        if normalized != "local":
             unload = getattr(self.local, "unload", None)
             if callable(unload):
                 try:
@@ -394,20 +399,27 @@ class HybridInferenceEngine(InferenceEngine):
     def cloud_model_catalog(self):
         return getattr(self.cloud, "catalog", None)
 
+    @property
+    def remote_model_catalog(self):
+        """The models of the selected provider, if the mode has one."""
+        return getattr(remote_backend(self), "catalog", None)
+
     def select_cloud_model(self, model_id: str) -> None:
+        """Choose a model of the selected Cloud or Subscription provider."""
         with self._lock:
             if self._closed:
                 raise InferenceUnavailable("Inference is closed.")
-            if self._mode != "cloud":
+            if not is_remote(self):
                 raise InferenceUnavailable("Switch to Cloud before choosing a cloud model.")
-            if self.cloud_model_catalog is None:
+            if self.remote_model_catalog is None:
                 raise InferenceUnavailable("Cloud model selection is unavailable.")
-            previous = self.cloud.active_model
-            self.cloud.select_model(model_id)
-            if previous != self.cloud.active_model:
+            backend = self._engine_for(self._mode)
+            previous = backend.active_model
+            backend.select_model(model_id)
+            if previous != backend.active_model:
                 self.context_revision += 1
-            self.context_length = self.cloud.context_length
-            self.max_response_tokens = self.cloud.max_response_tokens
+            self.context_length = backend.context_length
+            self.max_response_tokens = backend.max_response_tokens
         self.record_baseline()
 
     def consume_notice(self) -> str | None:
@@ -419,13 +431,14 @@ class HybridInferenceEngine(InferenceEngine):
         with self._lock:
             if self._closed:
                 raise InferenceUnavailable("Inference is closed.")
-            if self._mode != "cloud":
+            if not is_remote(self):
                 raise InferenceUnavailable("Switch to Cloud before choosing a reasoning level.")
-            if self.cloud_model_catalog is None:
+            catalog = self.remote_model_catalog
+            if catalog is None:
                 raise InferenceUnavailable("Cloud reasoning selection is unavailable.")
-            previous = self.cloud_model_catalog.current_profile.reasoning_effort
-            self.cloud.select_reasoning_effort(effort)
-            if previous != self.cloud_model_catalog.current_profile.reasoning_effort:
+            previous = catalog.current_profile.reasoning_effort
+            self._engine_for(self._mode).select_reasoning_effort(effort)
+            if previous != catalog.current_profile.reasoning_effort:
                 self.context_revision += 1
         self.record_baseline()
 
@@ -433,7 +446,7 @@ class HybridInferenceEngine(InferenceEngine):
         with self._lock:
             if self._closed:
                 return
-            engine = self.local if self._mode == "local" else self.cloud
+            engine = getattr(self, self._mode)
         cancel = getattr(engine, "cancel_current_request", None)
         if callable(cancel):
             cancel()
@@ -449,7 +462,7 @@ class HybridInferenceEngine(InferenceEngine):
                 except Exception:
                     credential_failure = True
             self._closed = True
-            engines = (self.local, self._pending_local, self.cloud)
+            engines = (self.local, self._pending_local, self.cloud, self.subscription)
         for engine in engines:
             close = getattr(engine, "close", None)
             if callable(close):
@@ -519,7 +532,8 @@ class HybridInferenceEngine(InferenceEngine):
         mode = self.mode
         engine = self._engine_for(mode)
         if mode != "cloud":
-            result = engine.respond(neutral_messages(messages))
+            # Only Cloud may fall back to another mode. A subscription never turns into paid or local work.
+            result = engine.respond(neutral_messages(messages) if mode == "local" else messages)
             self._refresh_limits(engine)
             return result
         try:
@@ -555,11 +569,12 @@ class HybridInferenceEngine(InferenceEngine):
         )
         mode = self.mode
         web_turn = any(definition.name.startswith("web.") for definition in definitions)
-        if web_turn and mode != "cloud":
+        if web_turn and mode == "local":
             raise InferenceUnavailable("Web tools require cloud mode; their catalog expired after a mode change.")
         engine = self._engine_for(mode)
         if mode != "cloud":
-            result = engine.respond_with_capabilities(neutral_messages(messages), definitions)
+            result = engine.respond_with_capabilities(
+                neutral_messages(messages) if mode == "local" else messages, definitions)
             self._refresh_limits(engine)
             return result
         try:
@@ -588,8 +603,9 @@ class HybridInferenceEngine(InferenceEngine):
             return result
 
     def contains_cloud_credential(self, value, *, source=False):
-        if self.mode == "cloud" and self.cloud is not None:
-            return self.cloud.contains_cloud_credential(value, source=source)
+        backend = remote_backend(self)
+        if backend is not None and backend is not self:
+            return backend.contains_cloud_credential(value, source=source)
         return super().contains_cloud_credential(value, source=source)
 
     def count_message_tokens(self, messages: list[dict[str, str]]) -> int:
@@ -639,7 +655,7 @@ class HybridInferenceEngine(InferenceEngine):
                 raise InferenceUnavailable("Inference is closed.")
             if self.credential_provider is not None:
                 self.credential_provider.session.require_active()
-            engine = self.local if mode == "local" else self.cloud
+            engine = getattr(self, mode)
             if engine is None:
                 raise InferenceUnavailable(f"The {mode} inference mode is unavailable.")
             return engine

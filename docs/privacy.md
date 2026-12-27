@@ -16,8 +16,19 @@ conversation share a random key, which changes when the app restarts.
 O.R.S.I. sends the Responses request with storage disabled. Provider retention depends
 on the provider and account configuration.
 
+**Subscription mode** sends the same kinds of content to OpenAI under your ChatGPT plan, through
+OpenAI's Codex program on this computer. You sign in on OpenAI's page. Codex keeps that sign-in in
+Windows' credential store or, where that isn't possible, in a file in `state/subscription`. That folder is outside
+of the profile, so it is **not encrypted by the profile** and is not part of its backups. O.R.S.I. doesn't read the sign-in
+and doesn't use the one you may have in Codex itself. Each profile signs in on its own. **Sign out** ends it, and
+deleting the profile signs out and removes the folder. Codex's own tools, history and instructions are off, so O.R.S.I.'s
+approvals still decide what happens. Codex saves a picture it generates to its folder without encryption. O.R.S.I.
+imports the picture and deletes that copy. A recording for dictation is a temporary file there while it is transcribed.
+Leftovers of a crash are removed at the next start. Codex can also log conversation text, so O.R.S.I. blocks its log file. Memory isn't used in this mode. The mode never falls back to Cloud or Local.
+Your plan's own data settings at OpenAI apply.
+
 Switching to Cloud opens a separate conversation. Switching to Local can keep an
-unsent draft in an empty conversation. Changing between Local and Cloud in a
+unsent draft in an empty conversation. Changing between Local, Cloud and Subscription in a
 populated conversation separates its context.
 
 **Memory** in General settings is on by default. Before each request, O.R.S.I.

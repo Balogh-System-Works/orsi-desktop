@@ -19,6 +19,7 @@ from app.capabilities.filesystem_edit_text import EditSourceMismatch
 from app.capabilities.registry import CapabilityLookupError, CapabilityRegistry
 from app.execution.audit import JournaledCapabilityExecutor
 from app.execution.executor import has_external_side_effect
+from app.security.confidentiality import is_remote
 from app.security.host_access import HostAccessPolicy
 from app.security.permissions import (DEFAULT_APPROVAL_TTL_SECONDS, ApprovalManager, ApprovalRecord, ApprovalStatus, AuthorizationCode,
     PermissionAuthorization, PermissionDecision, PermissionEvaluation, PermissionGate, PreparedCapabilityCall,
@@ -135,15 +136,15 @@ class ToolHost:
     @property
     def effective_max_steps(self) -> int | None:
         """Select the per-turn step budget from the active inference mode."""
-        return self.limits.cloud_max_steps if getattr(self.model, "mode", None) == "cloud" else self.limits.max_steps
+        return self.limits.cloud_max_steps if is_remote(self.model) else self.limits.max_steps
 
     @property
     def effective_max_model_requests(self) -> int | None:
-        return self.limits.cloud_max_model_requests if getattr(self.model, "mode", None) == "cloud" else self.limits.max_model_requests
+        return self.limits.cloud_max_model_requests if is_remote(self.model) else self.limits.max_model_requests
 
     @property
     def effective_max_capability_calls(self) -> int | None:
-        return self.limits.cloud_max_capability_calls if getattr(self.model, "mode", None) == "cloud" else self.limits.max_capability_calls
+        return self.limits.cloud_max_capability_calls if is_remote(self.model) else self.limits.max_capability_calls
 
     def purge_terminal_records(self) -> tuple[str, ...]:
         """Apply the journal's explicit privacy retention policy."""

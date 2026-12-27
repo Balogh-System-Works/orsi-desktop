@@ -55,7 +55,7 @@ class SessionHost(QObject):
         self._sent_files = {}
         self._starting = set()
         self._voice = None
-        self._choices = self._saved_choices = None
+        self._saved_choices = {}  # What each provider's new threads start with, and the choices it was read with.
         self._waiting = set()
         self._lock = Lock()
         self._closed = False
@@ -119,49 +119,60 @@ class SessionHost(QObject):
         voice = getattr(window.service, "voice_settings", None)
         chosen = getattr(voice.current, "model", None) if voice else None
         memory = getattr(root, "memory", None)
+        subscription = getattr(getattr(window.service, "inference", None), "subscription", None)
         return {"review_required": bool(window._tool_approval_required),
                 "greeting": window._greeting_message,
                 "image_generation": bool(getattr(window.service, "image_generation_enabled", False)),
-                "memory": None if memory is None else bool(memory.settings.enabled),
+                "memory": None if memory is None or not getattr(window.service, "uses_memory", True) else bool(memory.settings.enabled),
                 "live_models": list(LIVE_MODELS) if voice else [],
                 "live_model": chosen if chosen in LIVE_MODELS else DEFAULT_LIVE_MODEL,
-                "models": self._models(window),
+                "models": self._models(window, "cloud"),
+                **({} if subscription is None else {"subscription_models": self._models(window, "subscription")}),
                 "new_thread": {**self._model(window, new=True),
                                "directory": str(getattr(window.service, "selected_directory", None) or "") or None}}
 
     def _model(self, view, *, new=False):
         """The model of the next message in a view, or in a thread that is opened next."""
-        from app.settings.model_capabilities import model_label
-        inference = view.service.inference
-        mode, catalog = getattr(inference, "mode", None), getattr(inference, "cloud_model_catalog", None)
-        if mode != "cloud" or catalog is None:
+        from app.settings.model_capabilities import profile_label
+        mode = getattr(view.service.inference, "mode", None)
+        catalog = self._catalog(view, mode)
+        if catalog is None:
             return {"mode": mode, "model": view.composer_model_selector.currentText() or None, "model_id": None,
                     "reasoning": None}
-        profile = (self._saved(catalog) if new else catalog).current_profile
-        return {"mode": mode, "model": model_label(profile.id), "model_id": profile.id, "reasoning": profile.reasoning_effort}
+        profile = (self._saved(mode, catalog) if new else catalog).current_profile
+        return {"mode": mode, "model": profile_label(profile), "model_id": profile.id, "reasoning": profile.reasoning_effort}
 
-    def _models(self, view):
-        """The cloud models to choose from, each with its levels and the one it was last used with."""
-        from app.settings.model_capabilities import model_label
-        catalog = getattr(view.service.inference, "cloud_model_catalog", None)
+    @staticmethod
+    def _catalog(view, mode):
+        """The models of one provider in a view. This computer has none to choose from here."""
+        inference = view.service.inference
+        if mode == "subscription":
+            return getattr(getattr(inference, "subscription", None), "catalog", None)
+        return getattr(inference, "cloud_model_catalog", None) if mode == "cloud" else None
+
+    def _models(self, view, mode):
+        """The models of a provider to choose from, each with its levels and the one it was last used with."""
+        from app.settings.model_capabilities import profile_label
+        catalog = self._catalog(view, mode)
         if catalog is None:
             return []
-        efforts = self._saved(catalog).choices[1]
-        return [{"id": profile.id, "name": model_label(profile.id), "efforts": list(profile.supported_reasoning_efforts),
+        efforts = self._saved(mode, catalog).choices[1]
+        return [{"id": profile.id, "name": profile_label(profile), "efforts": list(profile.supported_reasoning_efforts),
                  "reasoning": efforts.get(profile.id, profile.reasoning_effort)} for profile in catalog.profiles]
 
-    def _saved(self, catalog):
+    def _saved(self, mode, catalog):
         """The saved choices, which threads start with. Every change of them goes through a loaded view or choose."""
         now = [(view, other.choices) for view in self._threads.views
-               if (other := getattr(view.service.inference, "cloud_model_catalog", None)) is not None]
-        if self._saved_choices is None or now != self._choices:
+               if (other := self._catalog(view, mode)) is not None]
+        read_with, saved = self._saved_choices.get(mode, (None, None))
+        if saved is None or now != read_with:
             try:
-                self._saved_choices = catalog.reopened()
+                saved = catalog.reopened()
             except (OSError, ValueError) as error:
                 log.warning("The saved model choice could not be read (%s).", type(error).__name__)
-                self._saved_choices = catalog
-            self._choices = now
-        return self._saved_choices
+                saved = catalog
+            self._saved_choices[mode] = now, saved
+        return saved
 
     @staticmethod
     def _activity(view):
@@ -438,6 +449,10 @@ class SessionHost(QObject):
         def find():
             view = self._threads.shared().get(thread_id) or self._threads.owner.window
             inference = view.service.inference
+            if getattr(inference, "mode", None) == "subscription":
+                if not inference.subscription.ready:
+                    raise SessionError("unavailable", "Sign in to the subscription on the computer to use speech.")
+                return inference.subscription.transcribe_voice, capture_recipient(inference.subscription)
             prepare, cloud = getattr(inference, "prepare_cloud_credentials", None), getattr(inference, "cloud", None)
             if callable(prepare) and not getattr(inference, "cloud_has_api_key", False):
                 prepare()
@@ -491,7 +506,7 @@ class SessionHost(QObject):
         self._threads.leave_client_view(call.view, call.loaded)
 
     def choose(self, model, reasoning, *, generation, thread_id=None):
-        """The cloud model and effort for the next message of a thread, and for the threads that are opened next.
+        """The provider's model and effort for the next message of a thread, and for the threads that are opened next.
 
         Like the selectors under the message box of the window. Another connection is only chosen there.
         """
@@ -499,15 +514,17 @@ class SessionHost(QObject):
             self._check_start(generation, thread_id)
             view, window = self._threads.shared().get(thread_id), self._threads.owner.window
             inference = (view or window).service.inference
-            catalog = getattr(inference, "cloud_model_catalog", None)
-            if getattr(inference, "mode", None) != "cloud" or catalog is None:
+            mode = getattr(inference, "mode", None)
+            catalog = self._catalog(view or window, mode)
+            if catalog is None:
                 raise SessionError("unavailable", "Choose a Cloud model on the computer first.")
             profile = next((profile for profile in catalog.profiles if profile.id == model), None)
             if profile is None or reasoning not in profile.supported_reasoning_efforts:
                 raise SessionError("invalid", "This model or effort is not available.")
             if view is not None and (view.thread is not None or view._settings_busy or view._closing):
                 raise SessionError("busy", "This can be changed when the task is done.")
-            saved, self._saved_choices = catalog.reopened(), None
+            saved = catalog.reopened()
+            self._saved_choices.pop(mode, None)
             if view is not None:
                 view.choose_for_client(model, reasoning)
             # The view saves only what is new to it, and not the levels that other threads chose for their models.

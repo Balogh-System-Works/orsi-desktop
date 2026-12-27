@@ -6,7 +6,8 @@ from typing import Literal
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from app.ui.ptt_shortcut import ptt_shortcut
-from app.voice.models import DEFAULT_LIVE_VOICE, ENGLISH_PACK, GPT_TRANSCRIBE, LIVE_MODELS, LIVE_VOICES, PACKS
+from app.voice.models import (DEFAULT_LIVE_VOICE, DEFAULT_SUBSCRIPTION_VOICE, ENGLISH_PACK, GPT_TRANSCRIBE, LIVE_MODELS,
+                              LIVE_VOICES, PACKS, SUBSCRIPTION_VOICES)
 
 
 class VoicePreferences(BaseModel):
@@ -14,6 +15,7 @@ class VoicePreferences(BaseModel):
     version: Literal[2] = 2
     model: str = ENGLISH_PACK
     live_voice: str = DEFAULT_LIVE_VOICE
+    subscription_voice: str = DEFAULT_SUBSCRIPTION_VOICE
     live_answer_readback: bool = Field(
         default=True, validation_alias=AliasChoices("live_answer_readback", "live_numeric_readback"))
     push_to_talk_shortcut: str = Field(default="Space", max_length=80)
@@ -37,6 +39,13 @@ class VoicePreferences(BaseModel):
     @classmethod
     def known_live_voice(cls, value):
         if value not in LIVE_VOICES:
+            raise ValueError("Choose an available Live voice.")
+        return value
+
+    @field_validator("subscription_voice")
+    @classmethod
+    def known_subscription_voice(cls, value):
+        if value not in SUBSCRIPTION_VOICES:
             raise ValueError("Choose an available Live voice.")
         return value
 
@@ -122,6 +131,8 @@ class VoiceSettings:
             proposed = VoicePreferences.model_validate({**self._current.model_dump(), **changes})
             if self._store is not None:
                 exclude = {"live_voice"} if proposed.live_voice == DEFAULT_LIVE_VOICE else set()
+                if proposed.subscription_voice == DEFAULT_SUBSCRIPTION_VOICE:
+                    exclude.add("subscription_voice")
                 if proposed.live_answer_readback:
                     exclude.add("live_answer_readback")
                 self._store.save(proposed.model_dump(mode="json", exclude=exclude))

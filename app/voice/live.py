@@ -101,8 +101,18 @@ def start_event(model=DEFAULT_LIVE_MODEL, *, voice=DEFAULT_LIVE_VOICE, personali
         raise ValueError("Choose a supported GPT-Live model.")
     if voice not in LIVE_VOICES:
         raise ValueError("Choose an available Live voice.")
+    instructions = live_instructions(personality=personality, language_code=language_code, worker_label=worker_label,
+                                     spawn=model == "gpt-live-1")
+    return {"type": "session.start", "session": {
+        "model": model, "instructions": instructions,
+        "audio": {"format": {"type": "audio/pcm", "rate": PCM_RATE}, "output": {"voice": voice}},
+        "delegation": {"type": "client", "acknowledgement_delay_ms": 800},
+    }}
+
+
+def live_instructions(*, personality=None, language_code="auto", worker_label=None, spawn=False):
     instructions = CORE_BEHAVIOR + "\n\n" + _INSTRUCTIONS
-    if model == "gpt-live-1":
+    if spawn:
         instructions = instructions.replace("Delegate to the backend", "Generate <|SpawnThinking|>")
     selected = get_personality(DEFAULT_PERSONALITY_ID) if personality is None else personality
     instructions = with_personality(instructions, selected)
@@ -113,11 +123,21 @@ def start_event(model=DEFAULT_LIVE_MODEL, *, voice=DEFAULT_LIVE_VOICE, personali
         instructions += "\n\n" + _HUNGARIAN_PRONUNCIATION
     if worker_label:
         instructions += "\n\n" + json.dumps({"selected_worker_model": worker_label})
-    return {"type": "session.start", "session": {
-        "model": model, "instructions": instructions,
-        "audio": {"format": {"type": "audio/pcm", "rate": PCM_RATE}, "output": {"voice": voice}},
-        "delegation": {"type": "client", "acknowledgement_delay_ms": 800},
-    }}
+    return instructions
+
+
+def screen_commentary(text, *, active_key="", omit_blocked=False):
+    """Text for the Live recipient, without credentials and local paths. A notice or nothing if that is impossible."""
+    try:
+        if not contains_credential(text, active_key=active_key, exact_substring=True, commentary=True):
+            projected = ToolResultPaths().commentary(text)
+            if projected == text or not contains_credential(
+                    projected, active_key=active_key, exact_substring=True, commentary=True):
+                return projected
+    except RecursionError:
+        pass
+    notice = "See chat for details."
+    return "" if omit_blocked or (active_key and active_key in notice) else notice
 
 
 def _provider_error(code):
@@ -200,16 +220,7 @@ class LiveConnection(QObject):
         """Minimize text for the Live recipient before preview and dispatch."""
         if not self._active_key:
             return ""
-        try:
-            if not contains_credential(text, active_key=self._active_key, exact_substring=True, commentary=True):
-                projected = ToolResultPaths().commentary(text)
-                if projected == text or not contains_credential(
-                        projected, active_key=self._active_key, exact_substring=True, commentary=True):
-                    return projected
-        except RecursionError:
-            pass
-        notice = "See chat for details."
-        return "" if omit_blocked or self._active_key in notice else notice
+        return screen_commentary(text, active_key=self._active_key, omit_blocked=omit_blocked)
 
     def update(self, text, delegation_id=None, *, speak=False):
         if not self.ready or self._closing:

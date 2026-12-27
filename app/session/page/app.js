@@ -727,7 +727,7 @@ function choices() {
     ["O.R.S.I.", [["Actions", settings.review_required ? "Ask before each one" : "Automatic"], ["Memory", onOff(settings.memory)],
                   ["Image generation", onOff(settings.image_generation)]]],
     [thread ? "This thread" : "New threads", [["Model", values.model], ["Effort", effort(values.reasoning)],
-      ["Runs on", { cloud: "Cloud", local: "This computer" }[values.mode]], ["Folder", values.directory || "None"]]]];
+      ["Runs on", { cloud: "Cloud", subscription: "Subscription", local: "This computer" }[values.mode]], ["Folder", values.directory || "None"]]]];
   $("choices").replaceChildren(...groups.flatMap(([title, list]) => {
     const table = make("dl");
     for (const [name, value] of list) {
@@ -819,10 +819,11 @@ let wanted = null, choosing = null, sliding = null, picking = null;
 // What applies to the open thread. One that isn't loaded on the computer starts with the saved choice.
 function chosen() {
   const thread = threads.get(open), { mode, model, model_id, reasoning } = thread && thread.model ? thread : settings.new_thread || {};
-  const found = wanted && wanted.place === open && (settings.models || []).find(item => item.id === wanted.model_id);
+  const found = wanted && wanted.place === open && offered(mode).find(item => item.id === wanted.model_id);
   return found ? { mode, model: found.name, model_id: found.id, reasoning: wanted.reasoning } : { mode, model, model_id, reasoning };
 }
-const levels = value => ((settings.models || []).find(item => item.id === value.model_id) || {}).efforts || [];
+const offered = mode => (mode === "subscription" ? settings.subscription_models : settings.models) || [];
+const levels = value => (offered(value.mode).find(item => item.id === value.model_id) || {}).efforts || [];
 
 function choose(model_id, reasoning) {
   const now = chosen();
@@ -839,10 +840,11 @@ async function tellChoice() {
     const next = wanted, { place, model_id, reasoning } = next, thread_id = threads.has(place) ? place : undefined;
     try {
       await call("/api/model", { generation, model: model_id, reasoning, thread_id });
-      const found = (settings.models || []).find(item => item.id === model_id), thread = threads.get(place);
+      const thread = threads.get(place), mode = (thread && thread.model ? thread : settings.new_thread || {}).mode;
+      const found = offered(mode).find(item => item.id === model_id);
       if (found) {
         found.reasoning = reasoning;
-        for (const row of [settings.new_thread, thread && thread.model ? thread : null]) if (row && row.mode === "cloud")
+        for (const row of [settings.new_thread, thread && thread.model ? thread : null]) if (row && row.mode === mode)
           Object.assign(row, { model: found.name, model_id, reasoning });
       }
     } catch (error) { wanted = null; throw error; }
@@ -861,7 +863,7 @@ function openPicker(visible, list = false) {
 }
 
 function picker() {
-  const now = chosen(), run = (threads.get(open) || {}).run, efforts = levels(now), able = now.mode === "cloud" && !!efforts.length && !run;
+  const now = chosen(), run = (threads.get(open) || {}).run, efforts = levels(now), able = now.mode !== "local" && !!efforts.length && !run;
   if (picking && (!able || picking.place !== open || $("composer").hidden || $("pick").hidden)) picking = sliding = null;
   const name = (now.model || "").replace(/^GPT-/, ""), at = sliding === null ? efforts.indexOf(now.reasoning) : sliding;
   for (const id of ["pick", "pick-model"]) {
@@ -887,7 +889,7 @@ function picker() {
   $("level").max = efforts.length - 1;
   if (Number($("level").value) !== at) $("level").value = at;
   $("level").setAttribute("aria-valuetext", effort(efforts[at]));
-  const list = settings.models || [], drawing = JSON.stringify([list.map(item => [item.id, item.name]), now.model_id]);
+  const list = offered(now.mode), drawing = JSON.stringify([list.map(item => [item.id, item.name]), now.model_id]);
   if ($("models").dataset.drawn === drawing) return;
   $("models").dataset.drawn = drawing;
   $("models").replaceChildren(...list.map(item => {
@@ -895,7 +897,7 @@ function picker() {
     button.type = "button";
     if (item.id === now.model_id) { button.setAttribute("aria-current", "true"); button.append(icon("check")); }
     button.addEventListener("click", () => {
-      choose(item.id, (settings.models.find(other => other.id === item.id) || item).reasoning);
+      choose(item.id, (offered(now.mode).find(other => other.id === item.id) || item).reasoning);
       openPicker(true);
     });
     row.append(button);
@@ -1353,7 +1355,9 @@ function voice() {
     $("mute").setAttribute("aria-pressed", String(!talking.muted));
     $("mute").replaceChildren(icon(talking.muted ? "muted" : "mic"));
   }
-  const models = settings.live_models || [], choice = liveModel();
+  const spoken = threads.get(talking.from), plan = (spoken && spoken.model ? spoken : settings.new_thread || {}).mode === "subscription";
+  const models = plan ? [] : settings.live_models || [], choice = liveModel();  // A plan answers with its own voice model.
+  $("live-model").hidden = plan;
   if ($("live-model").children.length !== models.length) $("live-model").replaceChildren(...models.map(model => {
     const option = make("option", "", model.replace("gpt-live", "GPT-Live"));
     option.value = model;

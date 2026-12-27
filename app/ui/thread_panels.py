@@ -11,7 +11,10 @@ from PySide6.QtWidgets import (QFrame, QLabel, QListWidget, QListWidgetItem, QPu
                                QStyledItemDelegate, QStyle, QToolTip)
 
 from app.ui.backdrop_blur import gaussian_backdrop
+from app.ui.localization import ui_text
+from app.ui.model_picker import PROVIDERS, provider_icon
 from app.ui.observability import UNKNOWN
+from app.ui.subscription import UsageRow
 from app.ui.theme_runtime import apply_theme_style, theme_icon, theme_color
 
 
@@ -85,15 +88,27 @@ class ThreadRow(NamedTuple):
     elapsed: int | None = None  # Final run time while a stopped thread is unopened or asks a question.
     unfinished: bool = False  # The user has not finished this thread.
     temporary: bool = False  # It is never saved.
+    provider: str | None = None  # Who answers in it, where that is known.
 
     @property
     def can_finish(self):
         """Whether the row shows the Finish button. Pinned and temporary threads use the menu."""
         return self.unfinished and not self.temporary and not self.active and not self.pinned and self.status != "Draft"
 
+    @property
+    def shows_provider(self):
+        """Finished threads stay plain."""
+        return self.provider in PROVIDERS and (self.active or self.unfinished)
+
 
 def finish_area(rect):
-    return QRect(rect.right() - 25, rect.center().y() - 12, 24, 24)
+    """On the title line, above the provider."""
+    return QRect(rect.right() - 25, rect.top() + 2, 24, 24)
+
+
+def provider_area(rect):
+    """The lower right corner, whatever the thread is doing."""
+    return QRect(rect.right() - 19, rect.top() + 27, 14, 14)
 
 
 def duration(seconds):
@@ -135,6 +150,10 @@ def paint_check(painter, area, hovered):
 
 class ThreadDelegate(QStyledItemDelegate):
     pointer = None  # Mouse position over the list, for the Finish button's highlight.
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.logos = {}  # A running thread is drawn every second.
 
     def paint(self, painter, option, index):
         painter.save()
@@ -189,21 +208,31 @@ class ThreadDelegate(QStyledItemDelegate):
         if row.temporary:
             text = "Temporary · " + text
         if row.pinned:
-            paint_pin(painter, QPointF(rect.right() - 13, rect.center().y()))
+            paint_pin(painter, QRectF(finish_area(rect)).center())
         elif row.can_finish:
             button_area = finish_area(rect)
             paint_check(painter, button_area, self.pointer is not None and button_area.contains(self.pointer))
-        area = rect.adjusted(22 if indent else 5, 0, -28 if row.pinned or row.can_finish else -5, 0)
+        area = rect.adjusted(22 if indent else 5, 0, -5, 0)
+        below = area.adjusted(1, 24, 0, -2)
+        if row.shows_provider:
+            place = provider_area(rect)
+            key = row.provider, ink.name()
+            if key not in self.logos:
+                self.logos[key] = provider_icon(option.widget, row.provider, place.width(), ink)
+            painter.setOpacity(0.8)
+            self.logos[key].paint(painter, place)
+            painter.setOpacity(1)
+            below.setRight(place.left() - 6)
         font.setPixelSize(15)
         font.setWeight(QFont.Weight.DemiBold if indent or row.unread else QFont.Weight.Normal)
         painter.setFont(font)
-        draw(row.title, area.adjusted(0, 0, 0, -20))
+        draw(row.title, area.adjusted(0, 0, -23 if row.pinned or row.can_finish else 0, -20))
         font.setPixelSize(11)
         font.setWeight(QFont.Weight.Normal)
         painter.setFont(font)
         if status in {"Awaiting approval", "Failed", "Interrupted"}:
             painter.setPen(theme_color(option.widget, "#ffbf78"))
-        draw(("●  " if row.unread and row.active else "") + text, area.adjusted(1, 24, 0, -2))
+        draw(("●  " if row.unread and row.active else "") + text, below)
         painter.restore()
 
 
@@ -469,7 +498,8 @@ class Navigation(QFrame):
                     item.setData(Qt.ItemDataRole.AccessibleTextRole,
                                  title + ", " + row.status + (", Pinned" if row.pinned else ""))
                     item.setSizeHint(QSize(180, 46))
-                    item.setToolTip("<qt>" + escape(title) + ("<br>" + escape(directory) if directory else "") + "</qt>")
+                    item.setToolTip("<qt>" + escape(title) + ("<br>" + escape(directory) if directory else "")
+                                    + ("<br>" + escape(ui_text(PROVIDERS[row.provider][0])) if row.shows_provider else "") + "</qt>")
                     if identity == current:
                         self.items.setCurrentItem(item)
         if self.running:
@@ -487,13 +517,16 @@ class Navigation(QFrame):
             self.moved.update((key, now) for key, top in self._tops().items() if tops.get(key) != top)
 
 
+_INSPECTOR_HEIGHT = 342
+
+
 class Inspector(QFrame):
     def __init__(self, parent, hide, refresh):
         super().__init__(parent)
         self.setObjectName("rail")
         self.setAccessibleName("Inspector")
         self.setFixedWidth(278)
-        self.setMaximumHeight(342)
+        self.setMaximumHeight(_INSPECTOR_HEIGHT)
         self._glass = None
         panel = QVBoxLayout(self)
         panel.setContentsMargins(19, 56, 30, 14)
@@ -530,6 +563,22 @@ class Inspector(QFrame):
         sources.setWordWrap(True)
         layout.addWidget(sources)
         layout.addStretch()
+
+        # Outside the scrolled part, so it stays in view.
+        self.plan = QWidget()
+        plan = QVBoxLayout(self.plan)
+        plan.setContentsMargins(1, 2, 5, 4)
+        plan.setSpacing(7)
+        line = QFrame()
+        line.setObjectName("line")
+        line.setFixedHeight(1)
+        plan.addWidget(line)
+        plan.addWidget(label("PLAN USAGE", "section"))
+        self.plan_rows = [UsageRow(role="caption", short=True) for _ in range(2)]
+        for row in self.plan_rows:
+            plan.addWidget(row)
+        self.plan.hide()
+        panel.addWidget(self.plan)
 
         actions = QHBoxLayout()
         self.refresh = button("Refresh inspector", "Refresh readings and sources")
@@ -571,6 +620,21 @@ class Inspector(QFrame):
             painter.setClipPath(shape)
             painter.drawPixmap(card, glass, QRectF(glass.rect()))
             painter.fillPath(shape, tint)
+
+    def show_plan(self, windows):
+        """What is used of the subscription. Without one, the card keeps its size and content."""
+        for index, row in enumerate(self.plan_rows):
+            row.setVisible(index < len(windows))
+            if index < len(windows):
+                row.show_window(windows[index])
+        self.plan.setVisible(bool(windows))
+        height = _INSPECTOR_HEIGHT
+        if windows:
+            for text in self.plan.findChildren(QLabel):
+                text.ensurePolished()
+            self.plan.layout().activate()
+            height += self.plan.sizeHint().height() + self.layout().spacing()
+        self.setMaximumHeight(height)
 
     def show_values(self, values):
         for key, text in values.items():

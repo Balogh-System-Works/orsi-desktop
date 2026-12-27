@@ -155,6 +155,13 @@ def build_application(
         # tools need no local server and keep their separate capability runtime.
         agent_config = AgentFeatureConfig()
         agent_config_error = _AGENT_STARTUP_ERROR
+    subscription_engine = None
+    if not local_restriction:
+        try:
+            subscription_engine = _subscription_engine(state, profile_session, thread_of,
+                                                       image_settings=getattr(cloud_engine, "image_settings", None))
+        except Exception:
+            log.exception("Subscription inference could not be configured.")
     local_engine = None
     local_error = None
     model_catalog = None
@@ -216,6 +223,7 @@ def build_application(
         inference = HybridInferenceEngine(
             local=local_engine,
             cloud=cloud_engine,
+            subscription=subscription_engine,
             default_mode=cloud_config.default_mode if cloud_config else "local",
             local_error=local_error,
             fallback_to_local=cloud_config.fallback_to_local if cloud_config else False,
@@ -329,7 +337,7 @@ def build_application(
             if thread_of is None:
                 skill_registry.discover()
             if thread_id is not None and store.has_processing_history:
-                mode = "cloud" if (store.processing_scope or "").startswith("cloud:") else "local"
+                mode = (store.processing_scope or "local").partition(":")[0]
                 if mode != inference.mode and mode in inference.available_modes:
                     # Selecting history must never start a connection or prompt
                     # for credentials. Submission still validates the recipient.
@@ -439,6 +447,19 @@ def build_application(
             service.workstation_child = thread_of is not None
     host = {"hostname": socket.gethostname() or "Windows PC"}
     return service, host, startup_error, inference
+
+
+def _subscription_engine(state, profile_session, thread_of, *, image_settings):
+    """Every thread has its own engine. The Codex program and the sign-in behind them are shared."""
+    from app.subscription.codex_account import CodexAccount
+    from app.subscription.codex_engine import CodexInferenceEngine
+    from app.subscription.codex_install import home_of
+    selection = JsonStore(state / "subscription_selection_v1.json")
+    if thread_of is not None:
+        shared = getattr(thread_of.inference, "subscription", None)
+        return CodexInferenceEngine(shared.account, selection=selection, image_settings=image_settings) if shared else None
+    home = home_of(profile_session._vault.root if profile_session is not None else None)
+    return CodexInferenceEngine(CodexAccount(home), selection=selection, image_settings=image_settings, owns_account=True)
 
 
 _AGENT_STARTUP_ERROR = (

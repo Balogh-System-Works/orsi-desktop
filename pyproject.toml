@@ -52,5 +52,6 @@ include = ["app*"]
 
 [tool.setuptools.package-data]
 "app.session" = ["page/*"]
+"app.voice" = ["codex_live.html"]
 "app.conversation" = ["personalities/*.md", "personalities/*.txt"]
 "app.ui" = ["assets/sounds/*.ogg", "assets/*.svg", "assets/*.png", "assets/*.ico", "assets/fonts/*", "assets/themes/*/*.json", "assets/themes/*/*.png", "assets/themes/*/*.md", "assets/themes/*/fonts/*", "assets/themes/*/icons/*", "translations/*.qm", "translations/*.ts"]

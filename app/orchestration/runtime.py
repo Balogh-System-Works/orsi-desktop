@@ -34,6 +34,7 @@ from app.runtime.activity import report_activity
 from app.settings.agent_limits import MAX_OUTPUT_REPAIRS, MAX_PROVIDER_REPAIRS
 from app.runtime.semantic_progress import NarrativeItem, OperationKind
 from app.runtime.cancellation import CancellationSource, CancellationToken, LinkedCancellationToken, TaskCancelled
+from app.security.confidentiality import is_remote, remote_backend
 from app.security.host_access import HostReadScope
 from app.orchestration.store import RunStore, RunStateUnavailable, UnresolvedToolWork, command_identity
 from app.orchestration.provider_turn import ProviderTurn, ProviderTurnFailure
@@ -315,7 +316,7 @@ class AgentRuntime(ToolHost):
                 guidance += " Record each visual assessment with project.assess using the delivered image ID."
         locations = self._host_environment
         tool_paths = None
-        if getattr(self.model, "mode", None) == "cloud":
+        if is_remote(self.model):
             from app.security.tool_result_paths import ToolResultPaths
             tool_paths = ToolResultPaths(session_id)
             tool_paths.retire_prior_recall(transcript)
@@ -589,7 +590,7 @@ class AgentRuntime(ToolHost):
 
         def recover_provider_reply(reason):
             nonlocal transport_retry_used, reconnect_attempts, context_retry_used, force_context_compaction
-            if token.is_cancelled or getattr(self.model, "mode", None) != "cloud":
+            if token.is_cancelled or not is_remote(self.model):
                 return False
             if reason in _REPLY_TRANSPORT_LOSSES and not transport_retry_used and attempts.can_retry:
                 transport_retry_used = True
@@ -882,7 +883,11 @@ class AgentRuntime(ToolHost):
                     if status == AgentRunStatus.MODEL_UNAVAILABLE and reply_loss in _REPLY_CONTEXT_REJECTIONS:
                         return result(AgentRunStatus.CONTEXT_LIMIT,
                             "The provider rejected the context size. Settled results are preserved.", partial_text=error.partial_text)
-                    message = _CLOUD_PERMISSION_MESSAGES.get(error.provider_code) if status == AgentRunStatus.MODEL_UNAVAILABLE else None
+                    message = None
+                    if status == AgentRunStatus.MODEL_UNAVAILABLE:
+                        explain = getattr(remote_backend(self.model), "explain_failure", None)
+                        message = (explain(error.provider_code) if callable(explain)
+                                   else _CLOUD_PERMISSION_MESSAGES.get(error.provider_code))
                     if message is None:
                         message = f"The model request stopped: {error.provider_code or error.reason}. Settled tool results are preserved."
                     elif settled:
@@ -894,7 +899,7 @@ class AgentRuntime(ToolHost):
                 if bounded_level:
                     completion = completion.model_copy(update={"recovery_level": bounded_level})
                 if (compactor is not None and not text_fallback and not completion.incomplete
-                        and getattr(self.model, "mode", None) == "cloud"
+                        and is_remote(self.model)
                         and schema_key == window_identity(self.model)
                         and not has_attachments(transcript) and not has_image_inputs(transcript)):
                     reply_input = reported_input_tokens(completion.usage)
@@ -942,7 +947,7 @@ class AgentRuntime(ToolHost):
                     provider_interrupted = (completion.finish_reason == "error"
                                             and completion.failure_reason == "provider_unavailable")
                     repairable = (
-                        getattr(self.model, "mode", None) == "cloud"
+                        is_remote(self.model)
                         and (output_cutoff or provider_interrupted)
                         and completion.request_phase == "reply"
                         and completion.observed_function_call is True
@@ -1082,7 +1087,7 @@ class AgentRuntime(ToolHost):
                 consecutive_format_failures = 0
                 edit_calls = tuple(call for call in operations
                                    if call.capability == "filesystem.edit_text")
-                edit_batch = getattr(self.model, "mode", None) == "cloud" and len(edit_calls) > 1
+                edit_batch = is_remote(self.model) and len(edit_calls) > 1
                 if edit_batch:
                     paths = [call.arguments.get("path") for call in edit_calls]
                     reason = None
@@ -1389,7 +1394,7 @@ class AgentRuntime(ToolHost):
         return parsed.model_copy(update={"completion": response.completion})
 
     def _can_parallelize_web(self, calls, advertised):
-        if (len(calls) < 2 or getattr(self.model, "mode", None) != "cloud"
+        if (len(calls) < 2 or not is_remote(self.model)
                 or (self.tool_approval_required and self._approval_requester is None)):
             return False
         names = {call.capability for call in calls}

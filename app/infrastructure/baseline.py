@@ -74,6 +74,8 @@ class BaselineRecorder:
                                  "reasoning_effort": cloud_profile.reasoning_effort,
                                  "temperature": cloud_profile.temperature,
                                  "qualified": cloud_profile.qualified} if cloud_profile is not None else None),
+                **({"subscription_model": inference.remote_model_catalog.current_id}
+                   if inference.mode == "subscription" else {}),
                 "active_limits": {"context_length": inference.context_length,
                                   "max_response_tokens": inference.max_response_tokens},
             }

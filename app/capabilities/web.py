@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.capabilities.contracts import (Capability, CapabilityErrorCode as Code,
     CapabilityExecutionError as Error, ExecutionIsolation, PermissionClass)
 from app.runtime.owned_process import start_owned_process
-from app.security.confidentiality import restricted_local
+from app.security.confidentiality import is_remote, restricted_local
 from app.web.network import WebError, public_read_url
 from app.web.worker import SEARCH_TIMEOUT, SEARCH_URL
 
@@ -196,11 +196,11 @@ class WebAccess:
 
     @property
     def available(self):
-        return not restricted_local() and self.settings.enabled and getattr(self.inference, "mode", None) == "cloud"
+        return not restricted_local() and self.settings.enabled and is_remote(self.inference)
 
     def execute(self, operation, arguments, context):
         if not self.available:
-            raise Error(Code.DISABLED_CAPABILITY, "Web search is enabled only for cloud mode.")
+            raise Error(Code.DISABLED_CAPABILITY, "Web search is enabled only for cloud mode and subscriptions.")
         context.cancellation.raise_if_cancelled()
         _, identity = research_approval(operation, arguments)
         if not context.explicit_approval or context.authorized_resource_identity != identity:
