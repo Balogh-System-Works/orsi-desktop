@@ -27,35 +27,74 @@ class Capture extends AudioWorkletProcessor {
   }
 }
 
-// What O.R.S.I. says. A short buffer covers the uneven pace of a network.
+// What O.R.S.I. says. A buffer covers the uneven pace of a network. It arrives as it is spoken, so a buffer that ran
+// empty stays short, and one that filled up after a stall stays late. Both are corrected where nothing is heard.
+const LEAST = .3, MOST = .8, SPARE = .1, SOON = .12, QUIET = .004, PAUSE = .04;  // Seconds, and the loudness of a pause.
+
 class Playback extends AudioWorkletProcessor {
   constructor({ processorOptions: { rate } }) {
     super();
-    this.step = rate / sampleRate; this.enough = rate * .12; this.patience = sampleRate * .2;
-    this.chunks = []; this.stored = 0; this.at = 0; this.phase = 0; this.waited = 0; this.playing = false;
+    this.rate = rate; this.step = rate / sampleRate; this.goal = LEAST;
+    this.chunks = []; this.waited = 0; this.steady = 0;
+    this.came = 0; this.pace = this.since = null; this.worst = 0;
     this.last = this.next = 0; this.sum = 0; this.count = 0; this.loud = false;
+    this.clear();
     this.port.onmessage = ({ data }) => {
-      if (data === null) { this.chunks = []; this.stored = this.at = 0; this.playing = false; }
-      else if (data.length) { this.chunks.push(data); this.stored += data.length; }
+      if (data === null) this.clear();
+      else if (data.length) { this.chunks.push(data); this.stored += data.length; this.watch(data.length / rate); }
     };
   }
+
+  // How late sound comes compared with its usual pace. A held up network catches up again, and that is how much
+  // the buffer has to cover. When she just stopped talking nothing catches up, and a new pace begins.
+  watch(seconds) {
+    this.came += seconds;
+    const at = currentTime - this.came;
+    if (this.pace === null || at < this.pace) this.pace = at;
+    const late = at - this.pace;
+    if (late < .05) {
+      if (this.worst) { this.goal = Math.max(this.goal, Math.min(MOST, this.worst + seconds + .02)); this.steady = 0; }
+      this.worst = 0; this.since = null;
+      return;
+    }
+    if (this.since === null) this.since = currentTime;
+    this.worst = Math.max(this.worst, late);
+    if (late > 5 || currentTime - this.since > 2) { this.pace = at; this.worst = 0; this.since = null; }
+  }
+
+  clear() { this.chunks = []; this.stored = this.at = this.phase = this.quiet = 0; this.playing = false; this.enough = this.goal; }
 
   sample() {
     const chunk = this.chunks[0], value = chunk[this.at++] / 32768;
     this.stored--;
     if (this.at === chunk.length) { this.chunks.shift(); this.at = 0; }
+    this.quiet = Math.abs(value) < QUIET ? this.quiet + 1 : 0;
     return value;
+  }
+
+  // The next sample to play, or null while the buffer fills.
+  advance() {
+    const paused = () => this.quiet > PAUSE * this.rate;
+    while (paused() && this.stored > (this.goal + SPARE) * this.rate) this.sample();
+    if (paused() && this.stored < (this.goal - SPARE) * this.rate) { this.playing = false; this.enough = this.goal; return null; }
+    if (this.stored) return this.sample();
+    // In the middle of a word it goes on soon. The next pause fills the buffer.
+    this.playing = false; this.enough = paused() ? this.goal : SOON;
+    return null;
   }
 
   process(_, [[output]]) {
     if (!this.playing && this.stored) {
       this.waited += output.length;
-      if (this.stored >= this.enough || this.waited > this.patience) { this.playing = true; this.waited = 0; }
+      // The end of a sentence can be shorter than the buffer.
+      if (this.stored >= this.enough * this.rate || this.waited > (this.enough + SPARE) * sampleRate) { this.playing = true; this.waited = this.quiet = 0; }
     }
+    if (this.playing && (this.steady += output.length) > 30 * sampleRate) { this.steady = 0; this.goal = Math.max(LEAST, this.goal - .05); }
     for (let index = 0; index < output.length; index++) {
       for (this.phase += this.playing ? this.step : 0; this.playing && this.phase >= 1; this.phase -= 1) {
-        if (!this.stored) { this.playing = false; this.phase = 0; break; }
-        this.last = this.next; this.next = this.sample();
+        const value = this.advance();
+        if (value === null) { this.phase = 0; break; }
+        this.last = this.next; this.next = value;
       }
       if (!this.playing) this.last = this.next *= .98;  // Fades instead of clicking.
       output[index] = this.last + (this.next - this.last) * this.phase;

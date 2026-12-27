@@ -12,7 +12,7 @@ const Voice = (() => {
   async function open({ rate, heard, lost, played }) {
     if (!navigator.mediaDevices || !window.AudioWorkletNode)
       throw new Error("Voice needs a current browser and the secure address of O.R.S.I. (https).");
-    const context = new AudioContext({ latencyHint: "interactive" });
+    const context = new AudioContext({ latencyHint: played ? "balanced" : "interactive" });
     let stream = null, closed = false;
     const close = () => {
       if (closed) return;
@@ -78,59 +78,69 @@ const Voice = (() => {
     return ratio;
   }
 
-  // The window's orb: a round view into the dotted waves of the website. It is much larger here, so it has
-  // more and finer dots instead of enlarged ones.
-  const WIDTH = 1440, HEIGHT = 504, LENS = 136 * .85, LINES = 7, FINE = 4, STEP = 3.2;
-  const PALETTE = [[70, 102, 150], [112, 158, 208], [226, 232, 244]];
+  // The window's orb, app/ui/voice_orb.py: the same lines, colors and motion. It is larger here, so every step
+  // between two of its dots is drawn as FINE smaller and thinner ones instead of enlarging them.
+  const WIDTH = 1440, HEIGHT = 504, LENS = 136 * .85, LINES = 7, FINE = 3, THIN = 1.8, OPACITY = .82, SHADES = 12;
+  const PALETTE = [[36, 50, 71], [59, 86, 117], [228, 229, 235]];
 
-  function height(x, line, layer, seconds, loud) {
+  function height(x, line, layer, seconds) {
     const phase = layer * 1.31, speed = 1 + layer * .13, base = (line + .5 + layer * .19) / LINES * HEIGHT, wave = line + layer * LINES;
-    const dx = x / WIDTH, dy = base / HEIGHT - .5, influence = Math.exp(-(dx * dx * 11 + dy * dy * 22));
-    return base - HEIGHT / 2 + Math.sin((x + WIDTH / 2) * .009 + seconds * .28 * speed + wave * .31 + phase) * (2.1 + layer * .45)
-      + Math.sin((x + WIDTH / 2) * .016 - seconds * .2 * speed + wave * .47 + phase) * influence * (29 + layer * 4) * (1 + loud * .35);
+    const dx = x / WIDTH - .5, dy = base / HEIGHT - .5, influence = Math.exp(-(dx * dx * 11 + dy * dy * 22));
+    return base + Math.sin(x * .009 + seconds * .28 * speed + wave * .31 + phase) * (2.1 + layer * .45)
+      + Math.sin(x * .016 - seconds * .2 * speed + wave * .47 + phase) * influence * (29 + layer * 4);
   }
 
   function paint(canvas, seconds, loud) {
     sharp(canvas);
-    const draw = canvas.getContext("2d"), radius = canvas.width / 2;
+    const draw = canvas.getContext("2d"), radius = canvas.width / 2, scale = radius / LENS;
     if (radius <= 0) return;
-    const pixel = canvas.width / canvas.clientWidth, scale = radius / LENS;
     draw.setTransform(1, 0, 0, 1, 0, 0);
     draw.clearRect(0, 0, canvas.width, canvas.height);
     draw.translate(radius, radius);
-    const inside = draw.createRadialGradient(0, -radius * .25, 0, 0, 0, radius);
-    inside.addColorStop(0, "#101a2e"); inside.addColorStop(.7, "#080d19"); inside.addColorStop(1, "#050912");
-    draw.fillStyle = inside;
-    draw.beginPath(); draw.arc(0, 0, radius - pixel, 0, 2 * Math.PI); draw.fill();
-    for (let layer = 0; layer < 3; layer++) for (let row = -FINE; row < LINES * FINE; row++) {
-      const line = row / FINE, tone = PALETTE[layer], strand = .66 + .34 * Math.sin(row * .9 + layer * 2);
-      for (let x = -LENS; x <= LENS; x += STEP) {
-        const y = height(x, line, layer, seconds, loud), away = Math.hypot(x, y) / LENS;
-        if (away > .97) continue;
-        const glow = Math.exp(-away * away * 1.6), rim = Math.min(1, (.97 - away) / .28), bright = loud * glow;
-        const size = pixel * (.4 + glow * .4 + bright * .4);
-        draw.fillStyle = `rgb(${tone.map(channel => Math.round(channel + (255 - channel) * bright * .8))})`;
-        draw.globalAlpha = rim * Math.min(1, (.2 + glow * .8) * strand + bright * .3);
-        draw.beginPath(); draw.arc(x * scale, y * scale, size, 0, 2 * Math.PI); draw.fill();
+    draw.fillStyle = "#060a14";
+    draw.beginPath(); draw.arc(0, 0, radius - 1, 0, 2 * Math.PI); draw.fill();
+    // Dots of one shade are filled together. One by one they would keep a phone too busy for the sound.
+    const shades = new Map();
+    const dot = (x, y, size, color, bright, alpha) => {
+      const shade = Math.round(alpha * SHADES), white = Math.round(bright * SHADES), key = (color * 32 + white) * 32 + shade;
+      let path = shades.get(key);
+      if (!path) shades.set(key, path = new Path2D());
+      path.moveTo((x + size) * scale, y * scale);
+      path.arc(x * scale, y * scale, size * scale, 0, 2 * Math.PI);
+    };
+    for (let layer = 0; layer < 3; layer++) for (let line = 0; line < LINES; line++) {
+      const faint = .5 + layer % 2 * .06;
+      for (let step = -10 * FINE; step <= 10 * FINE; step++) {
+        const x = step * 12 / FINE, y = height(x + WIDTH / 2, line, layer, seconds) - HEIGHT / 2, away = Math.hypot(x, y);
+        if (away < LENS - 1) {
+          const glow = Math.exp(-away * away / (2 * LENS * LENS)), bright = loud * glow;
+          dot(x, y, (1.6 + glow * 1.1 + bright * 1.6) / 2 / THIN,
+            (line + layer + Math.floor((x + WIDTH / 2) / 32)) % 3, bright, Math.min(.98, .5 + glow * .48 + bright * .18));
+        }
+        const between = x + 6 / FINE, level = height(between + WIDTH / 2, line, layer, seconds) - HEIGHT / 2;
+        if (Math.hypot(between, level) < LENS - 1) dot(between, level, .65 / THIN, (line + layer) % 3, 0, faint);
       }
     }
+    for (const [key, path] of shades) {
+      const white = (key >> 5 & 31) / SHADES;
+      draw.globalAlpha = OPACITY * (key & 31) / SHADES;
+      draw.fillStyle = `rgb(${PALETTE[key >> 10].map(channel => Math.round(channel + (255 - channel) * white))})`;
+      draw.fill(path);
+    }
     draw.globalAlpha = 1;
-    const edge = draw.createLinearGradient(0, -radius, 0, radius);
-    edge.addColorStop(0, "#5d7798"); edge.addColorStop(.5, "#26334a"); edge.addColorStop(1, "#1a2436");
-    draw.strokeStyle = edge; draw.lineWidth = pixel;
-    draw.beginPath(); draw.arc(0, 0, radius - pixel, 0, 2 * Math.PI); draw.stroke();
   }
 
   class Orb {
     constructor(canvas) { this.canvas = canvas; this.phase = this.level = this.next = 0; this.frame = null; }
-    hear(loud) { this.next = Math.max(this.next, Math.min(1, loud * 5)); }
+    // From -48 to -12 decibels, like the window.
+    hear(loud) { this.next = Math.max(this.next, Math.min(1, Math.max(0, (20 * Math.log10(loud || 1e-9) + 48) / 36))); }
     show(visible) {
       if (visible === (this.frame !== null)) return;
       if (!visible) { cancelAnimationFrame(this.frame); this.frame = null; this.level = this.next = 0; return; }
       let last = performance.now(), drawn = 0;
       const move = time => {
         this.frame = requestAnimationFrame(move);
-        if (time - drawn < 15 && drawn) return;  // At most 60 pictures a second.
+        if (time - drawn < 30 && drawn) return;  // 30 pictures a second, like the window. The sound needs the rest.
         const passed = Math.min(.1, Math.max(0, time - last) / 1000);
         last = drawn = time;
         this.phase += still.matches ? 0 : passed;

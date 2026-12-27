@@ -81,6 +81,8 @@ button that stops a running task. Approvals still need a tap.
 - It ends when the page closes, at a sign-out, lock or quit, and when no sound has arrived for 12 seconds. Running
   tasks continue in the thread.
 - **Mute** already sends silence from the phone.
+- The page holds back 0.3 seconds of what she says to cover an uneven network, and up to 0.8 on a worse one. After a stall it
+  leaves out silence until it is back in time, so one stall doesn't delay the rest of the conversation.
 - Voice needs the `https` address, because browsers give the microphone only to secure pages.
 
 ## How it is built
@@ -92,7 +94,7 @@ button that stops a running task. Approvals still need a tap.
 | `index.html`, `app.css`, `app.js` | Layout, look and behavior |
 | `text.js` | Turns the Markdown of an answer into page elements. Text is never read as HTML |
 | `artwork.js` | The image placeholder, drawn like `app/ui/generation_placeholder.py` |
-| `voice.js`, `sound.js` | Microphone and speaker, and the orb, like `app/ui/voice_orb.py` with finer dots |
+| `voice.js`, `sound.js` | Microphone and speaker, and the orb: the lines, colors and motion of `app/ui/voice_orb.py` with finer dots |
 | `app/session/voice.py` | Gives a thread the microphone and speaker of the page |
 | `app/session/content.py` | Pictures, code colors, notices and the reduced artwork, with the rules of the window |
 
@@ -121,6 +123,10 @@ and who may open them, a failed image, code colors, the settings, choosing the m
 Files and voice have 15 cases in `tests/test_phone_media.py`, with synthetic sound and stand-ins for OpenAI's transcription and
 Live connection. They cover sending and refusing files, limits, dictation during an answer, spoken tasks, taking over at the
 computer, a silent phone, a locked profile, an unknown page, and the address of the private network.
+
+On 27 December 2026 the orb was matched to the window's and the lag of Live was reduced, with 7 cases in `tests/test_phone_sound.py`
+that run the page's playback on simulated networks. The orb had taken about 12 ms a picture on a PC, up to 60 times a second,
+on the thread that also passes on the sound. It now takes about 3 ms, 30 times a second. Not tried with a real phone and OpenAI.
 
 As a check of the tests, 20 safeguards of the interface, 20 of files and voice and 10 of the later model choice
 and voice screen were changed one at a time. All changes were

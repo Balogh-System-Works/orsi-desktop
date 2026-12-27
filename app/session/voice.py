@@ -14,7 +14,7 @@ BYTES_PER_SECOND = PCM_RATE * 2
 _SILENT_SECONDS = 12     # A phone that was put away stops sending without saying so.
 _WAITING_BYTES = 5 * BYTES_PER_SECOND
 _PIECE_BYTES = BYTES_PER_SECOND * 160 // 1000
-_PLAYBACK_DELAY = 0.4    # The network and the buffer of the page.
+_PLAYBACK_DELAY = 0.5    # The network and the buffer of the page, which holds 0.3 seconds or more.
 
 
 class PhoneMicrophone(QObject):
