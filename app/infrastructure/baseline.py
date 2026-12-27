@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 from threading import RLock
 
+from app.security.confidentiality import SUBSCRIPTION_MODES
 from app.runtime.process_environment import process_environment
 from app.settings.model import detect_nvidia_memory_mib
 from app.state.storage import JsonStore
@@ -75,7 +76,7 @@ class BaselineRecorder:
                                  "temperature": cloud_profile.temperature,
                                  "qualified": cloud_profile.qualified} if cloud_profile is not None else None),
                 **({"subscription_model": inference.remote_model_catalog.current_id}
-                   if inference.mode == "subscription" else {}),
+                   if inference.mode in SUBSCRIPTION_MODES else {}),
                 "active_limits": {"context_length": inference.context_length,
                                   "max_response_tokens": inference.max_response_tokens},
             }

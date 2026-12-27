@@ -246,3 +246,42 @@ def test_tool_is_hidden_without_a_desktop_and_withdraws_unclaimed_requests(monke
     source.cancel("Stopped")
     worker.join(5)
     assert stopped.is_set() and all(not request.claim() for request in seen)
+
+
+@pytest.fixture
+def program(tmp_path, monkeypatch):
+    from tests.test_claude_subscription import program
+    return getattr(program, "__wrapped__", None)(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("approved", (True, False))
+def test_claude_opens_a_thread_that_also_runs_on_claude(tmp_path, monkeypatch, program, approved):
+    import json
+    from app.inference.hybrid import HybridInferenceEngine
+    from app.subscription.claude_account import ClaudeAccount
+    from app.subscription.claude_engine import ClaudeInferenceEngine
+
+    account = ClaudeAccount(program.home)
+    account._refresh()
+
+    def agent_for(root, number, shared):
+        model = HybridInferenceEngine(local=base.Independent(number), cloud=None, default_mode="claude" if number == 1 else "local",
+                                      claude=ClaudeInferenceEngine(account))
+        return build_agent_runtime(model, config=AgentFeatureConfig(filesystem_stat_enabled=True), portable_root=root,
+            state_directory=root / "state", workstation_agent=shared, thread_access=ThreadAccess())
+    monkeypatch.setattr(base, "agent_for", agent_for)
+    with desktop(tmp_path, tools=True) as owner:
+        host, parent = owner.threads, owner.window
+        parent.notifications.enabled = False
+        parent.follow_up_toggle.setChecked(False)
+        parent._set_tool_approval_required(not approved)
+        submit(parent, "tool mcp__orsi__thread_open " + json.dumps({"title": "Bread", "instructions": "Look into rye"}))
+        if not approved:
+            until(lambda: parent.runtime.pending_approval is not None)
+            parent.service.resolve_approval(parent.runtime.pending_approval.approval_id, False)
+        until(lambda: parent.thread is None and host.views == [parent])
+        assert results(parent)[0].success is approved
+        assert bool(saved(host, "Bread")) is approved
+        if approved:
+            assert saved(host, "Bread")["status"] == "completed" and program.said()[-1] == "Look into rye"
+            assert host.left and host.root.store.thread_catalog()

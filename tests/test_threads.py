@@ -579,7 +579,7 @@ def test_inspector_keeps_the_plan_in_view_only_while_it_is_used(tmp_path, monkey
         account = SimpleNamespace(signed_in=True, usage=Usage(
             (UsageWindow(300, 42, time() + 3600), UsageWindow(10_080, 91, time() + 5 * 86_400)), False))
         view = owner.window
-        view.subscription_link = SimpleNamespace(account=account, refresh=lambda: asked.append(1), close=lambda: None)
+        view.subscription_links = {"subscription": SimpleNamespace(account=account, refresh=lambda: asked.append(1), close=lambda: None)}
         real = view.inference
         view.inference = SimpleNamespace(mode="subscription")
         try:
@@ -591,11 +591,11 @@ def test_inspector_keeps_the_plan_in_view_only_while_it_is_used(tmp_path, monkey
             host.sample()
             assert len(asked) == 1  # Not with every reading of the computer.
             account.usage = Usage((UsageWindow(300, 100, time() - 5),), True)
-            host.plan_asked -= 60
+            host.plan_asked["subscription"] -= 60
             host.sample()
             assert len(asked) == 2 and panel.plan_rows[1].isHidden()  # A passed reset is asked for sooner.
             host.toggle(1, False)
-            host.plan_asked = float("-inf")
+            host.plan_asked = {}
             host.sample()
             assert len(asked) == 2  # Nothing is asked for a hidden inspector.
             host.toggle(1, True)
@@ -607,11 +607,12 @@ def test_inspector_keeps_the_plan_in_view_only_while_it_is_used(tmp_path, monkey
             host.show_plan()
             assert panel.plan.isHidden()
         finally:
-            view.inference, view.subscription_link = real, None
+            view.inference, view.subscription_links = real, {}
 
 
-@pytest.mark.parametrize("temporary", (False, True))
-def test_a_new_thread_keeps_the_mode_of_the_one_in_view(tmp_path, monkeypatch, temporary):
+@pytest.mark.parametrize("temporary, mode", ((False, "subscription"), (True, "subscription"), (False, "claude"), (True, "claude")))
+def test_a_new_thread_keeps_the_mode_of_the_one_in_view(tmp_path, monkeypatch, temporary, mode):
+    from app.subscription.claude_engine import ClaudeInferenceEngine
     from app.subscription.codex_engine import CodexInferenceEngine
     from tests.test_subscription_engine import FakeServer
     from tests.test_subscription_ui import WindowAccount
@@ -619,19 +620,19 @@ def test_a_new_thread_keeps_the_mode_of_the_one_in_view(tmp_path, monkeypatch, t
     account = WindowAccount(FakeServer())
     engine = StreamingLocal
     monkeypatch.setitem(globals(), "StreamingLocal", lambda **engines: engine(
-        **engines, subscription=CodexInferenceEngine(account)))  # It starts in Local mode, like a configured default.
+        **engines, **{mode: (ClaudeInferenceEngine if mode == "claude" else CodexInferenceEngine)(account)}))  # It starts in Local mode, like a configured default.
     with desktop(tmp_path) as owner:
         host, first = owner.threads, owner.window
         assert first.inference.mode == "local"
-        first.model_selector.setCurrentIndex(first.model_selector.findData("subscription"))
-        assert first.inference.mode == "subscription"
+        first.model_selector.setCurrentIndex(first.model_selector.findData(mode))
+        assert first.inference.mode == mode
         first.input.setPlainText("Synthetic draft")
         host.select(None, temporary=temporary)
         opened = owner.window
-        assert opened is not first and opened.inference.mode == "subscription"
-        assert opened.model_selector.currentData() == "subscription"
-        assert str(opened.composer_model_selector.currentData()).startswith("subscription:")
-        assert first.inference.mode == "subscription" and first.input.toPlainText() == "Synthetic draft"
+        assert opened is not first and opened.inference.mode == mode
+        assert opened.model_selector.currentData() == mode
+        assert str(opened.composer_model_selector.currentData()).startswith(mode + ":")
+        assert first.inference.mode == mode and first.input.toPlainText() == "Synthetic draft"
 
         # Never another recipient in silence: without the mode, no thread opens.
         monkeypatch.setattr(engine, "restore_thread_mode", lambda *_: (_ for _ in ()).throw(RuntimeError()))

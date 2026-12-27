@@ -26,6 +26,10 @@ _LABELS = {
     "filesystem.read_text": ui_extra("Read file"), "filesystem.search": ui_extra("Search file contents"),
     "filesystem.list": ui_extra("List folder"), "filesystem.find": ui_extra("Find file"),
     "filesystem.stat": ui_extra("Read file details"), "conversation.read_turn": ui_extra("Read earlier chat"),
+    "claude.read": ui_extra("Read file"), "claude.glob": ui_extra("Find file"),
+    "claude.grep": ui_extra("Search file contents"), "claude.write": ui_extra("Write file"),
+    "claude.edit": ui_extra("Edit text"), "claude.command": ui_extra("Shell command"),
+    "claude.web_search": ui_extra("Search the web"), "claude.web_fetch": ui_extra("Read web page"),
 }
 
 

@@ -155,13 +155,17 @@ def build_application(
         # tools need no local server and keep their separate capability runtime.
         agent_config = AgentFeatureConfig()
         agent_config_error = _AGENT_STARTUP_ERROR
-    subscription_engine = None
+    subscription_engine = claude_engine = None
     if not local_restriction:
         try:
             subscription_engine = _subscription_engine(state, profile_session, thread_of,
                                                        image_settings=getattr(cloud_engine, "image_settings", None))
         except Exception:
             log.exception("Subscription inference could not be configured.")
+        try:
+            claude_engine = _claude_engine(state, profile_session, thread_of)
+        except Exception:
+            log.exception("Claude could not be configured.")
     local_engine = None
     local_error = None
     model_catalog = None
@@ -224,6 +228,7 @@ def build_application(
             local=local_engine,
             cloud=cloud_engine,
             subscription=subscription_engine,
+            claude=claude_engine,
             default_mode=cloud_config.default_mode if cloud_config else "local",
             local_error=local_error,
             fallback_to_local=cloud_config.fallback_to_local if cloud_config else False,
@@ -460,6 +465,19 @@ def _subscription_engine(state, profile_session, thread_of, *, image_settings):
         return CodexInferenceEngine(shared.account, selection=selection, image_settings=image_settings) if shared else None
     home = home_of(profile_session._vault.root if profile_session is not None else None)
     return CodexInferenceEngine(CodexAccount(home), selection=selection, image_settings=image_settings, owns_account=True)
+
+
+def _claude_engine(state, profile_session, thread_of):
+    """Every thread has its own engine. The account behind them is the one that Claude Code is signed in with."""
+    from app.subscription.claude_account import ClaudeAccount
+    from app.subscription.claude_engine import ClaudeInferenceEngine
+    from app.subscription.claude_process import home_of
+    selection = JsonStore(state / "claude_selection_v1.json")
+    if thread_of is not None:
+        shared = getattr(thread_of.inference, "claude", None)
+        return ClaudeInferenceEngine(shared.account, selection=selection) if shared else None
+    home = home_of(profile_session._vault.root if profile_session is not None else None)
+    return ClaudeInferenceEngine(ClaudeAccount(home), selection=selection, owns_account=True)
 
 
 _AGENT_STARTUP_ERROR = (

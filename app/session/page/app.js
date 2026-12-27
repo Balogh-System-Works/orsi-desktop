@@ -727,7 +727,7 @@ function choices() {
     ["O.R.S.I.", [["Actions", settings.review_required ? "Ask before each one" : "Automatic"], ["Memory", onOff(settings.memory)],
                   ["Image generation", onOff(settings.image_generation)]]],
     [thread ? "This thread" : "New threads", [["Model", values.model], ["Effort", effort(values.reasoning)],
-      ["Runs on", { cloud: "Cloud", subscription: "Subscription", local: "This computer" }[values.mode]], ["Folder", values.directory || "None"]]]];
+      ["Runs on", { cloud: "Cloud", subscription: "ChatGPT plan", claude: "Claude plan", local: "This computer" }[values.mode]], ["Folder", values.directory || "None"]]]];
   $("choices").replaceChildren(...groups.flatMap(([title, list]) => {
     const table = make("dl");
     for (const [name, value] of list) {
@@ -822,7 +822,7 @@ function chosen() {
   const found = wanted && wanted.place === open && offered(mode).find(item => item.id === wanted.model_id);
   return found ? { mode, model: found.name, model_id: found.id, reasoning: wanted.reasoning } : { mode, model, model_id, reasoning };
 }
-const offered = mode => (mode === "subscription" ? settings.subscription_models : settings.models) || [];
+const offered = mode => (mode === "subscription" || mode === "claude" ? settings[mode + "_models"] : settings.models) || [];
 const levels = value => (offered(value.mode).find(item => item.id === value.model_id) || {}).efforts || [];
 
 function choose(model_id, reasoning) {

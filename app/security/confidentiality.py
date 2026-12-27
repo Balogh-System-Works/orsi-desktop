@@ -16,12 +16,18 @@ def restricted_local():
 
 
 # Modes that send a request to a provider. A subscription is a recipient of its own, never the Cloud one.
-REMOTE_MODES = ("cloud", "subscription")
+SUBSCRIPTION_MODES = ("subscription", "claude")  # The user's ChatGPT plan and their Claude plan.
+REMOTE_MODES = ("cloud", *SUBSCRIPTION_MODES)
 
 
 def is_remote(inference):
     """Whether requests leave this computer, so its private details must be kept out of them."""
     return getattr(inference, "mode", None) in REMOTE_MODES
+
+
+def is_subscription(inference):
+    """Whether the selected mode uses a plan that the user already pays for."""
+    return getattr(inference, "mode", None) in SUBSCRIPTION_MODES
 
 
 def remote_backend(inference):

@@ -83,7 +83,11 @@ class SubscriptionLink(QObject):
         Thread(target=work, name="orsi-subscription-action", daemon=True).start()
 
     def sign_in(self):
-        self._run(lambda: self._open.emit(self.account.sign_in()))
+        def begin():
+            page = self.account.sign_in()
+            if page:  # Claude Code opens its page itself.
+                self._open.emit(page)
+        self._run(begin)
 
     def cancel(self):
         self._run(self.account.cancel_sign_in)
@@ -92,7 +96,8 @@ class SubscriptionLink(QObject):
         self._run(self.account.sign_out)
 
     def refresh(self):
-        if self.account.signed_in and not self.account.signing_in:
+        # Claude Code may be signed in already. O.R.S.I. finds out by asking it.
+        if (self.account.signed_in or self.account.finds_sign_in) and not self.account.signing_in:
             self.account.refresh()
 
 
@@ -146,6 +151,20 @@ class UsageRow(QWidget):
         self.bar.update()
 
 
+OFFERS = {
+    "ChatGPT": ("Use your ChatGPT plan instead of an API key.", "Sign in with ChatGPT",
+        "Uses your ChatGPT plan through OpenAI's Codex program, which must be installed on this PC. "
+        "You sign in on OpenAI's page, and Codex keeps the sign-in. OpenAI can receive chat context, "
+        "attachments, tool results and inspection images. Memory does not work in this mode yet."),
+    "Claude": ("Use your Claude plan instead of an API key.", "Sign in with Claude",
+        "Uses your Claude plan through Anthropic's Claude Code, which must be installed on this PC. O.R.S.I. uses the "
+        "account that Claude Code is signed in with, in every O.R.S.I. profile of this Windows user. Claude Code works "
+        "with its own tools, and your approval settings apply to each of them. Anthropic can receive chat context, "
+        "attachments, tool results and the path of the working folder. Voice, images and memory do not work with "
+        "Claude yet."),
+}
+
+
 class SubscriptionPanel(QFrame):
     """Sign-in, for Settings and the model picker. Settings shows the usage too, as the inspector does."""
 
@@ -175,13 +194,11 @@ class SubscriptionPanel(QFrame):
         self.feedback.setObjectName("settingsDescription")
         layout.addWidget(self.feedback)
         if not compact:
-            notice = QLabel(ui_text(
-                "Uses your ChatGPT plan through OpenAI's Codex program, which must be installed on this PC. "
-                "You sign in on OpenAI's page, and Codex keeps the sign-in. OpenAI can receive chat context, "
-                "attachments, tool results and inspection images. Memory does not work in this mode yet."))
+            notice = QLabel(ui_text(OFFERS[link.account.provider_name][2]))
             notice.setWordWrap(True)
             notice.setObjectName("settingsDescription")
             layout.addWidget(notice)
+            self.notice = notice
         link.changed.connect(self.sync)
         self.sync()
 
@@ -203,11 +220,14 @@ class SubscriptionPanel(QFrame):
             status = ui_text("Signed in · {plan} plan", plan=plan) if plan else ui_text("Signed in")
             action = ui_text("Sign out")
         else:
-            status, action = ui_text("Use your ChatGPT plan instead of an API key."), ui_text("Sign in with ChatGPT")
-        self.status.setText(status)
+            offer = OFFERS[account.provider_name]
+            status, action = ui_text(offer[0]), ui_text(offer[1])
+        # Settings lists the plans below each other. The picker already names the provider above.
+        self.status.setText(f"{account.provider_name} · {status}" if account.signed_in and not self.compact else status)
         self.button.setText(action)
         # The picker is for choosing. Signing out by accident there would end a running task.
-        self.button.setVisible(not (self.compact and account.signed_in))
+        # Claude Code's sign-in belongs to the user's other work too, so O.R.S.I. never ends it.
+        self.button.setVisible(not account.signed_in or not self.compact and account.can_sign_out)
         self.button.setEnabled(not link.busy)
         windows = account.usage.windows if account.signed_in and account.usage is not None else ()
         for index, row in enumerate(self.rows):
@@ -218,6 +238,11 @@ class SubscriptionPanel(QFrame):
         self.feedback.setText(ui_text(message) if message else "")
         self.feedback.setVisible(bool(message))
         self.updateGeometry()
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        if not self.compact:  # The page asks for a height before it knows the width, which cut the last line off.
+            self.notice.setMinimumHeight(self.notice.heightForWidth(self.notice.width()))
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)

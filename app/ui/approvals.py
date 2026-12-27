@@ -40,6 +40,14 @@ _SPECS = {
     "private.edit": ApprovalSpec(ui_extra("Change this private file?"), "instructions"),
     "private.copy": ApprovalSpec(ui_extra("Copy into your private area?"), "instructions"),
     "private.delete": ApprovalSpec(ui_extra("Delete this private file for good?"), "instructions"),
+    "claude.read": ApprovalSpec(ui_extra("Read file?"), "path"),
+    "claude.glob": ApprovalSpec(ui_extra("Find files?"), "details"),
+    "claude.grep": ApprovalSpec(ui_extra("Search in files?"), "details"),
+    "claude.write": ApprovalSpec("Write file?", "path_and_content"),
+    "claude.edit": ApprovalSpec("Apply text edit?", "path_and_content"),
+    "claude.command": ApprovalSpec("Run shell command?", "details"),
+    "claude.web_search": ApprovalSpec(ui_extra("Search the web with these terms?"), "egress"),
+    "claude.web_fetch": ApprovalSpec("Request this public page?", "egress"),
     "deploy.publish": ApprovalSpec("Publish website?", "details"),
     "deploy.rollback": ApprovalSpec("Restore website backup?", "details"),
 }
@@ -54,7 +62,7 @@ def approval_texts(record):
 
 
 def _content_label(record):
-    return "Exact diff" if record.capability == "filesystem.edit_text" else "File content"
+    return "Exact diff" if record.capability in {"filesystem.edit_text", "claude.edit"} else "File content"
 
 
 class InlineApproval(QFrame):

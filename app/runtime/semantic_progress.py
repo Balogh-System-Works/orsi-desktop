@@ -51,14 +51,15 @@ class NarrativeEvent:
 def operation_summary(settled):
     """A settled operation label, containing no arguments or tool output."""
     name = settled.call.capability
-    if name in {"filesystem.read_text", "skill.read_reference", "conversation.read_turn"}:
+    if name in {"filesystem.read_text", "skill.read_reference", "conversation.read_turn", "claude.read"}:
         kind = OperationKind.READ
-    elif name in {"filesystem.stat", "filesystem.list", "filesystem.find", "filesystem.search"}:
+    elif name in {"filesystem.stat", "filesystem.list", "filesystem.find", "filesystem.search",
+                  "claude.glob", "claude.grep"}:
         kind = OperationKind.INSPECT
     elif name in {"filesystem.write_text", "filesystem.edit_text", "filesystem.copy", "filesystem.move",
-                  "filesystem.mkdir", "filesystem.trash"}:
+                  "filesystem.mkdir", "filesystem.trash", "claude.write", "claude.edit"}:
         kind = OperationKind.EDIT
-    elif name == "shell.run":
+    elif name in {"shell.run", "claude.command"}:
         kind = OperationKind.COMMAND
     elif name in {"project.verify", "project.inspect"}:
         kind = OperationKind.CHECK

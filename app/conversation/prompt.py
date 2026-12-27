@@ -661,11 +661,12 @@ def compact_agent_system_prompt(
     allow_read_batches: bool = False,
     progress_narrative: bool = False,
     live_delegated: bool = False,
+    provider_runs_tools: bool = False,
 ) -> str:
     """Shared agent policy; native schemas carry per-tool descriptions and arguments."""
     if not isinstance(read_scope, HostReadScope):
         raise TypeError("Compact agent prompts require a HostReadScope.")
-    if not isinstance(capability_names, tuple) or not capability_names:
+    if not isinstance(capability_names, tuple) or not capability_names and not provider_runs_tools:
         raise TypeError("Compact agent prompts require a non-empty capability tuple.")
     if len(set(capability_names)) != len(capability_names) or not set(
         capability_names
@@ -831,6 +832,16 @@ def compact_agent_system_prompt(
         + "The original always stays: never delete, move or empty it because of this, and say that it is still in its folder."
         if _PRIVATE_CAPABILITIES.intersection(capability_names) else ""
     )
+    if provider_runs_tools:
+        # Claude Code brings its own file, command and web tools, with its own instructions for them.
+        own = f" O.R.S.I. adds these tools: {', '.join(capability_names)}." if capability_names else ""
+        return (
+            CORE_INSTRUCTIONS + "\n\nAnswer conversation and knowledge without tools. For computer tasks use your file, "
+            f"command and web tools.{own} Use a tool only for the latest user's explicit request or an explicit "
+            "conversational reference. Preserve exact paths, names and text. Never guess destructive arguments. "
+            f"The files you may use: {scope}. During longer work, now and then say briefly what you found and what comes next."
+            f"{reference_guidance}{deployment_guidance}{thread_guidance}{private_guidance}"
+        )
     return (
         CORE_INSTRUCTIONS + "\n\nAnswer conversation and knowledge without tools. "
         "For computer tasks use only advertised native tools and schemas. "

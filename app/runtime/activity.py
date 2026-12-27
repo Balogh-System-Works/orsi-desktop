@@ -33,6 +33,14 @@ _CAPABILITY_ACTIVITY = {
     "private.edit": "Editing a private file…",
     "private.copy": "Copying files into your private area…",
     "private.delete": "Deleting a private file…",
+    "claude.read": "Reading files…",
+    "claude.glob": "Finding files…",
+    "claude.grep": "Searching file contents…",
+    "claude.write": "Writing files…",
+    "claude.edit": "Editing files…",
+    "claude.command": "Running a command…",
+    "claude.web_search": "Searching the web…",
+    "claude.web_fetch": "Reading a web page…",
     "deploy.preview": "Comparing website files…",
     "deploy.publish": "Publishing and verifying website files…",
     "deploy.verify": "Verifying website deployment…",
@@ -58,9 +66,11 @@ def capability_activity(name, arguments=None):
         "filesystem.write_text": "Writing",
         "filesystem.edit_text": "Editing",
         "filesystem.trash": "Recycling",
+        "claude.write": "Writing",
+        "claude.edit": "Editing",
     }
     if name in verbs:
-        path = _display_path(arguments.get("path"))
+        path = _display_path(arguments.get("file_path" if name.startswith("claude.") else "path"))
         if path is not None:
             return f"{verbs[name]} {path.name or path}…"
     return _CAPABILITY_ACTIVITY.get(name, "Running a tool…")

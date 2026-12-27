@@ -28,7 +28,7 @@ from app.conversation.context import (
 )
 from app.conversation.capability_routing import select_turn_capabilities
 from app.security.confidentiality import (
-    bind_recipient, capture_recipient, inference_scope, inside_workspace, is_remote, remote_backend, scope_accepts,
+    bind_recipient, capture_recipient, inference_scope, inside_workspace, is_remote, is_subscription, remote_backend, scope_accepts,
     validate_bound_recipient,
 )
 from app.conversation.prompt import (
@@ -183,7 +183,11 @@ class ConversationService:
     def _stored_agent_history(self, *, capability_names=None, summarize_completed=False):
         contains_secret = (getattr(self.inference, "contains_cloud_credential", None)
                            if summarize_completed and is_remote(self.inference) else None)
-        return self.store.agent_messages(capability_names=self.agent_capabilities if capability_names is None else capability_names,
+        names = self.agent_capabilities if capability_names is None else capability_names
+        if names and getattr(remote_backend(self.inference), "runs_tasks", False) is True:
+            from app.subscription.claude_tools import TOOLS
+            names = (*names, *dict.fromkeys(kind.name for _, kind, _ in TOOLS))  # They exist only while a task runs.
+        return self.store.agent_messages(capability_names=names,
             openai_replay=getattr(self.inference, "supports_openai_replay", False) is True,
             reference_scope=self._references.scope if self._reference_runtime is not None else None,
             summarize_completed=summarize_completed,
@@ -560,7 +564,7 @@ class ConversationService:
     @property
     def uses_memory(self):
         """Memory does not work with a subscription yet, so nothing is recalled or read there."""
-        return self.memory is not None and getattr(self.inference, "mode", None) != "subscription"
+        return self.memory is not None and not is_subscription(self.inference)
 
     @property
     def image_generation_enabled(self):
@@ -617,11 +621,11 @@ class ConversationService:
         stats = aggregate_conversation({}, pricing=pricing) if fresh else self.store.status_snapshot(pricing=pricing)
         model = self.inference
         cloud, backend = is_remote(model), remote_backend(model) or getattr(model, "local", None) or model
-        catalog = (getattr(backend, "catalog", None) if getattr(model, "mode", None) == "subscription"
+        catalog = (getattr(backend, "catalog", None) if is_subscription(model)
                    else getattr(model, "cloud_model_catalog" if cloud else "model_catalog", None))
         profile = getattr(catalog, "current_profile", None)
         active = getattr(backend, "active_model", None) or getattr(catalog, "current_id", None)
-        provider = ("Local" if not cloud else "ChatGPT subscription" if model.mode == "subscription"
+        provider = ("Local" if not cloud else f"{backend.provider_name} subscription" if is_subscription(model)
                     else getattr(model, "cloud_provider_name", None))
         limit = number(getattr(model, "context_length", None))
         used, basis = None, "Unavailable"
@@ -1715,7 +1719,7 @@ class ConversationService:
                 if self._closed:
                     raise RuntimeError("The conversation is closed.")
             if (getattr(self.inference, "supports_image_generation", False) is not True
-                    or getattr(self.inference, "mode", None) == "subscription"):
+                    or is_subscription(self.inference)):
                 raise InferenceUnavailable("Switch to Cloud to change image settings.")
             cloud = getattr(self.inference, "cloud", self.inference)
             settings.tool(cloud.active_model)
@@ -2015,6 +2019,10 @@ class ConversationService:
         capabilities = (
             self.agent_capabilities if capability_names is None else capability_names
         )
+        provider_runs_tools = getattr(remote_backend(self.inference), "runs_tasks", False) is True
+        if provider_runs_tools:
+            from app.subscription.claude_tools import offers_to_claude
+            capabilities = tuple(name for name in capabilities if offers_to_claude(name))  # It has its own for the rest.
         if use_agent:
             cloud = is_remote(self.inference)
             prompt = compact_agent_system_prompt(
@@ -2023,6 +2031,7 @@ class ConversationService:
                 allow_read_batches=cloud,
                 progress_narrative=progress_narrative,
                 live_delegated=live_delegated,
+                provider_runs_tools=provider_runs_tools,
                 user_home=(
                     str(self.host_access_policy.user_home)
                     if self.host_access_policy is not None and not cloud

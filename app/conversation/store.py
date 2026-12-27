@@ -212,7 +212,7 @@ class Conversation(BaseModel):
     session_status: Literal["active", "closed"] = "active"
     working_directory: str | None = None
     workspace_context_start: int | None = Field(default=None, ge=0)
-    processing_scope: str | None = Field(default=None, pattern=r"^(local|(cloud|subscription):[0-9a-f]{64})$")
+    processing_scope: str | None = Field(default=None, pattern=r"^(local|(cloud|subscription|claude):[0-9a-f]{64})$")
     turns: list[TurnRecord] = Field(default_factory=list, max_length=10_000)
     # Presentation/selection calls have usage, but no execution authority or task outcome.
     auxiliary_completions: list[CompletionMetadata] = Field(default_factory=list, max_length=10_000)
@@ -1635,7 +1635,7 @@ class ConversationStore:
     def _provider(scope):
         """The kind of recipient a conversation belongs to. Older records may not say."""
         kind = scope.partition(":")[0] if isinstance(scope, str) else None
-        return kind if kind in {"local", "cloud", "subscription"} else None
+        return kind if kind in {"local", "cloud", "subscription", "claude"} else None
 
     @staticmethod
     def _session_summary(document):

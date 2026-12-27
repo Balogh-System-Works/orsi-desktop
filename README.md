@@ -35,6 +35,8 @@ The shipped OpenAI Responses configuration lists gpt-6-luna and gpt-6.1-sol. Set
 
 **Subscription mode** uses your ChatGPT plan in place of an API key. It needs OpenAI's Codex program, version 0.178 or later, installed on the same PC. Choose **Subscription** under **Settings → Models → Mode** and sign in once. The composer then offers only your plan's models, and the inspector shows how much of its limits is used. API and local models return when you change the mode back. Memory doesn't work in this mode yet.
 
+Your Claude plan works in the same place through Anthropic's Claude Code, which must be installed and signed in on the same PC. Choose **Subscription · Claude**, or pick Claude in the composer's model list while you use a subscription. Claude Code works with its own file, command and web tools, and your O.R.S.I. approval settings apply to each of them. Voice, image generation and memory don't work with Claude yet.
+
 ## Privacy and security
 
 Cloud requests can include prompts, selected conversation context, attachments, tool results, or microphone audio depending on the operation. Cloud credentials and recipient scope are handled separately from public web research and Live voice. Tool execution follows local permissions and approval settings. An approved general command runs with the Windows account's authority. Restricted Local disables the application's external connectors and general execution. See [privacy and deletion](docs/privacy.md), [security architecture](docs/security-architecture.md), and the [vulnerability reporting policy](SECURITY.md).

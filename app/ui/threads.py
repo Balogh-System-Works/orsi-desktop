@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QInputDialog, QLineEdit, QMenu, QStackedWidget, QT
 
 from app.conversation import THREAD_TITLE_MAX_CHARS
 from app.inference.engine import InferenceUnavailable
-from app.security.confidentiality import inference_scope, restricted_local
+from app.security.confidentiality import inference_scope, is_subscription, restricted_local
 from app.session.events import SessionError
 from app.session.access import WebAccess
 from app.session.host import SessionHost, is_temporary
@@ -22,7 +22,7 @@ from app.ui.workstation import WorkstationRuntime
 
 log = logging.getLogger(__name__)
 
-_PLAN_SECONDS = 300  # Codex reports use during a run. Other use of the plan and a reset have to be asked for.
+_PLAN_SECONDS = 300  # The provider reports use during a run. Other use of the plan and a reset have to be asked for.
 _PLAN_RESET_SECONDS = 30
 
 _MENU_STYLE = """
@@ -136,7 +136,7 @@ class ThreadCoordinator(QObject):
         self.resume.clicked.connect(lambda: owner.window._resume_checkpoint_task())
         self.left.layout_box.insertWidget(1, self.resume)
         self.right = Inspector(owner.window, lambda: self.toggle(1, False), self.inspect)
-        self.plan_asked = float("-inf")
+        self.plan_asked = {}
         self.sampler = HostSampler(owner.manager.application_root)
         self.clock = QTimer(self)
         self.clock.timeout.connect(self.sample)
@@ -185,8 +185,8 @@ class ThreadCoordinator(QObject):
         view.inspect_button = button("", "Show or hide inspector")
         inspector_icon(view)
         view.theme_controller.changed.connect(lambda: inspector_icon(view))
-        if getattr(view, "subscription_link", None) is not None:
-            view.subscription_link.changed.connect(self.show_plan)
+        for link in getattr(view, "subscription_links", {}).values():
+            link.changed.connect(self.show_plan)
         view.input.textChanged.connect(lambda: self._draft_changed(view))
         view.attachment_tray.changed.connect(lambda: self._sources_changed(view))
         view.notification_toggle.toggled.connect(self.sync_notifications)
@@ -671,14 +671,14 @@ class ThreadCoordinator(QObject):
             raise SessionError("busy", "This thread is still working.")
         inference = view.service.inference
         if talking and view._live_backend() is None:
-            raise SessionError("unavailable", "Voice needs an OpenAI Cloud or subscription model. Choose one on the computer.")
+            raise SessionError("unavailable", "Voice needs an OpenAI Cloud or ChatGPT plan model. Choose one on the computer.")
         if getattr(inference, "mode", None) == "cloud":
             prepare = getattr(inference, "prepare_cloud_credentials", None)
             if callable(prepare):
                 prepare()
             if restricted_local() or not inference.cloud_has_api_key:
                 raise SessionError("unavailable", "Connect the Cloud model on the desktop first.")
-        elif getattr(inference, "mode", None) == "subscription" and (restricted_local() or not inference.subscription.ready):
+        elif is_subscription(inference) and (restricted_local() or not getattr(inference, inference.mode).ready):
             raise SessionError("unavailable", "Sign in to the subscription on the desktop first.")
 
     @staticmethod
@@ -690,7 +690,7 @@ class ThreadCoordinator(QObject):
                 prepare()
             if not inference.cloud_has_api_key:
                 return False
-        elif getattr(inference, "mode", None) == "subscription" and not inference.subscription.ready:
+        elif is_subscription(inference) and not getattr(inference, inference.mode).ready:
             return False
         return inference_scope(parent.service.inference) == inference_scope(inference)
 
@@ -911,9 +911,8 @@ class ThreadCoordinator(QObject):
     def _plan_link(self):
         """The subscription of the thread in view, while it is the one in use."""
         view = self.owner.window
-        link = getattr(view, "subscription_link", None)
-        return link if (link is not None and getattr(view.inference, "mode", None) == "subscription"
-                        and link.account.signed_in) else None
+        link = getattr(view, "subscription_links", {}).get(getattr(view.inference, "mode", None))
+        return link if link is not None and link.account.signed_in else None
 
     def show_plan(self):
         if self.closed:
@@ -927,10 +926,10 @@ class ThreadCoordinator(QObject):
         link = self._plan_link()
         if link is None or self.right.isHidden():
             return
-        usage = link.account.usage
+        usage, mode = link.account.usage, self.owner.window.inference.mode
         reset = usage is None or any(window.resets_at and window.resets_at <= time() for window in usage.windows)
-        if monotonic() - self.plan_asked >= (_PLAN_RESET_SECONDS if reset else _PLAN_SECONDS):
-            self.plan_asked = monotonic()
+        if monotonic() - self.plan_asked.get(mode, float("-inf")) >= (_PLAN_RESET_SECONDS if reset else _PLAN_SECONDS):
+            self.plan_asked[mode] = monotonic()
             link.refresh()
 
     def metrics(self):
@@ -946,7 +945,7 @@ class ThreadCoordinator(QObject):
         if self.closed:
             return
         self.metrics()
-        self.plan_asked = float("-inf")
+        self.plan_asked = {}
         self.sample()
 
     def stop(self):

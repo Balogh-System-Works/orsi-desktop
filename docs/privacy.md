@@ -27,8 +27,24 @@ imports the picture and deletes that copy. A recording for dictation is a tempor
 Leftovers of a crash are removed at the next start. Codex can also log conversation text, so O.R.S.I. blocks its log file. Memory isn't used in this mode. The mode never falls back to Cloud or Local.
 Your plan's own data settings at OpenAI apply.
 
+**Subscription mode with Claude** sends the same kinds of content to Anthropic through Claude Code on this
+computer. It uses the account that Claude Code is signed in with, so all O.R.S.I. profiles of this Windows user share
+it. O.R.S.I. never reads that sign-in and offers no sign-out, because it also serves your own Claude Code. Keys and
+provider settings in the environment are not passed on. Your Claude Code settings, instructions, hooks, plugins and saved sessions aren't used.
+
+- Claude Code tells Anthropic the path of the working folder and some details about this computer.
+- O.R.S.I. checks messages, files that Claude reads as a whole, and web requests for credentials before they are sent.
+  Search results and command output go straight from Claude Code to Anthropic and **can't be checked first**.
+- O.R.S.I.'s own folders, the private area and the usual places for keys are blocked for Claude's file tools. A command
+  that you approve has your account's full access, as in the other modes.
+- Conversations aren't saved by Claude Code. It does write long tool output to its own folder without encryption while a
+  task is open. O.R.S.I. deletes it when Claude Code closes, at most ten minutes after the last answer, and after a
+  crash the next time Claude is used.
+
+Your plan's own data settings at Anthropic apply.
+
 Switching to Cloud opens a separate conversation. Switching to Local can keep an
-unsent draft in an empty conversation. Changing between Local, Cloud and Subscription in a
+unsent draft in an empty conversation. Changing between Local, Cloud, ChatGPT and Claude in a
 populated conversation separates its context.
 
 **Memory** in General settings is on by default. Before each request, O.R.S.I.

@@ -101,7 +101,8 @@ class VoiceSettingsPage(QWidget):
                     self.input_device)
         for control in controls:
             control.blockSignals(True)
-        subscription = getattr(getattr(self.service, "inference", None), "mode", None) == "subscription"
+        mode = getattr(getattr(self.service, "inference", None), "mode", None)
+        subscription = mode == "subscription"
         self._fill_models(prefs.model, subscription)
         model_index = self.model.findData(prefs.model)
         self.model.setCurrentIndex(max(0, model_index))
@@ -126,6 +127,8 @@ class VoiceSettingsPage(QWidget):
             status = "Saved voice settings could not be read and were preserved."
         elif restricted_local():
             status = "Restricted Local launch. Cloud speech is disabled."
+        elif mode == "claude" and (live or prefs.model == GPT_TRANSCRIBE):
+            status = "Claude cannot listen or speak. Switch to ChatGPT or Cloud, or choose an offline speech pack."
         elif subscription and (live or prefs.model == GPT_TRANSCRIBE):
             status = ("Uses your ChatGPT plan, which picks the voice model." if live else
                       "Click the microphone to dictate. Stop to edit or Send to submit. Uses your ChatGPT plan.")

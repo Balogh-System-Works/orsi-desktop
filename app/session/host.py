@@ -16,6 +16,7 @@ from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 
 from app.conversation.guidance import GuidanceRefused
 from app.conversation.titles import navigation_title
+from app.security.confidentiality import SUBSCRIPTION_MODES
 from app.session.events import EventLog, SessionError
 
 log = logging.getLogger(__name__)
@@ -119,7 +120,7 @@ class SessionHost(QObject):
         voice = getattr(window.service, "voice_settings", None)
         chosen = getattr(voice.current, "model", None) if voice else None
         memory = getattr(root, "memory", None)
-        subscription = getattr(getattr(window.service, "inference", None), "subscription", None)
+        inference = getattr(window.service, "inference", None)
         return {"review_required": bool(window._tool_approval_required),
                 "greeting": window._greeting_message,
                 "image_generation": bool(getattr(window.service, "image_generation_enabled", False)),
@@ -127,7 +128,8 @@ class SessionHost(QObject):
                 "live_models": list(LIVE_MODELS) if voice else [],
                 "live_model": chosen if chosen in LIVE_MODELS else DEFAULT_LIVE_MODEL,
                 "models": self._models(window, "cloud"),
-                **({} if subscription is None else {"subscription_models": self._models(window, "subscription")}),
+                **{mode + "_models": self._models(window, mode) for mode in SUBSCRIPTION_MODES
+                   if getattr(inference, mode, None) is not None},
                 "new_thread": {**self._model(window, new=True),
                                "directory": str(getattr(window.service, "selected_directory", None) or "") or None}}
 
@@ -146,8 +148,8 @@ class SessionHost(QObject):
     def _catalog(view, mode):
         """The models of one provider in a view. This computer has none to choose from here."""
         inference = view.service.inference
-        if mode == "subscription":
-            return getattr(getattr(inference, "subscription", None), "catalog", None)
+        if mode in SUBSCRIPTION_MODES:
+            return getattr(getattr(inference, mode, None), "catalog", None)
         return getattr(inference, "cloud_model_catalog", None) if mode == "cloud" else None
 
     def _models(self, view, mode):
@@ -449,6 +451,8 @@ class SessionHost(QObject):
         def find():
             view = self._threads.shared().get(thread_id) or self._threads.owner.window
             inference = view.service.inference
+            if getattr(inference, "mode", None) == "claude":
+                raise SessionError("unavailable", "Claude cannot write down speech. Choose another model on the computer.")
             if getattr(inference, "mode", None) == "subscription":
                 if not inference.subscription.ready:
                     raise SessionError("unavailable", "Sign in to the subscription on the computer to use speech.")

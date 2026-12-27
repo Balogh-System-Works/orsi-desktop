@@ -23,6 +23,8 @@ from tests.test_subscription_engine import MODELS, FakeAccount, FakeServer, text
 
 
 class WindowAccount(FakeAccount):
+    provider_name, can_sign_out, finds_sign_in = "ChatGPT", True, False
+
     def __init__(self, server, *, signed_in=True):
         super().__init__(server)
         self.signing_in, self.error, self.observers, self.refreshed = False, None, [], 0
@@ -95,7 +97,7 @@ def test_api_models_and_the_plan_are_never_offered_together(opened):
     assert here.inference.mode == "subscription" and offered(here) == {"subscription"}
     here.window.composer_model_selector.showPopup()
     assert [key for key, button in here.picker.buttons.items() if not button.isHidden()] == ["subscription"]
-    assert names(here.picker) == [model.name for model in MODELS] and here.picker.account.isVisible()
+    assert names(here.picker) == [model.name for model in MODELS] and here.picker.accounts["subscription"].isVisible()
     here.picker._choose(here.picker.models.item(1))
     assert not here.picker.isVisible()
     assert here.inference.subscription.active_model == MODELS[1].id
@@ -134,7 +136,7 @@ def test_without_a_sign_in_nothing_is_sent_and_the_draft_stays(opened, monkeypat
     here.app.processEvents()
     assert here.window.input.toPlainText() == "Synthetic draft" and not here.service.store.messages()
     here.window.composer_model_selector.showPopup()
-    assert here.picker.provider == "subscription" and here.picker.account.button.isVisible()
+    assert here.picker.provider == "subscription" and here.picker.accounts["subscription"].button.isVisible()
 
 
 def test_signing_in_and_out_updates_the_window_from_another_thread(opened, monkeypatch):
@@ -142,33 +144,33 @@ def test_signing_in_and_out_updates_the_window_from_another_thread(opened, monke
     pages = []
     monkeypatch.setattr("app.ui.subscription.QDesktopServices.openUrl", lambda url: pages.append(url.toString()))
     here.account.sign_in = lambda: "https://auth.openai.com/synthetic"
-    here.window.subscription_panel._act()
+    here.window.subscription_panels["subscription"]._act()
     QTest.qWait(100)
     assert pages == ["https://auth.openai.com/synthetic"]
     here.account.set(True)
     here.account.changed()
     here.app.processEvents()
     assert here.window.composer_model_selector.currentText() == MODELS[0].name
-    here.window.subscription_panel._act()
+    here.window.subscription_panels["subscription"]._act()
     QTest.qWait(100)
     assert not here.inference.subscription.ready
-    assert "Sign in" in str(here.window.subscription_panel.button.text())
+    assert "Sign in" in str(here.window.subscription_panels["subscription"].button.text())
 
 
 def test_a_failed_sign_in_is_explained(opened):
     here = opened(signed_in=False)
     here.account.sign_in = Mock(side_effect=InferenceUnavailable("Codex is not installed."))
-    here.window.subscription_panel._act()
+    here.window.subscription_panels["subscription"]._act()
     QTest.qWait(100)
-    assert str(here.window.subscription_panel.feedback.text()) == "Codex is not installed."
+    assert str(here.window.subscription_panels["subscription"].feedback.text()) == "Codex is not installed."
 
 
 def test_usage_shows_both_windows_of_the_plan(opened):
     here = opened()
     here.window.composer_model_selector.showPopup()
-    assert not here.picker.account.rows and not here.picker.findChildren(UsageRow)  # Settings and the inspector show it.
+    assert not here.picker.accounts["subscription"].rows and not here.picker.findChildren(UsageRow)  # Settings and the inspector show it.
     here.picker.hide()
-    rows = here.window.subscription_panel.rows
+    rows = here.window.subscription_panels["subscription"].rows
     assert [str(row.name.text()) for row in rows] == ["5-hour limit", "Weekly limit"]
     assert [row.bar.used for row in rows] == [42, 91]
     assert "42% used" in str(rows[0].detail.text()) and here.account.refreshed

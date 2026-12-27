@@ -92,7 +92,8 @@ class _HistoricalToolFailure(BaseModel):
 
 _OperationName = Literal["shell.run", "project.verify", "project.inspect", "application.launch",
     "filesystem.write_text", "filesystem.edit_text", "filesystem.copy", "filesystem.move",
-    "filesystem.mkdir", "filesystem.trash", "deploy.publish", "deploy.rollback", "other"]
+    "filesystem.mkdir", "filesystem.trash", "deploy.publish", "deploy.rollback",
+    "claude.command", "claude.write", "claude.edit", "other"]
 
 
 class ToolStop(BaseModel):

@@ -18,6 +18,8 @@ In Subscription mode, Live runs on your ChatGPT plan through Codex. Choose **Liv
 
 Dictation works as well. With **Dictation · ChatGPT plan** selected, the recording is transcribed by a model of your plan that accepts audio. If your plan has none, dictation is unavailable in this mode.
 
+Claude can't listen or speak, so Live and dictation need ChatGPT or Cloud. Offline speech packs work with every mode.
+
 ## Checking a session
 
 Use headphones and a disposable workspace. Put `1200 647` in a file named `counts.txt`. Ask Live to sum the two counts, interrupt a spoken update and confirm the worker continues. Approve any file access in the app. Listen for **1,847** after progress ends. With manual readback enabled, request the excerpt from the task menu. Check mute and unmute, disconnect, reconnect and verify the task does not run twice. Switch workspaces and verify that the previous task is unavailable for readback.

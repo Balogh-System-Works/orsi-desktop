@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QHBoxLayout, QListWidget, QListWidgetItem, QVBoxLayout
 
+from app.settings.paths import PATHS
 from app.ui.localization import QFrame, QLabel, QLineEdit, QToolButton, ui_text
 from app.ui.motion import OpeningFade
 from app.ui.subscription import SubscriptionPanel
@@ -17,9 +18,24 @@ PROVIDERS = {
     "local": ("This PC", "Runs on this computer. Nothing is sent to a provider."),
     "cloud": ("OpenAI API", "Billed by use to your API key."),
     "subscription": ("ChatGPT", ""),
+    "claude": ("Claude", ""),
 }
 WIDTH, HEIGHT, RAIL = 380, 420, 56
+PLAN_ROWS = 4  # Every plan shows this many models at once, so switching between plans never changes the height.
 LOGO = Path(__file__).with_name("assets") / "openai.svg"
+# Anthropic has to agree before anybody passes its logo on, so O.R.S.I. ships without it. A file that the user put
+# here themself is shown on this PC only. The state folder is never committed or packaged.
+CLAUDE_LOGO = PATHS.root / "state" / "logos" / "claude.svg"
+
+
+def _own_logo(ink):
+    """The user's own Claude logo in the given ink, or None when there is none to draw."""
+    try:
+        data = CLAUDE_LOGO.read_bytes() if CLAUDE_LOGO.stat().st_size <= 65_536 else b""
+    except OSError:
+        return None
+    logo = QSvgRenderer(data.replace(b"#d9dde3", ink.name().encode("ascii"))) if data else None
+    return logo if logo is not None and logo.isValid() else None
 
 
 def provider_icon(widget, provider, size=18, ink=None):
@@ -43,6 +59,16 @@ def provider_icon(widget, provider, size=18, ink=None):
         path.cubicTo(19, 7.6, 19.4, 15.5, 14.5, 15.5)
         path.closeSubpath()
         painter.drawPath(path)
+    elif provider == "claude":
+        logo = _own_logo(ink)
+        if logo is not None:
+            logo.render(painter, QRectF(1, 1, 18, 18))
+        else:
+            # A speech bubble of our own, which cannot be taken for anybody's logo.
+            painter.drawRoundedRect(QRectF(2.5, 3.5, 15, 10.5), 3, 3)
+            painter.drawPolyline([QPointF(6.5, 14), QPointF(6.5, 17.2), QPointF(10, 14)])
+            for x in (6.8, 10, 13.2):
+                painter.drawPoint(QPointF(x, 8.8))
     else:
         logo = QSvgRenderer(LOGO.read_bytes().replace(b"#d9dde3", ink.name().encode("ascii")))
         logo.render(painter, QRectF(1, 1, 18, 18))
@@ -54,10 +80,11 @@ def provider_icon(widget, provider, size=18, ink=None):
 class ModelPicker(QFrame):
     """A popup beside the plain selector. The selector keeps the choices, so both always agree."""
 
-    def __init__(self, selector, link):
+    def __init__(self, selector, links):
         super().__init__(selector, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.NoDropShadowWindowHint)
-        self.selector, self.link, self.provider = selector, link, None
+        self.selector, self.provider = selector, None
+        self.plan_height = 0
         self.setObjectName("modelPicker")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAccessibleName(ui_text("Provider and model"))
@@ -105,16 +132,24 @@ class ModelPicker(QFrame):
         self.note = QLabel(self)
         self.note.setObjectName("settingsDescription")
         self.note.setWordWrap(True)
-        self.account = SubscriptionPanel(link, compact=True, parent=self)
-        for widget in (self.title, self.search):
-            body.addWidget(widget)
+        self.accounts = {mode: SubscriptionPanel(link, compact=True, parent=self) for mode, link in links.items()}
+        self.search.setFixedHeight(28)
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        head.addWidget(self.title)
+        head.addStretch(1)
+        head.addWidget(self.search, 3)
+        self.title.setFixedHeight(28)  # The same with and without the search beside it.
+        body.addLayout(head)
         body.addWidget(self.models)
         body.addStretch(1)
         body.addWidget(self.note)
-        body.addWidget(self.account)
+        for account in self.accounts.values():
+            body.addWidget(account)
         layout.addLayout(body, 1)
         self.setFixedWidth(WIDTH)
-        link.changed.connect(self._refresh)
+        for link in links.values():
+            link.changed.connect(self._refresh)
 
     def _refresh(self):
         if self.isVisible():
@@ -139,7 +174,8 @@ class ModelPicker(QFrame):
         self.title.setText(ui_text(name))
         self.note.setText(ui_text(note) if note else "")
         self.note.setVisible(bool(note))
-        self.account.setVisible(provider == "subscription")
+        for mode, account in self.accounts.items():
+            account.setVisible(mode == provider)
         self.search.setVisible(sum(1 for _ in self._entries(provider)) > 6)
         self._fill()
         self._fit()
@@ -147,10 +183,14 @@ class ModelPicker(QFrame):
     def _fit(self):
         """As tall as its content, standing on the selector it belongs to."""
         self.models.setVisible(self.models.count() > 0)
-        self.models.setFixedHeight(min(260, 4 + sum(max(34, self.models.sizeHintForRow(row))
-                                                    for row in range(self.models.count()))))
+        rows = [self.models.sizeHintForRow(row) for row in range(self.models.count())]
+        plan = self.provider in self.accounts
+        self.models.setFixedHeight(PLAN_ROWS * max(rows) + 2 * self.models.frameWidth() if plan and rows else
+                                   min(260, 4 + sum(max(34, row) for row in rows)))
         self.layout().activate()
-        self.setFixedHeight(max(sum(not button.isHidden() for button in self.buttons.values()) * 46 + 14, min(HEIGHT, self.layout().sizeHint().height())))
+        if plan and rows:
+            self.plan_height = self.layout().sizeHint().height()
+        self.setFixedHeight(max(self.plan_height if plan else 0, sum(not button.isHidden() for button in self.buttons.values()) * 46 + 14, min(HEIGHT, self.layout().sizeHint().height())))
         bounds = self.selector.screen().availableGeometry()
         anchor = self.selector.mapToGlobal(QPoint(self.selector.width(), 0))
         x = max(bounds.left(), min(anchor.x() - self.width(), bounds.right() - self.width() + 1))
@@ -172,6 +212,7 @@ class ModelPicker(QFrame):
                 item.setIcon(_check(self.selector, visible=False))
         if self.models.currentItem() is None and self.models.count():
             self.models.setCurrentRow(0)
+        self.models.scrollToItem(self.models.currentItem())
 
     def _choose(self, item):
         index = item.data(Qt.ItemDataRole.UserRole)
@@ -252,7 +293,7 @@ QToolButton#modelProvider:hover { background: #3e4551; }
 QToolButton#modelProvider:checked { background: #414753; }
 QLineEdit#modelSearch {
     background: #262a33; color: #dedee0; border: 1px solid #4b505d; border-radius: 8px;
-    padding: 6px 10px; font-family: Saira; font-size: 13px;
+    padding: 2px 10px; font-family: Saira; font-size: 13px;
 }
 QListWidget#modelChoices {
     background: transparent; color: #dedee0; border: none; outline: none; font-family: Saira; font-size: 13px;
@@ -267,5 +308,5 @@ QPushButton {
 QPushButton:hover { background: #4b5261; }
 QPushButton:disabled { color: #777d8b; }
 QListWidget#modelChoices QScrollBar:vertical { width: 6px; margin: 4px 0; }
-QListWidget#modelChoices QScrollBar::handle:vertical { background: #3f4149; border-radius: 3px; min-height: 36px; }
+QListWidget#modelChoices QScrollBar::handle:vertical { background: #657385; border: none; border-radius: 2px; margin: 0 1px; min-height: 28px; }
 """

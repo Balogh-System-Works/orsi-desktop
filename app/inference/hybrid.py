@@ -157,10 +157,12 @@ class HybridInferenceEngine(InferenceEngine):
                  cloud: InferenceEngine | None,
                  default_mode: str = "local", local_error: str | None = None,
                  fallback_to_local: bool = True, model_catalog=None, local_factory=None,
-                 credential_provider=None, connection_id="cloud-chat", subscription: InferenceEngine | None = None):
+                 credential_provider=None, connection_id="cloud-chat", subscription: InferenceEngine | None = None,
+                 claude: InferenceEngine | None = None):
         self.local = local
         self.cloud = cloud
         self.subscription = subscription
+        self.claude = claude
         self.credential_provider = credential_provider
         self.connection_id = connection_id
         if credential_provider is not None and cloud is not None:
@@ -193,6 +195,8 @@ class HybridInferenceEngine(InferenceEngine):
             modes.append("cloud")
         if self.subscription is not None:
             modes.append("subscription")
+        if self.claude is not None:
+            modes.append("claude")
         return tuple(modes)
 
     @property
@@ -222,7 +226,7 @@ class HybridInferenceEngine(InferenceEngine):
         self._each_remote("set_attachment_store", store)
 
     def _each_remote(self, name, *values):
-        for engine in (self.cloud, self.subscription):
+        for engine in (self.cloud, self.subscription, self.claude):
             method = getattr(engine, name, None)
             if callable(method):
                 method(*values)
@@ -317,7 +321,7 @@ class HybridInferenceEngine(InferenceEngine):
         self._each_remote("set_text_observer", observer)
 
     def set_activity_observer(self, observer=None):
-        for engine in (self.local, self.cloud, self.subscription):
+        for engine in (self.local, self.cloud, self.subscription, self.claude):
             setter = getattr(engine, "set_activity_observer", None)
             if callable(setter):
                 setter(observer)
@@ -462,7 +466,7 @@ class HybridInferenceEngine(InferenceEngine):
                 except Exception:
                     credential_failure = True
             self._closed = True
-            engines = (self.local, self._pending_local, self.cloud, self.subscription)
+            engines = (self.local, self._pending_local, self.cloud, self.subscription, self.claude)
         for engine in engines:
             close = getattr(engine, "close", None)
             if callable(close):

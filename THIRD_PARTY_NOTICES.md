@@ -335,6 +335,10 @@ the provider in use. It is a trademark of OpenAI and is not covered by this
 project's license. It does not imply an endorsement. The outline data comes from
 [T3 Code](https://github.com/pingdotgg/t3code) (MIT).
 
+Claude and Claude Code are trademarks of Anthropic. This project does not include
+Anthropic's logo and shows an icon of its own. A `state/logos/claude.svg` that a
+user adds is shown on their computer only and is not part of any distribution.
+
 ## Source distribution and optional runtimes
 
 This distribution contains application source, licensed font and icon assets,

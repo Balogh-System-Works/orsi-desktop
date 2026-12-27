@@ -40,7 +40,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget as QtWidget
 from PySide6.QtWidgets import (QApplication, QBoxLayout, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QMenu, QStackedLayout, QToolButton, QVBoxLayout)
 
-from app.security.confidentiality import is_remote
+from app.security.confidentiality import SUBSCRIPTION_MODES, is_remote, is_subscription
 from app.security.host_access import HostReadScope
 from app.settings.model_capabilities import profile_label
 from app.inference.engine import InferenceUnavailable
@@ -305,6 +305,9 @@ class ChatSurface(QWidget):
         del event
         painter = QPainter(self)
         self.paint_background_region(painter, QRectF(self.rect()), QRectF(self.rect()))
+
+
+NO_SPEECH = ui_extra("{provider} cannot listen or speak. Switch to ChatGPT or Cloud in Settings > Models to use speech.")
 
 
 @dataclass
@@ -600,12 +603,13 @@ class MainWindow(QMainWindow):
         # Settings is a sibling of the chat root, so its controls never inherit blur.
         self.settings_panel = SettingsPanel(self)
 
-        account = getattr(getattr(inference, "subscription", None), "account", None)
-        self.subscription_link = None
-        if account is not None:
-            from app.ui.subscription import SubscriptionLink
-            self.subscription_link = SubscriptionLink(account, self)
-            self.subscription_link.changed.connect(self._subscription_changed)
+        self.subscription_links = {}
+        for mode in SUBSCRIPTION_MODES:
+            account = getattr(getattr(inference, mode, None), "account", None)
+            if account is not None:
+                from app.ui.subscription import SubscriptionLink
+                link = self.subscription_links[mode] = SubscriptionLink(account, self)
+                link.changed.connect(self._subscription_changed)
         self.model_selector = ScrollSafeComboBox()
         self.model_selector.setObjectName("modelSelector")
         self.model_selector.setFixedHeight(38)
@@ -617,8 +621,8 @@ class MainWindow(QMainWindow):
                 label = ui_text("Local")
                 if mode == "cloud":
                     label = ui_text("Cloud · {provider}", provider=inference.cloud_provider_name)
-                elif mode == "subscription":
-                    label = ui_text("Subscription · {provider}", provider=inference.subscription.provider_name)
+                elif mode in SUBSCRIPTION_MODES:
+                    label = ui_text("Subscription · {provider}", provider=getattr(inference, mode).provider_name)
                 self.model_selector.addItem(label, mode)
             self._sync_inference_selector()
             self.model_selector.currentIndexChanged.connect(self._select_inference_mode)
@@ -831,10 +835,10 @@ class MainWindow(QMainWindow):
         self.composer_model_selector = composer_selector(composer_row, "Model", 190)
         self.composer_model_selector.setToolTip(ui_text('Model for your next message'))
         self.composer_model_selector.view().setMinimumWidth(300)
-        if self.subscription_link is not None:
+        if self.subscription_links:
             from app.ui.model_picker import ModelPicker
             self.composer_model_selector.setIconSize(QSize(18, 18))
-            self.composer_model_selector.picker = ModelPicker(self.composer_model_selector, self.subscription_link)
+            self.composer_model_selector.picker = ModelPicker(self.composer_model_selector, self.subscription_links)
             self.theme_controller.changed.connect(self._sync_composer_models)
         self.reasoning_selector = ReasoningSelector(composer_row)
         toolbar.addWidget(self.composer_tools, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1048,8 +1052,9 @@ class MainWindow(QMainWindow):
 
     def _speech_backend(self):
         """Who writes down speech, and whether it is connected. A subscription never uses the API key for it."""
-        if getattr(self.inference, "mode", None) == "subscription":
-            return self.inference.subscription, self.inference.subscription.ready
+        if is_subscription(self.inference):
+            backend = getattr(self.inference, self.inference.mode)
+            return backend, backend.ready
         return getattr(self.inference, "cloud", None), bool(getattr(self.inference, "cloud_has_api_key", False))
 
     def _dictation_current(self):
@@ -1064,7 +1069,7 @@ class MainWindow(QMainWindow):
         if restricted_local():
             self._attachment_notice("GPT Transcribe is disabled in Restricted Local mode.")
             return
-        subscription = getattr(self.inference, "mode", None) == "subscription"
+        subscription = is_subscription(self.inference)
         prepare = getattr(self.inference, "prepare_cloud_credentials", None)
         if not subscription and callable(prepare) and not getattr(self.inference, "cloud_has_api_key", False):
             try:
@@ -1074,6 +1079,9 @@ class MainWindow(QMainWindow):
                 return
         cloud, connected = self._speech_backend()
         transcribe = getattr(cloud, "transcribe_voice", None)
+        if subscription and not callable(transcribe):
+            self._attachment_notice(ui_text(NO_SPEECH, provider=cloud.provider_name))
+            return
         if not callable(transcribe) or not connected:
             self._attachment_notice("Sign in with ChatGPT in Settings > Models to use speech." if subscription
                                     else "Connect OpenAI in Settings to use GPT Transcribe.")
@@ -1166,7 +1174,9 @@ class MainWindow(QMainWindow):
         self.input.clear()
         self._live_caption.reset()
         if backend is None:
-            live.unavailable("Select OpenAI Cloud or your subscription to use Live, or choose push-to-talk.")
+            live.unavailable(ui_text(NO_SPEECH, provider=getattr(self.inference, self.inference.mode).provider_name)
+                             if is_subscription(self.inference) else
+                             "Select OpenAI Cloud or your ChatGPT plan to use Live, or choose push-to-talk.")
         elif not self._ensure_remote_ready():
             live.unavailable("Connect an OpenAI account to use Live, or choose push-to-talk.")
         elif self._voice_view_active and not getattr(self, "_closing", False):
@@ -1668,8 +1678,8 @@ class MainWindow(QMainWindow):
         if self._live_voice is not None:
             self._live_voice.reset_chat()
         self.voice_settings_page.revoke()
-        if self.subscription_link is not None:
-            self.subscription_link.close()
+        for link in self.subscription_links.values():
+            link.close()
         self._ptt.shutdown()
         self.history_dock.set_open(False, animated=False)
         if self._history_list_worker is not None:
@@ -3902,8 +3912,8 @@ class MainWindow(QMainWindow):
                 read_status += f" · Move {approval_mode}"
             if "filesystem.trash" in getattr(self.service, "agent_capabilities", ()):
                 read_status += f" · Trash {approval_mode}"
-            if self.inference.mode == "subscription":
-                return (ui_text('Ready · Subscription · Agent · {value_0}', value_0=f'{read_status}') if self.inference.subscription.ready
+            if is_subscription(self.inference):
+                return (ui_text('Ready · Subscription · Agent · {value_0}', value_0=f'{read_status}') if self._subscription_ready()
                         else ui_text('Sign-in needed · Agent · {value_0}', value_0=f'{read_status}'))
             if self.inference.mode == "cloud":
                 return (
@@ -3912,8 +3922,8 @@ class MainWindow(QMainWindow):
                     else ui_text('Ready · Cloud · Agent · {value_0}', value_0=f'{read_status}')
                 )
             return ui_text('Ready · Local · Agent · {value_0}', value_0=f'{read_status}')
-        if self.inference.mode == "subscription":
-            return (ui_text('Ready · Subscription · Chat only') if self.inference.subscription.ready
+        if is_subscription(self.inference):
+            return (ui_text('Ready · Subscription · Chat only') if self._subscription_ready()
                     else ui_text('Sign-in needed · Chat only'))
         if self.inference.mode == "cloud":
             return (
@@ -3967,15 +3977,16 @@ class MainWindow(QMainWindow):
             self._attachment_notice(ui_text('Local mode allows one attachment per message. Remove the extra attachments to continue.'))
         self._update_context_window()
         self.activity.set_activity(self._ready_status())
-        if self.inference.mode == "subscription":
-            self.subscription_link.refresh()  # Starts Codex now, so the first message does not wait for it.
+        if self.inference.mode in self.subscription_links:
+            # Starts the provider's program now, so the first message does not wait for it.
+            self.subscription_links[self.inference.mode].refresh()
         if self.threads:
             self.threads.refresh()  # The list shows who answers.
 
     def _sync_cloud_model_selector(self):
         self._sync_image_settings(busy=self.thread is not None or self._settings_busy)
         catalog = self._remote_catalog()
-        self.cloud_model_label.setText(ui_text('Subscription Model') if getattr(self.inference, "mode", None) == "subscription"
+        self.cloud_model_label.setText(ui_text('Subscription Model') if is_subscription(self.inference)
                                        else ui_text('Cloud Model'))
         available = catalog is not None
         self.api_models_panel.setVisible(bool(available and self.inference.mode == "cloud"
@@ -4035,6 +4046,8 @@ class MainWindow(QMainWindow):
         self.settings_panel.image_hint.setText(
             ui_text('With a subscription, ChatGPT chooses the model, size and quality of each image.') if chosen_by_provider else
             "" if available and store is not None else
+            ui_text('Claude cannot make images. Switch to ChatGPT or Cloud for that.') if self.inference is not None
+                and self.inference.mode == "claude" else
             ui_text('Image generation is unavailable in the current mode. Choose a supported cloud model in Models.'))
 
     def _open_image_settings(self):
@@ -4103,13 +4116,12 @@ class MainWindow(QMainWindow):
         mode = getattr(self.inference, "mode", "local")
         local = getattr(self.inference, "model_catalog", None)
         cloud, remote = getattr(self.inference, "cloud_model_catalog", None), self._remote_catalog()
-        subscription = getattr(getattr(self.inference, "subscription", None), "catalog", None)
         selector = self.composer_model_selector
         selector.blockSignals(True)
         selector.clear()
         # A subscription and paid API models are never offered side by side. Settings changes between them.
         offered = [option for option in getattr(self.inference, "available_modes", ("local",))
-                   if (option == "subscription") == (mode == "subscription")]
+                   if (option in SUBSCRIPTION_MODES) == (mode in SUBSCRIPTION_MODES)]
         for option in offered:
             if option == "local":
                 models = getattr(local, "models", ())
@@ -4123,11 +4135,13 @@ class MainWindow(QMainWindow):
                     selector.addItem(profile_label(profile), "cloud:" + profile.id)
                 if not profiles:
                     selector.addItem(ui_text('Cloud'), "cloud:")
-            elif option == "subscription":
-                for profile in subscription.profiles:
-                    selector.addItem(profile_label(profile), "subscription:" + profile.id)
-                if not subscription.profiles:
-                    selector.addItem(ui_text('Subscription'), "subscription:")
+            elif option in SUBSCRIPTION_MODES:
+                backend = getattr(self.inference, option)
+                for profile in backend.catalog.profiles:
+                    selector.addItem(profile_label(profile), option + ":" + profile.id)
+                if not backend.catalog.profiles:
+                    selector.addItem(ui_text('Subscription') if option == "subscription" else backend.provider_name,
+                                     option + ":")
         current_id = getattr(remote if is_remote(self.inference) else local, "current_id", None)
         selector.setCurrentIndex(selector.findData(mode + ":" + (current_id or "")))
         icon_width = 0
@@ -4241,15 +4255,21 @@ class MainWindow(QMainWindow):
 
     def _ensure_remote_ready(self, mode=None) -> bool:
         """Whether the provider of a mode can be used. The user connects it, never a request."""
-        if (mode or self.inference.mode) != "subscription":
+        mode = mode or self.inference.mode
+        if mode not in SUBSCRIPTION_MODES:
             return self._ensure_cloud_ready()
         from app.security.confidentiality import restricted_local
         if restricted_local() or getattr(self, "_closing", False):
             return False
-        if self.inference.subscription.ready:
+        if self._subscription_ready(mode):
             return True
-        self._attachment_notice("Sign in with ChatGPT first. Open the model list below, or Settings > Models.")
+        self._attachment_notice("Sign in with ChatGPT first. Open the model list below, or Settings > Models."
+                                if mode == "subscription" else
+                                "Sign in to Claude Code first. Open the model list below, or Settings > Models.")
         return False
+
+    def _subscription_ready(self, mode=None):
+        return getattr(self.inference, mode or self.inference.mode).ready
 
     def _subscription_changed(self):
         """The account, its models or its usage changed, possibly while another thread was in view."""
@@ -4262,7 +4282,7 @@ class MainWindow(QMainWindow):
 
     def _remote_catalog(self):
         """The models of the provider in use. Local mode keeps showing the Cloud choice, as before."""
-        if getattr(self.inference, "mode", None) == "subscription":
+        if is_subscription(self.inference):
             return self.inference.remote_model_catalog
         return getattr(self.inference, "cloud_model_catalog", None)
 

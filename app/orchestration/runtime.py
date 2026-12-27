@@ -249,6 +249,13 @@ class AgentRuntime(ToolHost):
                  host_access_policy, cancellation, settled_observer, settled_batch_observer, response_observer,
                  continuation_guard, capability_names, activity_observer, commentary_observer, continuation=None,
                  context_observer=None, goal_request=None, retain_settled_evidence=False, guidance_inbox=None):
+        if getattr(remote_backend(self.model), "runs_tasks", False) is True:
+            from app.orchestration.claude_run import run_with_claude
+            return run_with_claude(self, messages, store=store, session_id=session_id, turn_id=turn_id,
+                portable_root=portable_root, allowed_read_roots=allowed_read_roots, host_access_policy=host_access_policy,
+                cancellation=cancellation, settled_observer=settled_observer, capability_names=capability_names,
+                activity_observer=activity_observer, commentary_observer=commentary_observer,
+                context_observer=context_observer, guidance_inbox=guidance_inbox)
         from app.conversation.recovery import retire_stale_sources
         started = self._timestamp()
         # Respect the configured task deadline; the provider owns each request timeout.

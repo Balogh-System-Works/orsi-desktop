@@ -86,7 +86,7 @@ def incomplete_notice(completion, content, status=None):
     detail = status
     if not detail and completion.failure_message and completion.failure_message not in content:
         detail = completion.failure_message
-    if stop and stop.reason == "outcome_unknown" and stop.operation == "shell.run":
+    if stop and stop.reason == "outcome_unknown" and stop.operation in {"shell.run", "claude.command"}:
         indication = ui_extra("Shell command outcome uncertain. Check its effects before retrying.")
     elif stop and stop.reason == "review_required":
         indication = ui_extra("Tool recovery paused. Check Review interrupted operations before continuing.")

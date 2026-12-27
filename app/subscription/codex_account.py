@@ -112,6 +112,9 @@ def read_models(entries, limits):
 
 class CodexAccount:
     """Shared by every thread of a profile. Nothing starts until the mode is used or its settings are opened."""
+    provider_name = "ChatGPT"
+    can_sign_out = True
+    finds_sign_in = False
 
     def __init__(self, home, *, start=CodexServer.start):
         self.home = home
@@ -410,7 +413,8 @@ class SubscriptionCatalog:
         model = self._profile(self.current_id)
         if model is None:
             # Before the first sign-in there is no list yet.
-            model = SubscriptionModel(id="codex", name="Codex", max_input_tokens=_DEFAULT_WINDOW * 95 // 100,
+            model = getattr(self.account, "placeholder", None) or SubscriptionModel(
+                id="codex", name="Codex", max_input_tokens=_DEFAULT_WINDOW * 95 // 100,
                 max_output_tokens=_REPLY_TOKENS, supported_reasoning_efforts=("medium",), reasoning_effort="medium")
         effort = self._selection.efforts.get(model.id)
         return model.model_copy(update={"reasoning_effort": effort}) if effort in model.supported_reasoning_efforts else model
