@@ -1,5 +1,10 @@
 """Live on a subscription: the call goes through Codex, the work stays with O.R.S.I. No sound and no network here."""
+import json
 import os
+from pathlib import Path
+import re
+import subprocess
+import sys
 from queue import SimpleQueue
 from types import SimpleNamespace
 
@@ -7,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import QObject, Signal
+from PySide6.QtQml import QJSEngine
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -109,6 +115,102 @@ def test_sound_goes_both_ways_only_while_connected(call):
     call.wire.input_audio(b"\1\0" * 480)
     call.host.sound.emit(b"\2\0" * 960)
     assert len(call.said) == len(call.heard) == 1
+
+
+# Blocks of 40 ms as a phone sends them. Every spoken block has a loudness of its own, so what WebRTC gets tells which one it is.
+SPEAK = """
+var made = {};
+function registerProcessor(name, kind) { made[name] = kind; }
+SOURCE
+function speak(arrivals, seconds) {
+  const player = new made.speak(), output = new Float32Array(128), heard = [];
+  let next = 0, last = -1;
+  for (let now = 0; now < seconds; now += 128 / 24000) {
+    for (; next < arrivals.length && arrivals[next][1] <= now; next++) {
+      const [index, , talks] = arrivals[next], block = new Float32Array(960);
+      for (let at = 0; at < 960; at++) block[at] = talks ? .1 + index * .001 : at % 2 ? .004 : -.004;
+      player.port.onmessage({ data: block });
+    }
+    output.fill(0);
+    player.process([], [[output]]);
+    const block = Math.round((output[64] - .1) / .001);
+    if (output[64] > .09 && block !== last) heard.push([last = block, now - block * .04]);
+  }
+  return JSON.stringify(heard);
+}"""
+
+
+@pytest.fixture(scope="module")
+def speak():
+    QApplication.instance() or QApplication([])
+    page = Path(codex_live.__file__).with_suffix(".html").read_text("utf-8")
+    engine = QJSEngine()
+    source = engine.evaluate(re.search(r"const RATE = .*?\n}\);`;", page, re.S)[0] + " WORKLET").toString()
+    # Qt's engine loses "this" in the functions of a derived constructor, so the classes stand alone here.
+    source = source.replace(" extends AudioWorkletProcessor", "").replace("super();", "this.port = { postMessage() {} };")
+    loaded = engine.evaluate(SPEAK.replace("SOURCE", source))
+    assert not loaded.isError(), loaded.toString()
+
+    def run(arrives, blocks=400):
+        arrivals = [[index, arrives(index * .04), talks(index)] for index in range(blocks)]
+        result = engine.evaluate(f"speak({json.dumps(arrivals)}, {blocks * .04 + 3})")
+        assert not result.isError(), result.toString()
+        return json.loads(result.toString())
+    return run
+
+
+def talks(index):
+    return index % 50 < 35  # 1.4 seconds of words, then a pause of 0.6.
+
+
+SPOKEN = [index for index in range(400) if talks(index)]
+
+
+def test_the_users_words_reach_the_call_at_once(speak):
+    heard = speak(lambda spoken: spoken)
+    assert [block for block, _ in heard] == SPOKEN and max(late for _, late in heard) < .15
+
+
+def test_a_held_up_network_does_not_delay_the_rest_of_the_call(speak):
+    # The sound of 0.9 seconds arrives together. It stayed that late until the call ended.
+    heard = speak(lambda spoken: 4.9 if 4 <= spoken < 4.9 else spoken)
+    late = dict(heard)
+    assert max(late.values()) > .8 and max(late[block] for block in SPOKEN if block >= 200) < .25
+    assert [block for block, _ in heard] == SPOKEN  # Made up for in the pauses. No word is lost.
+
+
+def test_a_long_hold_up_loses_no_words_either(speak):
+    # Three seconds need a few more pauses to make up for.
+    heard = speak(lambda spoken: 7 if 4 <= spoken < 7 else spoken, blocks=500)
+    assert [block for block, _ in heard] == [index for index in range(500) if talks(index)] and heard[-1][1] < .25
+
+
+# The real page, in a process of its own because a browser engine stays loaded until the end.
+PRIORITY = """
+import ctypes, os, sys
+sys.path.insert(0, os.getcwd())
+from PySide6.QtCore import QCoreApplication, QObject, Qt, QTimer
+QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
+from PySide6.QtWidgets import QApplication
+app = QApplication([])
+from app.voice.codex_live import _open_page
+root = QObject()
+profile, page, host = _open_page(root)
+def tell():
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = ctypes.c_void_p(kernel.OpenProcess(0x1000, False, page.renderProcessPid()))
+    print("priority", kernel.GetPriorityClass(handle), flush=True)
+    os._exit(0)
+host.offer_made.connect(lambda _: QTimer.singleShot(500, tell))
+app.exec()
+"""
+
+
+def test_the_sound_of_the_call_does_not_wait_for_the_rest_of_the_pc():
+    done = subprocess.run([sys.executable, "-I", "-B", "-c", PRIORITY], cwd=Path(__file__).parents[1], capture_output=True,
+                          text=True, timeout=60, env={**os.environ, "QT_QPA_PLATFORM": "offscreen"})
+    assert "priority 32" in done.stdout, done.stderr[-500:]  # Normal. A hidden page has 64, which is idle.
 
 
 def test_updates_are_screened_and_only_spoken_ones_are_confirmed(call):

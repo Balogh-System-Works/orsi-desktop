@@ -34,12 +34,13 @@ _PAGE = Path(__file__).with_name("page")
 _FILES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/text.js": ("text.js", "text/javascript"), "/artwork.js": ("artwork.js", "text/javascript"),
           "/voice.js": ("voice.js", "text/javascript"), "/sound.js": ("sound.js", "text/javascript"),
-          "/app.css": ("app.css", "text/css")}
+          "/app.css": ("app.css", "text/css"), "/app.webmanifest": ("app.webmanifest", "application/manifest+json")}
+_ICONS = {f"/icon-{side}.png": side for side in (180, 192, 512)}  # An iPhone takes the first, Android the others.
 _FONT = Path(__file__).parents[1] / "ui" / "assets" / "fonts" / "Saira.ttf"
 _HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-                               "img-src 'self' blob:; font-src 'self'; "
+                               "img-src 'self' blob:; font-src 'self'; manifest-src 'self'; "
                                "form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
@@ -157,10 +158,11 @@ def build(host, access, addresses):
         return Response(content, media_type=kind)
 
     async def artwork(request):
-        """The bundled font and background. They hold nothing personal, so a browser may keep them."""
-        from app.session.content import background
-        content, kind = (await work(background) if request.url.path == "/background" else
-                         (await work(_FONT.read_bytes), "font/ttf"))
+        """The bundled font, background and icons. They hold nothing personal, so a browser may keep them."""
+        from app.session.content import background, icon
+        path = request.url.path
+        content, kind = (await work(background) if path == "/background" else await work(icon, _ICONS[path]) if path in _ICONS
+                         else (await work(_FONT.read_bytes), "font/ttf"))
         return Response(content, media_type=kind, headers={"Cache-Control": "private, max-age=604800"})
 
     async def picture(request):
@@ -380,7 +382,7 @@ def build(host, access, addresses):
 
     application = Starlette(routes=[
         *(Route(path, guarded(page, open_to_all=True), methods=["GET"]) for path in files),
-        *(Route(path, guarded(artwork, open_to_all=True), methods=["GET"]) for path in ("/background", "/saira.ttf")),
+        *(Route(path, guarded(artwork, open_to_all=True), methods=["GET"]) for path in ("/background", "/saira.ttf", *_ICONS)),
         Route("/api/sign-in", guarded(sign_in, open_to_all=True), methods=["POST"]),
         Route("/api/sign-out", guarded(sign_out), methods=["POST"]),
         Route("/api/snapshot", guarded(snapshot), methods=["GET"]),

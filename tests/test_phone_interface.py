@@ -270,11 +270,34 @@ def test_the_font_and_artwork_open_without_a_profile_and_may_be_kept(tmp_path, p
             status, content = stranger.ask("GET", path)
             assert status == 200 and stranger.response.headers["Content-Type"] == kind and len(content) < 600_000
             assert stranger.response.headers.get_all("Cache-Control") == ["private, max-age=604800"]
-        for path in ("/", "/app.js", "/text.js", "/artwork.js", "/app.css"):
+        for path in ("/", "/app.js", "/text.js", "/artwork.js", "/app.css", "/app.webmanifest"):
             assert stranger.ask("GET", path)[0] == 200
             assert stranger.response.headers["Cache-Control"] == "no-store"
         policy = stranger.response.headers["Content-Security-Policy"]
         assert "img-src 'self' blob:;" in policy and "unsafe" not in policy and "default-src 'none'" in policy
+
+
+def test_the_page_can_be_opened_from_a_home_screen_like_an_app(tmp_path, port, monkeypatch):
+    page = (PAGE / "index.html").read_text("utf-8")
+    assert re.search(r'name="apple-mobile-web-app-capable" content="yes"', page) and '<link rel="manifest" href="/app.webmanifest">' in page
+    with studio(tmp_path, port, monkeypatch):
+        stranger = Browser(port)
+        status, manifest = stranger.ask("GET", "/app.webmanifest")
+        assert status == 200 and stranger.response.headers["Content-Type"].startswith("application/manifest+json")
+        assert "manifest-src 'self'" in stranger.response.headers["Content-Security-Policy"]
+        manifest = json.loads(manifest) if isinstance(manifest, bytes) else manifest
+        assert (manifest["display"], manifest["start_url"], manifest["scope"]) == ("standalone", "/", "/")
+        icons = {item["src"]: item["sizes"] for item in manifest["icons"]}
+        icons[re.search(r'rel="apple-touch-icon" href="([^"]+)"', page)[1]] = "180x180"
+        for path, size in icons.items():
+            status, content = stranger.ask("GET", path)
+            image = QImage.fromData(content)
+            assert status == 200 and stranger.response.headers["Content-Type"] == "image/png" and len(content) < 100_000
+            assert f"{image.width()}x{image.height()}" == size and not image.hasAlphaChannel()
+            side = image.width()
+            assert image.pixelColor(0, 0).lightness() < 80 and image.pixelColor(side // 2, side // 2).lightness() < 80  # Only the ring is white.
+            assert any(image.pixelColor(x, side // 2).lightness() > 240 for x in range(side // 5, side // 2))
+        assert stranger.ask("GET", "/icon-64.png")[0] == 404
 
 
 # Pictures.
@@ -402,6 +425,12 @@ def test_the_page_never_reads_text_as_html_and_every_part_exists():
     assert not re.search(r"\sstyle=|\son\w+=|https?://", page)
     made = {"elapsed", "activity"}  # Drawn while O.R.S.I. works.
     assert set(re.findall(r'\$\("([\w-]+)"\)', scripts["app.js"])) - made <= set(re.findall(r'\sid="([\w-]+)"', page))
+
+
+def test_the_scripts_of_the_page_do_not_replace_each_others_functions():
+    scripts = re.findall(r'<script src="/([\w.]+)"', (PAGE / "index.html").read_text("utf-8"))  # They share one scope.
+    names = [name for script in scripts for name in re.findall(r"^(?:async )?function (\w+)", (PAGE / script).read_text("utf-8"), re.M)]
+    assert {"drawer", "follow"} <= set(names) and not {name for name in names if names.count(name) > 1}
 
 
 def test_the_image_animation_uses_the_colors_and_pace_of_the_window():

@@ -64,6 +64,9 @@ def _open_page(parent):
     profile = QWebEngineProfile(parent)
     profile.setUrlRequestInterceptor(Offline(profile))
     page = QWebEnginePage(profile, parent)
+    # Chromium runs a hidden page at idle priority. Its sound then waits for the rest of the PC, and the buffers of both
+    # sides grow with every wait until the talk lags. Loading hides the page again, so it is shown after that.
+    page.loadFinished.connect(lambda _: page.setVisible(True))
     settings = page.settings()
     settings.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
     settings.setAttribute(QWebEngineSettings.WebAttribute.WebRTCPublicInterfacesOnly, True)

@@ -40,7 +40,10 @@ body > svg { position: absolute; }
 #sign-in button { height: 50px; margin-top: 8px; border-radius: 25px; }
 
 #app { position: fixed; top: var(--shift, 0); left: 0; right: 0; display: flex; flex-direction: column; height: var(--height, 100dvh); }
+#app, #scroll { touch-action: pan-y pinch-zoom; }
 .typing { --bottom: 0px; }
+.typing footer { padding-bottom: 8px; }
+.typing #app > header { touch-action: none; }  /* It would move the whole page. */
 #menu.attention::after { content: ""; position: absolute; width: 10px; height: 10px; margin: -32px 0 0 32px; border-radius: 50%; background: var(--waiting); }
 #app > header { display: flex; align-items: center; gap: 12px; padding: calc(var(--top) + 10px) var(--side) 8px; }
 #heading { flex: 1; min-width: 0; text-align: center; }
@@ -208,13 +211,20 @@ footer { position: relative; width: 100%; max-width: 792px; margin: 0 auto; padd
 .row button { flex: 1; height: 46px; border-radius: 23px; }
 .row button:not(.main) { background: var(--surface); }
 
-#drawer { position: fixed; top: var(--shift, 0); left: 0; right: 0; height: var(--height, 100dvh); z-index: 2; display: flex; flex-direction: column; padding: calc(var(--top) + 26px) var(--side) 0; background: #090c15d9;
-  -webkit-backdrop-filter: blur(28px); backdrop-filter: blur(28px); visibility: hidden; transform: translateX(-101%); touch-action: pan-y;
-  transition: transform .26s cubic-bezier(.2, .7, .3, 1), visibility 0s .26s; }
-#drawer.open { visibility: visible; transform: none; transition: transform .26s cubic-bezier(.2, .7, .3, 1); }
-#drawer.dragged { transition: none; }
-#scrim { position: fixed; inset: 0; z-index: 2; visibility: hidden; opacity: 0; background: #05070d80; transition: opacity .22s, visibility 0s .22s; }
-#scrim.open { visibility: visible; opacity: 1; transition: opacity .22s; }
+#drawer { position: fixed; top: var(--shift, 0); left: 0; right: 0; height: var(--height, 100dvh); z-index: 2; display: flex; flex-direction: column; padding: calc(var(--top) + 26px) var(--side) 0;
+  visibility: hidden; transform: translateX(-101%); touch-action: pan-y;
+  transition: transform var(--slide, .26s) cubic-bezier(.2, .7, .3, 1), visibility 0s var(--slide, .26s); }
+#drawer.open { visibility: visible; transform: none; transition: transform var(--slide, .26s) cubic-bezier(.2, .7, .3, 1); }
+#drawer::before { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(#090c15d9, #090c15d9), url("/background") 58% center / cover #05070d; }
+/* Glass, once the drawer stands still and covers the app. The app itself is blurred, once, and the browser keeps that picture.
+   Glass that moves is blurred anew for every picture, which phones can't do smoothly, so until then the artwork covers it. */
+@media (max-width: 699px) {
+  #drawer.open:not(.dragged)::before { opacity: .4; transition: opacity .3s ease-out var(--slide, .26s); }
+  #app:has(~ #drawer.open:not(.dragged)) { filter: blur(14px); transition: filter 0s var(--slide, .26s); }
+}
+#drawer.dragged, #scrim.dragged { visibility: visible; transition: none; will-change: transform, opacity; }
+#scrim { position: fixed; inset: 0; z-index: 2; pointer-events: none; visibility: hidden; opacity: 0; background: #05070d80; transition: opacity var(--slide, .22s) cubic-bezier(.2, .7, .3, 1), visibility 0s var(--slide, .22s); }
+#scrim.open { pointer-events: auto; visibility: visible; opacity: 1; transition: opacity var(--slide, .22s) cubic-bezier(.2, .7, .3, 1); }
 #drawer nav button { display: flex; align-items: center; gap: 18px; width: 100%; height: 56px; padding: 0 6px; font-size: 21px; text-align: left; }
 #drawer nav svg { width: 28px; height: 28px; }
 #drawer h2 { margin: 22px 6px 6px; color: #afb9cc; font-size: 14px; font-weight: 500; }
@@ -222,7 +232,7 @@ footer { position: relative; width: 100%; max-width: 792px; margin: 0 auto; padd
 #threads button { display: block; width: 100%; min-height: 54px; padding: 8px 12px; border-radius: 12px; text-align: left; }
 #threads button:active, #threads [aria-current] { background: #ffffff14; }
 #threads span { display: block; overflow: hidden; font-size: 17px; text-overflow: ellipsis; white-space: nowrap; }
-#threads, #threads button { touch-action: pan-y; }  /* The drawer takes sideways swipes. */
+#threads, #threads button { touch-action: pan-y; }  /* The drawer takes sideways swipes, also over the rest of the app. */
 #threads small { color: var(--muted); font-size: 12px; }
 #threads .Running span::before, #threads .Stopping span::before, #threads .Awaiting span::before { content: ""; display: inline-block; width: 8px; height: 8px;
   margin-right: 10px; border: 1.5px solid var(--running); border-radius: 50%; }
@@ -266,6 +276,9 @@ dialog::backdrop { background: #05070db3; -webkit-backdrop-filter: blur(16px); b
 #viewer-bar { display: flex; align-items: center; justify-content: center; gap: 14px; padding: 8px var(--side) calc(var(--bottom) + 18px); }
 #counter { min-width: 48px; text-align: center; }
 #save { display: grid; place-items: center; height: 46px; padding: 0 22px; border-radius: 23px; background: var(--surface); color: var(--text); text-decoration: none; }
+
+/* Opened from the Home Screen there are no bars of a browser. Some iPhones leave the status bar out of the other units. */
+@media (display-mode: standalone) { :root { --height: 100vh; } html, body { height: 100vh; } }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: .01ms !important; animation: none !important; }

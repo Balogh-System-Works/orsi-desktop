@@ -4,16 +4,39 @@
 "use strict";
 // The sound of one voice call. O.R.S.I. records and plays it. This page only turns PCM into WebRTC and back.
 const RATE = 24000, WORKLET = `
+// WebRTC takes sound only as fast as it is spoken. What a network held up therefore stays late, until it is made up for
+// in the pauses between words. The words themselves are never left out, unless they are many seconds old.
+const STEP = ${RATE * 0.02}, LEAST = ${RATE * 0.06}, MOST = ${RATE * 0.2}, OLDEST = ${RATE * 6}, PAUSE = 6;  // Samples, and steps of a pause that are kept.
 registerProcessor("speak", class extends AudioWorkletProcessor {
   constructor() { super(); this.queue = []; this.held = 0; this.at = 0; this.ready = false;
+    this.goal = LEAST; this.steady = 0; this.floor = 0.01; this.quiet = 0; this.part = new Float32Array(STEP); this.used = STEP;
     this.port.onmessage = ({ data }) => { this.queue.push(data); this.held += data.length;
-      while (this.held > ${RATE} && this.queue.length > 1) { this.held -= this.queue.shift().length; this.at = 0; } }; }
+      while (this.held > OLDEST && this.queue.length > 1) { this.held -= this.queue.shift().length - this.at; this.at = 0; } }; }
+  // Reads the next step and tells whether it is part of a pause.
+  take() {
+    let sum = 0;
+    for (let i = 0; i < STEP; i++) {
+      const value = this.queue.length ? this.queue[0][this.at++] : 0;
+      this.part[i] = value; sum += value * value;
+      if (!this.queue.length) continue;
+      this.held--;
+      if (this.at >= this.queue[0].length) { this.queue.shift(); this.at = 0; }
+    }
+    // The room is never quite silent, so a pause is what comes close to the quietest sound of the last seconds.
+    const loud = Math.sqrt(sum / STEP);
+    this.floor = loud < this.floor ? loud : this.floor + (loud - this.floor) * 0.002;
+    this.quiet = loud < Math.min(0.03, Math.max(0.003, this.floor * 2.5)) ? this.quiet + 1 : 0;
+    this.used = 0;
+  }
   process(_, [[out]]) {
-    if (!this.ready) { if (this.held < ${RATE * 0.06}) return true; this.ready = true; }
+    if (!this.ready) { if (this.held < this.goal) return true; this.ready = true; }
     for (let i = 0; i < out.length; i++) {
-      if (!this.queue.length) { this.ready = false; break; }
-      out[i] = this.queue[0][this.at++];
-      if (this.at >= this.queue[0].length) { this.held -= this.queue.shift().length; this.at = 0; }
+      if (this.used === STEP) {
+        if (!this.held) { this.ready = false; this.steady = 0; this.goal = Math.min(MOST, this.goal * 1.5); break; }  // It came late. Wait for a little more.
+        do this.take(); while (this.quiet > PAUSE && this.held > this.goal + STEP);
+        if (++this.steady > 1500) { this.steady = 0; this.goal = Math.max(LEAST, this.goal * 0.8); }
+      }
+      out[i] = this.part[this.used++];
     }
     return true;
   }

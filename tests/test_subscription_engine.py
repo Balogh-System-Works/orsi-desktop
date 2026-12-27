@@ -341,6 +341,52 @@ def test_an_image_is_imported_and_only_its_codex_copy_is_deleted(tmp_path):
     assert [path.name for path in (tmp_path / "generated_images").iterdir()] == ["other"]
 
 
+def drawing(tmp_path, *items):
+    def step(send):
+        for item in items:
+            send("item/completed", item=item)
+        send("turn/completed", turn={"id": "turn-1"})
+    engine, server = build(step, home=tmp_path)
+    engine.set_attachment_store(AttachmentStore(tmp_path / "attachments"))
+    return engine, server
+
+
+def test_an_image_that_codex_only_names_is_read_from_it(tmp_path, monkeypatch):
+    engine, server = drawing(tmp_path, {"type": "imageGeneration", "id": "ig", "status": "completed", "result": "", "fileId": "file"})
+    request, asked = server.request, []
+
+    def read(method, params=None, **options):
+        if method != "thread/image/read":
+            return request(method, params, **options)
+        asked.append(params)
+        assert not server.ended  # Codex forgets the picture with its conversation.
+        return {"result": base64.b64encode(PNG).decode()}
+    monkeypatch.setattr(server, "request", read)
+    assert len(engine.generate_images([{"role": "user", "content": "A dot."}]).generated_images) == 1
+    assert asked == [{"threadId": "thread-1", "turnId": "turn-1", "itemId": "ig", "index": 0}]
+
+
+def test_words_instead_of_an_image_are_the_answer(tmp_path):
+    engine, server = drawing(tmp_path, {"type": "agentMessage", "id": "m", "text": " I can't draw that person. "})
+    answer = engine.generate_images([{"role": "user", "content": "A dot."}])
+    assert answer == "I can't draw that person." and not answer.generated_images and not answer.completion.incomplete
+    assert "say why" in server.threads[0]["baseInstructions"]
+
+
+@pytest.mark.parametrize("items, code, words", [
+    ([{"type": "imageGeneration", "id": "ig", "status": "failed", "result": "",
+       "failure": {"type": "usageLimitExceeded", "limitId": "images", "resetsAt": 1798400000}},
+      {"type": "agentMessage", "id": "m", "text": "Sorry."}], "quota", r"image limit of your ChatGPT plan\. It resets on "),
+    ([{"type": "imageGeneration", "id": "ig", "status": "failed", "result": ""}], "provider_unavailable", "could not make this image"),
+    ([], "provider_unavailable", "without making an image"),
+])
+def test_a_missing_image_is_explained(tmp_path, items, code, words):
+    engine, server = drawing(tmp_path, *items)
+    with pytest.raises(CloudInferenceError, match=words) as caught:
+        engine.generate_images([{"role": "user", "content": "A dot."}])
+    assert caught.value.code == code and server.ended
+
+
 def test_the_mode_is_a_recipient_of_its_own_and_never_falls_back():
     engine, server = build(lambda send: send("error", willRetry=False, error={"codexErrorInfo": "serverOverloaded"}))
     local = SimpleNamespace(context_length=4096, max_response_tokens=512, respond=lambda messages: pytest.fail("fallback"))

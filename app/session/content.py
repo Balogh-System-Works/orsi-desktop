@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import Lock
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt
-from PySide6.QtGui import QImage, QImageReader
+from PySide6.QtGui import QColor, QImage, QImageReader, QLinearGradient, QPainter
 
 from app.session.events import SessionError
 
@@ -15,7 +15,8 @@ PREVIEW = QSize(1120, 1120)  # Sharp on a phone's screen, and small enough for a
 MAX_CODE = 100_000
 _ORIGINALS = {b"png": "image/png", b"jpeg": "image/jpeg", b"webp": "image/webp", b"gif": "image/gif"}
 _DECODING = Lock()  # A large picture needs much memory, so a page full of them is prepared one by one.
-_BACKGROUND = Path(__file__).parents[1] / "ui" / "assets" / "o.r.s.i_gui_bck.png"
+_ASSETS = Path(__file__).parents[1] / "ui" / "assets"
+_BACKGROUND, _LOGO = _ASSETS / "o.r.s.i_gui_bck.png", _ASSETS / "bsw_o.png"
 
 
 def _encoded(image):
@@ -58,6 +59,25 @@ def background():
     image = image.copy(0, 68, image.width(), image.height() - 68)
     return _encoded(image.scaledToHeight(min(1400, image.height()), Qt.TransformationMode.SmoothTransformation)
                     .convertToFormat(QImage.Format.Format_RGB32))
+
+
+@lru_cache(maxsize=4)
+def icon(side):
+    """The logo for a Home Screen. Phones cut the corners off and fill anything transparent, so it covers the whole square."""
+    image = QImage(side, side, QImage.Format.Format_RGB32)
+    painter = QPainter(image)
+    shade = QLinearGradient(0, 0, 0, side)
+    shade.setColorAt(0, QColor("#1d2f4b"))
+    shade.setColorAt(1, QColor("#05070d"))
+    painter.fillRect(image.rect(), shade)
+    logo = QImage(str(_LOGO)).scaledToWidth(side // 2, Qt.TransformationMode.SmoothTransformation)
+    painter.drawImage((side - logo.width()) // 2, (side - logo.height()) // 2, logo)
+    painter.end()
+    data = QBuffer()
+    data.open(QIODevice.OpenModeFlag.WriteOnly)
+    if not image.save(data, "PNG"):
+        raise SessionError("unavailable", "This picture could not be prepared.")
+    return bytes(data.data()), "image/png"
 
 
 def code_colors(content):

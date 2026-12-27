@@ -338,8 +338,9 @@ function ready() {
   if (take) for (const id of ["dictate", "talk", "send"]) $(id).hidden = true;
 }
 
-function rows() {
-  if (!$("drawer").classList.contains("open")) return;
+function rows() { if ($("drawer").classList.contains("open") && !(drag && drag.sideways)) fill(); }
+
+function fill() {
   const wanted = $("find").value.trim().toLocaleLowerCase();
   const found = [...threads.values()].filter(thread => thread.title.toLocaleLowerCase().includes(wanted))
     .sort((a, b) => a.activity_at < b.activity_at ? 1 : -1);
@@ -693,17 +694,34 @@ $("latest").addEventListener("click", () => { stuck = true; settle(); });
 const sizes = new ResizeObserver(settle);
 sizes.observe($("thread")); sizes.observe($("scroll"));
 
-// The keyboard of a phone covers a page instead of shrinking it.
+// The keyboard of a phone covers a page instead of shrinking it. While one is open, the app takes the space above it.
 function fit() {
-  const area = window.visualViewport;
+  const area = window.visualViewport, root = document.documentElement;
   if (!area || area.scale > 1.01) return;
-  const root = document.documentElement;
+  const field = document.activeElement && document.activeElement.matches("textarea, input:not([type=range], [type=file])");
+  // Without a field the keyboard is closed or closing. The style sheet knows the size then, some phones still report the old one.
+  const typing = field && Math.max(innerHeight, root.clientHeight) - area.height > 120;  // Not only a bar of the browser.
+  root.classList.toggle("typing", typing);
+  if (!field) { root.style.removeProperty("--height"); root.style.removeProperty("--shift"); return; }
+  // An iPhone moves the whole page up to show the field. The app has made room itself, so that is taken back.
+  if (typing && area.offsetTop > 0) scrollTo(0, 0);
   root.style.setProperty("--height", area.height + "px");
   root.style.setProperty("--shift", area.offsetTop + "px");
-  root.classList.toggle("typing", innerHeight - area.height > 120);
 }
 if (window.visualViewport) for (const kind of ["resize", "scroll"]) visualViewport.addEventListener(kind, fit);
+for (const kind of ["focusin", "focusout"]) document.addEventListener(kind, () => requestAnimationFrame(fit));
 fit();
+
+// Pulling the text down puts the keyboard away, like in other chats.
+let pulled = null;
+$("scroll").addEventListener("touchstart", event => {
+  pulled = event.touches.length === 1 && document.documentElement.classList.contains("typing") ? event.touches[0].clientY : null;
+}, { passive: true });
+$("scroll").addEventListener("touchmove", event => {
+  if (pulled === null || event.touches[0].clientY - pulled < 70) return;
+  pulled = null;
+  $("text").blur();
+}, { passive: true });
 
 function grow() {
   $("text").style.height = "auto";
@@ -712,13 +730,21 @@ function grow() {
 
 // The drawer and the choices that apply.
 
-function drawer(visible) {
-  $("drawer").classList.toggle("open", visible); $("scrim").classList.toggle("open", visible);
-  $("drawer").inert = !visible; $("app").inert = visible;
+function drawer(visible, seconds = .26) {
+  const side = $("drawer"), shade = $("scrim"), listed = side.classList.contains("dragged");
+  drag = null;
+  for (const part of [side, shade]) {
+    part.style.setProperty("--slide", seconds + "s");
+    part.classList.remove("dragged"); part.classList.toggle("open", visible);
+    part.style.transform = part.style.opacity = "";  // From where the finger left it.
+  }
+  side.inert = !visible; $("app").inert = visible;
   $("menu").setAttribute("aria-expanded", String(visible));
-  if (visible) { $("find").value = ""; rows(); $("threads").scrollTop = 0; $("close-drawer").focus({ preventScroll: true }); }
+  if (visible) { if (!listed) list(); $("close-drawer").focus({ preventScroll: true }); }
   else if (document.activeElement === $("find")) $("find").blur();
+  if (talking) voice();
 }
+function list() { $("find").value = ""; fill(); $("threads").scrollTop = 0; }
 
 function choices() {
   const thread = threads.get(open), values = { ...(thread || settings.new_thread), ...chosen() };
@@ -746,38 +772,68 @@ $("close-drawer").addEventListener("click", () => { drawer(false); $("menu").foc
 $("drawer").addEventListener("keydown", event => { if (event.key === "Escape") drawer(false); });
 $("scrim").addEventListener("click", () => drawer(false));
 
-// The drawer follows a finger to the left and closes when it was moved far or fast enough.
+// The drawer follows a finger: to the right from anywhere in the app, to the left on the drawer. When the finger lets go,
+// it goes on at that speed in the direction of the swipe, or to the nearer side if it was slow.
 let drag = null;
-const touch = event => event.touches[0] || event.changedTouches[0];
-$("drawer").addEventListener("touchstart", event => {
-  const { clientX, clientY } = touch(event);
-  drag = event.touches.length === 1 && event.target !== $("find") ? { x: clientX, y: clientY, by: 0, last: clientX, at: event.timeStamp, speed: 0 } : null;
-  if (!drag) moveDrawer(0);
-}, { passive: true });
-$("drawer").addEventListener("touchmove", event => {
-  if (!drag) return;
-  const { clientX, clientY } = touch(event), by = clientX - drag.x, down = Math.abs(clientY - drag.y);
-  if (!drag.sideways) {
-    if (Math.max(Math.abs(by), down) < 10) return;
-    if (down >= Math.abs(by) || by > 0) { drag = null; return; }  // Scrolling the list.
-    drag.sideways = true;
-  }
-  drag.speed = (clientX - drag.last) / Math.max(1, event.timeStamp - drag.at);
-  drag.last = clientX; drag.at = event.timeStamp;
-  drag.by = Math.min(0, by + 10);
-  moveDrawer(drag.by);
-}, { passive: true });
-for (const kind of ["touchend", "touchcancel"]) $("drawer").addEventListener(kind, event => {
-  const done = drag;
+const DEAD = 10;
+document.addEventListener("touchstart", event => {
+  const on = event.target, visible = $("drawer").classList.contains("open");
+  if (drag && drag.sideways) drawer(drag.visible);  // A second finger.
   drag = null;
-  moveDrawer(0);
-  if (!done || !done.sideways || kind === "touchcancel") return;
-  if (event.cancelable) event.preventDefault();  // Not a tap on the thread under the finger.
-  if (done.by < -$("drawer").clientWidth / 3 || done.speed < -.4 && event.timeStamp - done.at < 100) drawer(false);
-});
-function moveDrawer(by) {
-  $("drawer").classList.toggle("dragged", by < 0);
-  $("drawer").style.transform = by < 0 ? `translateX(${by}px)` : "";
+  if (event.touches.length !== 1 || !on.closest(visible ? "#drawer, #scrim" : "#app") || on.closest("input, textarea, select, #effort")
+      || window.visualViewport && visualViewport.scale > 1.05) return;
+  const { clientX: x, clientY: y } = event.touches[0];
+  const own = drag = { x, y, visible, at: visible ? 1 : 0, points: [[event.timeStamp, x]] };
+  // On the touched element itself: when a new list or text replaces it, only the element still hears about the finger.
+  const move = event => { if (drag === own) pull(event); };
+  const end = event => {
+    on.removeEventListener("touchmove", move); on.removeEventListener("touchend", end); on.removeEventListener("touchcancel", end);
+    if (drag === own) letGo(event);
+  };
+  on.addEventListener("touchmove", move, { passive: true });
+  on.addEventListener("touchend", end); on.addEventListener("touchcancel", end);
+}, { passive: true });
+
+function pull(event) {
+  const { clientX: x, clientY: y } = event.touches[0], by = x - drag.x, down = Math.abs(y - drag.y), side = $("drawer");
+  if (!drag.sideways) {
+    if (Math.max(Math.abs(by), down) < DEAD) return;
+    if (down >= Math.abs(by) || by > 0 === drag.visible || !getSelection().isCollapsed || scrolls(event.target, by)) { drag = null; return; }
+    drag.sideways = true;
+    drag.width = side.offsetWidth;
+    // It may still be moving from the last time.
+    const now = 1 + new DOMMatrix(getComputedStyle(side).transform).m41 / drag.width;
+    drag.from = Math.min(1, Math.max(0, now)) - Math.sign(by) * DEAD / drag.width;
+    if (!drag.visible) list();
+    for (const part of [side, $("scrim")]) part.classList.add("dragged");
+  }
+  drag.points.push([event.timeStamp, x]);
+  while (event.timeStamp - drag.points[0][0] > 100) drag.points.shift();
+  drag.at = Math.min(1, Math.max(0, drag.from + by / drag.width));
+  side.style.transform = `translate3d(${(drag.at - 1) * drag.width}px, 0, 0)`;
+  $("scrim").style.opacity = drag.at;
+}
+
+function letGo(event) {
+  const { sideways, visible, at, width, points } = drag;
+  drag = null;
+  if (!sideways) return;
+  if (event.type === "touchcancel") { drawer(visible); return; }
+  if (event.cancelable) event.preventDefault();  // Not a tap on what is under the finger.
+  const [[since, first], [, last]] = [points[0], points[points.length - 1]];
+  const speed = (last - first) / Math.max(16, event.timeStamp - since);  // Pixels in a millisecond. A rest before letting go makes it slow.
+  const opens = Math.abs(speed) > .3 ? speed > 0 : at > .5;
+  const left = (opens ? 1 - at : at) * width, onward = speed > 0 === opens ? Math.abs(speed) : 0;
+  drawer(opens, Math.min(.3, Math.max(.12, 3.5 * left / Math.max(onward, .01) / 1000)));  // The curve starts at 3.5 times its average speed.
+}
+
+/* Whether something under the finger, such as wide code or a table, can still scroll that way. */
+function scrolls(element, by) {
+  for (let part = element; part && part.id !== "app" && part.id !== "drawer"; part = part.parentElement) {
+    const room = part.scrollWidth - part.clientWidth;
+    if (room > 1 && /auto|scroll/.test(getComputedStyle(part).overflowX) && (by > 0 ? part.scrollLeft > 0 : part.scrollLeft < room - 1)) return true;
+  }
+  return false;
 }
 $("find").addEventListener("input", rows);
 $("go-home").addEventListener("click", () => { drawer(false); home(); });
@@ -1344,7 +1400,7 @@ function voice() {
   if (back) grow();  // A hidden box has no height to measure.
   $("call").hidden = !talking;
   if (round) $("latest").hidden = true;
-  orb.show(round);
+  orb.show(round && !$("drawer").classList.contains("open"));  // Behind the drawer it would only keep the blur busy.
   if (!talking) return;
   const state = talking.status || (talking.muted ? "Microphone off" : "Listening");
   if ($("call-state").textContent !== state) $("call-state").textContent = state;

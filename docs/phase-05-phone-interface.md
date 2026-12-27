@@ -12,7 +12,8 @@ window is closed to the tray.
 - **Model and effort** are below the message box. Tapping them opens the effort bar, and the name above it opens the list of
   models. See [Choosing the model](#choosing-the-model).
 - **Drawer:** Home, Settings, Sign out and all threads with their state. **Search** looks at titles. A dot on the menu
-  button means that another thread is waiting for an approval. Swipe it to the left or tap beside it to close it.
+  button means that another thread is waiting for an approval. Swipe right anywhere to open it. Swipe it to the left or tap
+  beside it to close it.
 - **Sending:** a message shows at once, before the computer has taken it. If the computer can't, the message returns to
   its box with its files. Sending it again never sends it twice.
 - **Thread:** formatted answers with tables, lists and colored code, the live answer, finished steps and the elapsed time.
@@ -25,6 +26,15 @@ window is closed to the tray.
   be changed on the computer.
 - **Connection:** a page that comes back from the background continues after the last event it saw. Reloading returns to
   the same thread. A lock, quit or sign-out removes everything from the page.
+
+## Opening it like an app
+
+On an iPhone, open the page in Safari and choose **Share → Add to Home Screen**. In Chrome on Android it is **⋮ → Add to Home
+screen**. O.R.S.I. then has its own icon and opens without the bars of the browser. It is still the same page: the computer has to
+be on and reachable, and it may ask for the web password again. An iPhone keeps its small bar with the arrows and the check mark
+above the keyboard. A page can't remove it.
+
+While the keyboard is open, the app takes the space above it. Pulling the text of a thread down closes the keyboard.
 
 ## Choosing the model
 
@@ -128,6 +138,14 @@ On 27 December 2026 the orb was matched to the window's and the lag of Live was 
 that run the page's playback on simulated networks. The orb had taken about 12 ms a picture on a PC, up to 60 times a second,
 on the thread that also passes on the sound. It now takes about 3 ms, 30 times a second. Not tried with a real phone and OpenAI.
 
+The same day, Live on a ChatGPT plan was measured through its real voice page, with synthetic sound and a local stand-in for
+OpenAI. After the phone's network stalled for 0.9 seconds, everything the user said stayed about 1.05 seconds late until the call
+ended. It is now back at about 0.25 seconds at the next measurement, two seconds later. It was then measured through the whole
+route, from the page in a browser over the server and the app to the voice page and back. Chromium ran the hidden voice page at
+idle priority, so its delay grew from about 0.22 to 0.4 seconds and more within half a minute. At normal priority it stays at about
+0.23. The page of the phone adds its 0.3 seconds. 4 cases in `tests/test_subscription_voice.py` cover both. Not tried with a real
+phone and OpenAI.
+
 As a check of the tests, 20 safeguards of the interface, 20 of files and voice and 10 of the later model choice
 and voice screen were changed one at a time. All changes were
 noticed.
@@ -142,6 +160,12 @@ phone, iPhone photos in HEIC, or a real conversation with OpenAI's voice models.
 Repeating the voice tests showed a rare crash, about once in 200 runs, that is also possible on `main`: a stopped or failed task
 left its worker for Python's garbage collection, which destroyed the Qt object on any thread. The worker now goes when its task
 settles, with a test. 672 repeats passed after that, and 3 of 672 crashed before.
+
+On 27 December 2026 the swipes of the drawer were tried with touch input in a browser at phone size: opening, closing, a short
+flick, stopping halfway, turning around during the movement, scrolling, and swiping over wide code and the settings. Not tried
+on a real phone. The page behind the open menu is blurred once, after the menu stands still, because a moving blur is made
+anew for every picture. The orb pauses behind it. The same day, the keyboard was tried with stand-in values for a covered and shifted page. The Home Screen
+mode was not opened, only its manifest and icons were checked.
 
 Of 98 related modules, `test_gui_language` and `test_hungarian_ui` fail in 48 cases, the same number as on `main`.
 `test_thread_open` had one failure that is also on `main` since guidance: the test answered a review right after typing, which

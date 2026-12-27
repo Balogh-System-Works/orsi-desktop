@@ -14,7 +14,7 @@ Both versions [cost $0.05 per active audio minute](https://developers.openai.com
 
 ## Live with a ChatGPT subscription
 
-In Subscription mode, Live runs on your ChatGPT plan through Codex. Choose **Live · ChatGPT plan** under **Speech model**. Your plan decides which voice model answers. **Live voice** lists the voices available this way. The sound travels over WebRTC through a hidden page that can't open websites or the microphone. O.R.S.I. records and plays the sound as usual, and delegated work, approvals and screening stay the same. Live counts toward your plan's limits. No price is shown.
+In Subscription mode, Live runs on your ChatGPT plan through Codex. Choose **Live · ChatGPT plan** under **Speech model**. Your plan decides which voice model answers. **Live voice** lists the voices available this way. The sound travels over WebRTC through a hidden page that can't open websites or the microphone. O.R.S.I. records and plays the sound as usual, and delegated work, approvals and screening stay the same. When a network holds up your voice, the pauses between your words are shortened until the call is back in time. Live counts toward your plan's limits. No price is shown.
 
 Dictation works as well. With **Dictation · ChatGPT plan** selected, the recording is transcribed by a model of your plan that accepts audio. If your plan has none, dictation is unavailable in this mode.
 

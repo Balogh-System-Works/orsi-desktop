@@ -765,9 +765,17 @@ class CodexInferenceEngine(InferenceEngine):
                            timeout=120, cancelled=stopped)
             turn_id = server.request("turn/start", {"threadId": thread_id, "input": [],
                 "effort": profile.supported_reasoning_efforts[0]}, cancelled=stopped)["turn"]["id"]
-            images, usage = self._read_images(events, turn_id, cancellation)
+            images, words, usage = self._read_images(events, turn_id, cancellation)
+            for image in images:
+                if not image["result"]:  # Codex can keep the picture and only name it.
+                    kept = server.request("thread/image/read", {"threadId": thread_id, "turnId": turn_id,
+                                                                "itemId": image["id"], "index": 0}, cancelled=stopped)
+                    image["result"] = kept.get("result") or ""
+                    image["output_format"] = _image_format(image["result"])
             turn_id = None
             completion = CompletionMetadata(finish_reason="stop", usage=_token_usage(usage), request_phase="image_generation")
+            if not images:
+                return CompletionText(words, completion)  # Why there is no picture, or what the model needs to know first.
             return image_result({"output": images}, store=self._attachment_sources().store,
                                 settings=ImageGenerationSettings(), completion=completion, cancellation=cancellation)
         finally:
@@ -775,7 +783,7 @@ class CodexInferenceEngine(InferenceEngine):
             self._delete_images(thread_id)
 
     def _read_images(self, events, turn_id, cancellation):
-        images, usage, deadline = {}, {}, monotonic() + 600
+        images, words, failed, usage, deadline = {}, "", None, {}, monotonic() + 600
         while True:
             if cancellation is not None:
                 cancellation.raise_if_cancelled()
@@ -792,9 +800,14 @@ class CodexInferenceEngine(InferenceEngine):
                     method == "item/started" and item.get("type") not in _ALLOWED_ITEMS | {"imageGeneration"}):
                 raise CloudInferenceError("Codex tried to use a tool of its own. O.R.S.I. stopped the request.",
                                           code=CloudErrorCode.MALFORMED_RESPONSE)
-            if method == "item/completed" and item.get("type") == "imageGeneration" and item.get("result"):
-                images[item.get("id")] = {"type": "image_generation_call", "id": item.get("id"), "status": "completed",
-                                          "result": item["result"], "output_format": _image_format(item["result"])}
+            if method == "item/completed" and item.get("type") == "imageGeneration":
+                if item.get("result") or item.get("fileId"):
+                    images[item.get("id")] = {"type": "image_generation_call", "id": item.get("id"), "status": "completed",
+                                              "result": item.get("result"), "output_format": _image_format(item.get("result") or "")}
+                else:
+                    failed = item.get("failure") or {}
+            elif method == "item/completed" and item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                words = item["text"].strip()[:_MAX_TEXT] or words
             elif method == "rawResponse/completed" and isinstance(params.get("usage"), dict):
                 for name, value in params["usage"].items():
                     if type(value) is int:
@@ -806,7 +819,9 @@ class CodexInferenceEngine(InferenceEngine):
                 error = params["turn"].get("error")
                 if isinstance(error, dict):
                     raise provider_error(error.get("codexErrorInfo"), self.account)
-                return list(images.values()), usage
+                if not images and (failed is not None or not words):
+                    raise _no_image(failed)
+                return list(images.values()), words, usage
 
     def _delete_images(self, thread_id):
         """Only the folder that Codex made for this one request, inside O.R.S.I.'s own Codex home."""
@@ -825,7 +840,21 @@ _TRANSCRIBE = (
     "summarize or correct it. Add normal punctuation. Return an empty transcript if there is no speech.")
 _DRAW = (
     "Create or edit the image that the user asks for with the image generation tool. Make one image unless the "
-    "user asks for more. For an edit, keep everything that the user did not ask to change. Do not write a reply.")
+    "user asks for more. For an edit, keep everything that the user did not ask to change. Do not write a reply, "
+    "unless you make no image. Then say why in one or two sentences, in the user's language.")
+
+
+def _no_image(failure):
+    """The reason is a category of Codex. Without a failure, the model never tried."""
+    if failure and failure.get("type") == "usageLimitExceeded":
+        message, resets = "You have reached the image limit of your ChatGPT plan.", failure.get("resetsAt")
+        if type(resets) is int and resets > 0:
+            from datetime import datetime
+            message += " It resets on " + datetime.fromtimestamp(resets).strftime("%d %B at %H:%M") + "."
+        return CloudInferenceError(message, code=CloudErrorCode.QUOTA)
+    return CloudInferenceError("ChatGPT could not make this image. Try again, or describe it differently."
+                               if failure is not None else "ChatGPT ended its answer without making an image. Try again.",
+                               code=CloudErrorCode.PROVIDER_UNAVAILABLE, retryable=True)
 
 
 def _image_format(encoded):
