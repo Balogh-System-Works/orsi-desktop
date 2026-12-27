@@ -362,6 +362,7 @@ class SettingsPanel(QFrame):
         window.workspace_switch_toggle.clicked.connect(select_workspace_switch)
         window.workspace_switch_toggle.setEnabled(workspace_settings is not None)
         self._memory_controls(window, general)
+        self._private_area_control(window, general)
         window.tool_approval_toggle = NotificationSwitch(self)
         window.tool_approval_toggle.setAccessibleName(ui_text('Tool execution approval'))
         window.tool_approval_toggle.setAccessibleDescription(
@@ -570,6 +571,24 @@ class SettingsPanel(QFrame):
         window.sync_memory = sync
         sync()
 
+    def _private_area_control(self, window, group):
+        button = QPushButton(ui_extra("Open"))
+        button.setAccessibleName(ui_extra("Open your private area"))
+
+        def show_files():
+            from app.ui.private_files import PrivateFilesDialog
+            dialog = window.private_files_dialog = PrivateFilesDialog(window, window.service.private_files)
+            dialog.finished.connect(self.sync_private_area)
+            dialog.open()
+        button.clicked.connect(show_files)
+        self.private_area_row = self._row(group, ui_extra("Private area"), ui_extra("Files O.R.S.I. built for you in your encrypted profile"),
+                                          button, control_size=(72, 36))
+        self.sync_private_area()
+
+    def sync_private_area(self):
+        files = getattr(getattr(self.parentWidget(), "service", None), "private_files", None)
+        self.private_area_row.setVisible(files is not None and files.available and not files.hidden)
+
     @staticmethod
     def _row(layout, title, hint, control, *, indent=0, separator=True,
              control_size=(280, 44)):
@@ -597,6 +616,7 @@ class SettingsPanel(QFrame):
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
         owner = self.parentWidget()
+        self.sync_private_area()
         self.fit_to_parent()
         if self._backdrop_root is not None:
             return

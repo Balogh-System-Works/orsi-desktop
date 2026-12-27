@@ -54,7 +54,7 @@ from app.conversation.questions import (
 )
 from app.conversation.question_projection import project_questions, projection_candidate
 from app.conversation.operation_review import InterruptedOperation, OperationReview
-from app.conversation.history_context import bind_history_runtime, bind_memory_runtime
+from app.conversation.history_context import bind_history_runtime, bind_memory_runtime, bind_private_runtime
 from app.conversation.skill_references import ConversationSkillReferences
 from app.conversation.local_documents import LocalDocuments, LocalDocumentCounter, with_local_document_guidance, with_local_image_guidance
 from app.security.host_access import HostAccessPolicy, HostReadScope
@@ -213,6 +213,7 @@ class ConversationService:
         workspace_switch_settings: WorkspaceSwitchSettings | None = None,
         automatic_titles: bool = False,
         memory=None,
+        private_files=None,
     ):
         if type(automatic_skills_enabled) is not bool:
             raise TypeError("Automatic skill selection must be an explicit boolean.")
@@ -270,6 +271,8 @@ class ConversationService:
         self._reference_runtime = None
         agent_runtime = bind_history_runtime(agent_runtime, store)
         agent_runtime, self._memory_access = bind_memory_runtime(agent_runtime, store, memory, inference)
+        self.private_files = private_files  # One per open profile, shared by its threads.
+        agent_runtime = bind_private_runtime(agent_runtime, private_files)
         self.agent_runtime = agent_runtime
         self.portable_root = portable_root
         self.allowed_read_roots = (

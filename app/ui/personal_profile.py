@@ -524,6 +524,9 @@ class PersonalProfilePage(QWidget):
             if self.manager.vault().password_kdf_upgrade_available:
                 self.kdf_upgrade_button, = self._buttons(((ui_text('Upgrade password derivation…'), self._upgrade_password_kdf),))
             self._buttons(((ui_text('Rotate vault keys…'), self._rotate_keys),))
+            if getattr(getattr(self.window, "service", None), "private_files", None) is not None:
+                self._card(ui_extra('Private area'), ui_extra('Files O.R.S.I. built for you in this profile. Your password opens them here, also while the area is hidden.'))
+                self._buttons(((ui_extra('Open private area…'), self._open_private_area),))
             self._card(ui_text('Recovery key'), ui_text('Keep your recovery key somewhere accessible without this profile or its disk.'))
             self._buttons(((ui_text('Generate recovery key…'), self._recovery_key), (ui_text('Disable recovery key'), self._disable_recovery)))
         else:
@@ -1127,6 +1130,19 @@ class PersonalProfilePage(QWidget):
         if accepted and not password:
             self.status.setText(ui_text('Enter your current profile password.'))
         return password or None
+
+    def _open_private_area(self):
+        password = self._prompt_for_current_password(ui_extra('Open private area'), ui_extra('Enter your current profile password.'))
+        if password is None:
+            return
+
+        def show():
+            from app.ui.private_files import PrivateFilesDialog
+            self.manager.vault().verify_password(current_password=password)
+            self.private_files_dialog = PrivateFilesDialog(self, self.window.service.private_files)
+            self.private_files_dialog.finished.connect(self.window.settings_panel.sync_private_area)
+            self.private_files_dialog.open()
+        self._perform(show, "", password_only=True)
 
     def _recovery_key(self):
         password = self._prompt_for_current_password(ui_text('Generate recovery key'), ui_text(

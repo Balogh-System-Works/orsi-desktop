@@ -351,11 +351,18 @@ def build_application(
                                             usage=JsonStore(state / "memory_usage_v1.json"),
                                             saved=JsonStore(state / "memory_saved_v1.json"),
                                             summaries=JsonStore(state / "memory_summary_v1.json"))
+            private_files = None
+            if thread_of is not None:
+                private_files = thread_of.private_files
+            elif profile_session is not None:
+                from app.vault.private_files import PrivateFiles
+                private_files = PrivateFiles(profile_session)
             service = ConversationService(
                 inference,
                 store,
                 automatic_titles=temporary_session is None,
                 memory=memory,
+                private_files=private_files,
                 skill_registry=skill_registry,
                 automatic_skills_enabled=False,
                 agent_runtime=agent_runtime,

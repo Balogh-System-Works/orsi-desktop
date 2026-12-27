@@ -7,6 +7,7 @@ import json
 _LEVEL = ContextVar("orsi_tool_generation_recovery", default=0)
 _KEEP_REJECTIONS = ContextVar("orsi_keep_argument_rejections", default=False)
 _TEXT_FIELDS = {"filesystem.write_text": ("text",), "filesystem.edit_text": ("old_text", "new_text"),
+                "private.write": ("text",), "private.edit": ("old_text", "new_text"),
                 "shell.run": ("command",)}
 
 

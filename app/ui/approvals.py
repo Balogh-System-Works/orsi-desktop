@@ -33,6 +33,13 @@ _SPECS = {
     "project.verify": ApprovalSpec("Run project verification?", "details"),
     "project.inspect": ApprovalSpec("Inspect this project?", "details"),
     "thread.open": ApprovalSpec(ui_extra("Open a new thread?"), "instructions"),
+    "memory.save": ApprovalSpec(ui_extra("Remember this?"), "instructions"),
+    "memory.forget": ApprovalSpec(ui_extra("Forget this for good?"), "instructions"),
+    "private.read": ApprovalSpec(ui_extra("Read this private file?"), "instructions"),
+    "private.write": ApprovalSpec(ui_extra("Save to your private area?"), "instructions"),
+    "private.edit": ApprovalSpec(ui_extra("Change this private file?"), "instructions"),
+    "private.copy": ApprovalSpec(ui_extra("Copy into your private area?"), "instructions"),
+    "private.delete": ApprovalSpec(ui_extra("Delete this private file for good?"), "instructions"),
     "deploy.publish": ApprovalSpec("Publish website?", "details"),
     "deploy.rollback": ApprovalSpec("Restore website backup?", "details"),
 }

@@ -167,6 +167,7 @@ _PROVIDER_CAPABILITIES = frozenset({"provider.models"})
 _DEPLOY_CAPABILITIES = frozenset({"deploy.preview", "deploy.publish", "deploy.verify", "deploy.rollback", "deploy.status"})
 _THREAD_CAPABILITIES = frozenset({"thread.open"})
 _MEMORY_CAPABILITIES = frozenset({"memory.search", "memory.read", "memory.save", "memory.forget"})
+_PRIVATE_CAPABILITIES = frozenset({"private.list", "private.read", "private.write", "private.edit", "private.delete", "private.copy"})
 _COUNT_WORDS = {
     1: "one",
     2: "two",
@@ -669,7 +670,7 @@ def compact_agent_system_prompt(
     if len(set(capability_names)) != len(capability_names) or not set(
         capability_names
     ).issubset(_SUPPORTED_CAPABILITIES | _WEB_CAPABILITIES | _PROVIDER_CAPABILITIES | _DEPLOY_CAPABILITIES
-                 | _THREAD_CAPABILITIES | _MEMORY_CAPABILITIES):
+                 | _THREAD_CAPABILITIES | _MEMORY_CAPABILITIES | _PRIVATE_CAPABILITIES):
         raise ValueError("The compact agent prompt received an unsupported catalog.")
     if user_home is not None and not isinstance(user_home, str):
         raise TypeError("Compact agent user-home context must be text when supplied.")
@@ -816,6 +817,20 @@ def compact_agent_system_prompt(
         "remember, correct or forget something, use memory.save or memory.forget, and confirm it only after it succeeded."
         if _MEMORY_CAPABILITIES.intersection(capability_names) else ""
     )
+    private_guidance = (
+        " The user decides where their work is kept. When they ask you to build or keep something privately, encrypted or hidden, "
+        "use private.write for every file of it. Those files exist only inside their encrypted profile. Otherwise work in ordinary "
+        "folders as usual, without choosing or suggesting the private area yourself. Commands and other apps can't open private files, "
+        "so say that such code was not run. Never put private content into an ordinary file, a command or a web request "
+        "unless the user asks for that. If private storage is refused, stop and say why instead of saving it elsewhere. The user "
+        "opens, exports and hides these files under Private area in Settings > General. "
+        + ("When they ask you to copy or move an existing file or folder there, use private.copy with its exact path and report what was "
+           "not copied. "
+           if "private.copy" in capability_names else
+           "Only they can copy existing files in, there with Copy in. ")
+        + "The original always stays: never delete, move or empty it because of this, and say that it is still in its folder."
+        if _PRIVATE_CAPABILITIES.intersection(capability_names) else ""
+    )
     return (
         CORE_INSTRUCTIONS + "\n\nAnswer conversation and knowledge without tools. "
         "For computer tasks use only advertised native tools and schemas. "
@@ -823,7 +838,7 @@ def compact_agent_system_prompt(
         "explicit request or an explicit conversational reference. Preserve exact paths, names, "
         "text, and collision choices. Never guess destructive arguments. Read/metadata scope: "
         f"{scope}.{relative}{aliases} Fence machine-readable snippets."
-        f"{edit_guidance}{file_change_guidance}{reference_guidance}{web_guidance}{deployment_guidance}{thread_guidance}{memory_guidance}"
+        f"{edit_guidance}{file_change_guidance}{reference_guidance}{web_guidance}{deployment_guidance}{thread_guidance}{memory_guidance}{private_guidance}"
         + filename_search_guidance
     )
 

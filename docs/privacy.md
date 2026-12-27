@@ -148,6 +148,36 @@ Use Local mode or a redacted copy for private material. An approved project or s
 command runs with your account's filesystem and network permissions. Its environment
 is minimized and package tools get a temporary home, but it is still executable code.
 
+## Ordinary files and your private area
+
+You decide where O.R.S.I. builds something. By default she works in ordinary folders, such as the workspace or your
+Desktop. Those files are **not** encrypted by O.R.S.I. Any program or person with access to the folder can read them,
+also while the profile is locked.
+
+Ask her to build or keep something **privately** and she saves it in the private area of your encrypted profile. These
+files are encrypted like your chats, open with the profile and close when it locks. O.R.S.I. writes no ordinary copy.
+Without an encrypted profile she refuses instead of saving a plain file.
+
+- **Settings → General → Private area** shows the files, copies your own files in, exports copies and deletes files. An
+  exported copy is an ordinary file and is not protected.
+- **Copy in** encrypts a copy of files or a whole folder. **The originals always stay where they are**, unencrypted. O.R.S.I.
+  never deletes them. If you want a file to exist only in the private area, delete the original yourself.
+- You can also ask O.R.S.I. to copy a file or folder there. She has the same reach as for ordinary copies. While **Tool execution
+  approval** is on, a card shows the files first. The app does the work, so a Cloud model gets the names and locations, but not
+  the content.
+- **Hide this area** removes that entry. While it is hidden, O.R.S.I. can add new private files but can't list, read or
+  change existing ones. Your password opens it under **Settings → Personal profile → Security**. Chats that mention
+  private files are not hidden.
+- Private files can be of any kind. Your disk limits their size, up to 500 GB for one file, and the profile quota grows
+  when they need it. The profile holds up to 10,000 records in total, so pack a folder with thousands of files into one
+  file first. In a chat, O.R.S.I. can work with text files of up to 8 MB.
+- Unlocking checks that files over 64 MB are complete, but not every byte of them. Opening, exporting or backing them up does.
+- Commands and other apps can't open private files, so code there is not run or tested. Export a copy to run it.
+- A Cloud model receives what it writes and reads there, as in any chat.
+- The text also stays in the chat that wrote or read it, encrypted with the profile. Deleting a private file doesn't
+  remove it from that chat or from backups, and deleting the chat doesn't delete the file.
+- If you lose both the password and the recovery key, private files can't be recovered.
+
 ## What deletion covers
 
 Select an archived conversation in Personal Profile to remove the archive, its saved

@@ -27,18 +27,32 @@ def bind_memory_runtime(base, store, memory, inference):
     """One conversation's own memory tools, with what they may reach: (runtime, access)."""
     if base is None or memory is None:
         return base, None
-    from copy import copy
     from app.capabilities.memory_recall import MEMORY_CAPABILITIES, MemoryAccess
+    access = MemoryAccess(memory, lambda: store.session_id, lambda: getattr(inference, "mode", None) == "cloud")
+    return _with_tools(base, [capability(access) for capability in MEMORY_CAPABILITIES]), access
+
+
+def bind_private_runtime(base, files):
+    """The tools for the private area of the open profile."""
+    if base is None or files is None:
+        return base
+    from app.capabilities.private_files import PRIVATE_CAPABILITIES, PrivateCopyCapability
+    tools = [capability(files) for capability in PRIVATE_CAPABILITIES]
+    if "filesystem.copy" in base.registry.enabled_names:
+        tools.append(PrivateCopyCapability(files, base.registry.resolve("filesystem.copy").policy))
+    return _with_tools(base, tools)
+
+
+def _with_tools(base, tools):
+    from copy import copy
     from app.capabilities.registry import CapabilityRegistration
     from app.security.permissions import PermissionGate, PermissionRule, PermissionDecision
-    access = MemoryAccess(memory, lambda: store.session_id, lambda: getattr(inference, "mode", None) == "cloud")
-    tools = [capability(access) for capability in MEMORY_CAPABILITIES]
     scoped = copy(base)
     scoped.registry = base.registry.extended(CapabilityRegistration(tool, enabled=True, model_visible=True) for tool in tools)
     scoped.permission_gate = PermissionGate((*base.permission_gate.rules, *(PermissionRule(
         tool.name.replace(".", "-"), PermissionDecision.ASK if tool.requires_exact_approval else PermissionDecision.ALLOW,
         permission=tool.permission, capability_pattern=tool.name) for tool in tools)))
-    return scoped, access
+    return scoped
 
 
 def completed_turn_summary(turn, answer: str, *, contains_secret=None) -> dict:

@@ -39,6 +39,7 @@ _UNLOCK_PARALLEL_THRESHOLD = 64
 _UNLOCK_WIDE_WORKERS = 16
 _UNLOCK_WIDE_THRESHOLD = 1024
 _MAX_CATALOG_RECORDS = 10_000
+_PARTS = "private_parts/"  # See app/vault/private_files.py.
 
 
 def _path(value):
@@ -189,7 +190,7 @@ class Vault:
                 self._validate_header(c.parse(f.read_bytes(self.root / "header.json", _MAX_HEADER)))
                 self._lease = f.Lease(self.root)
                 self._open_leased(password=password, recovery_key=recovery_key,
-                                  on_authenticated=on_authenticated, check_cancelled=check_cancelled)
+                                  on_authenticated=on_authenticated, check_cancelled=check_cancelled, defer_parts=True)
             except (OSError, StorageUnavailable):
                 self._close(State.UNAVAILABLE)
                 raise StorageUnavailable("Vault storage is unavailable or unreadable.") from None
@@ -228,7 +229,8 @@ class Vault:
         if c.unseal(c.unb64(header["auth"], 40), self._key(), {"role": "header", "header": metadata}) != b"":
             raise RecoveryRequired("Invalid authenticated vault header.")
 
-    def _open_leased(self, *, password=None, recovery_key=None, on_authenticated=None, check_cancelled=lambda: None):
+    def _open_leased(self, *, password=None, recovery_key=None, on_authenticated=None, check_cancelled=lambda: None,
+                     defer_parts=False):
         """Authenticate and verify on-disk state without changing the existing lease."""
         if self._lease is None:
             raise VaultLocked("An exclusive vault lease is required.")
@@ -240,7 +242,8 @@ class Vault:
         raw = f.read_bytes(self.root / "state.bin", c.MAX_CATALOG + 40)
         self._catalog = self._decode_catalog(raw, indexed=True)
         self._catalog_fingerprint = sha256(raw).digest()
-        self._verify_objects(self.root, self._catalog, check_cancelled=check_cancelled, parallel=os.name == "nt")
+        self._verify_objects(self.root, self._catalog, check_cancelled=check_cancelled, parallel=os.name == "nt",
+                             defer_parts=defer_parts)
         self._cleanup(check_cancelled=check_cancelled)
         check_cancelled()
         self.state = State.UNLOCKED
@@ -355,18 +358,28 @@ class Vault:
     def _blob_context(self, object_id, domain):
         return self._context("object", object_id=object_id, domain=domain.value)
 
-    def _verify_objects(self, root, catalog, *, check_cancelled=lambda: None, parallel=False):
+    def _verify_objects(self, root, catalog, *, check_cancelled=lambda: None, parallel=False, defer_parts=False):
+        """defer_parts: only check that the parts of large private files are there. Each read authenticates them, and
+        decrypting all of them would make every unlock as slow as reading those files."""
         directory = root / "objects"
         with f.pinned_objects(directory) as open_snapshot:
             def verify(record):
                 check_cancelled()
-                domain, entry = record
+                domain, key, entry = record
                 object_id = entry["object_id"]
+                if defer_parts and key.startswith(_PARTS):
+                    try:
+                        stored = (directory / (object_id + ".bin")).lstat().st_size
+                    except OSError:
+                        stored = None
+                    if stored != c.object_storage_size(entry["size"]):
+                        raise RecoveryRequired("Encrypted object is incomplete.")
+                    return
                 c.read_object(directory / (object_id + ".bin"), self._key(domain),
                               self._blob_context(object_id, domain), entry["size"], collect=False,
                               check_cancelled=check_cancelled, open_snapshot=open_snapshot)
 
-            records = ((domain, entry) for domain in Domain for entry in catalog[domain.value].values())
+            records = ((domain, key, entry) for domain in Domain for key, entry in catalog[domain.value].items())
             record_count = sum(len(catalog[domain.value]) for domain in Domain)
             if not parallel or record_count < _UNLOCK_PARALLEL_THRESHOLD:
                 for record in records:
@@ -921,6 +934,10 @@ class Vault:
             header = deepcopy(self._header)
             header["recovery"] = None
             self._write_header(header)
+
+    def verify_password(self, *, current_password):
+        """Raise InvalidCredentials unless this is the password of the open profile."""
+        self._reauthenticate_password(current_password)
 
     def _reauthenticate_password(self, password):
         if not password:
