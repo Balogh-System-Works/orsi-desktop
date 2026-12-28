@@ -103,6 +103,25 @@ jobs:
           git check-ignore -v -- $ignored
           if ($LASTEXITCODE -ne 0 -or (git check-ignore -- $ignored | Measure-Object).Count -ne $ignored.Count) { throw 'Generated files are eligible for commit' }
 
+      - name: Verify symbolic-link boundaries
+        if: matrix.distribution == 'clone'
+        shell: powershell
+        run: |
+          Set-Location -LiteralPath $env:ORSI_TEST_SOURCE
+          $python = Join-Path $env:ORSI_TEST_SOURCE 'runtime/python/python.exe'
+          $tests = @(
+            'tests/test_filesystem_list.py::test_list_denies_symlink_escape_when_supported'
+            'tests/test_filesystem_read_text.py::test_read_text_denies_symlink_escape_when_supported'
+            'tests/test_filesystem_search.py::test_search_denies_symlink_escape_when_supported'
+            'tests/test_filesystem_stat.py::test_stat_denies_symlink_escape_when_supported'
+            'tests/test_phase1_edit_text_integration.py::test_reparse_target_is_rejected'
+          )
+          $output = & $python -I -B -c "import runpy, sys; sys.path.append('state/pytest-deps'); runpy.run_module('pytest', run_name='__main__')" @tests -rs --basetemp state/pytest-symlinks
+          $code = $LASTEXITCODE
+          $output
+          # These tests skip themselves where links cannot be created. A skip proves nothing here.
+          if ($code -ne 0 -or -not ($output -match '^5 passed in ')) { throw 'All five symbolic-link checks must run and pass' }
+
       - name: Show installer diagnostics on failure
         if: failure()
         shell: powershell
